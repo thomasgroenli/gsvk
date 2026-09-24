@@ -1,0 +1,120 @@
+# gsvk
+
+genspline's tuned Vulkan spline kernel (`vulkan_tuned`), driven from
+Python. The GLSL shaders are the C kernel's, unmodified. The host side
+(device setup, pipeline variants, ring slots, recording cache,
+timeline-semaphore dispatch) is a port of `gs/src/kernel_vulkan_tuned.c`
+onto [volkano](https://pypi.org/project/volkano/), a pure-ctypes Vulkan
+binding. Nothing is compiled at install time: the wheel ships
+prebuilt SPIR-V.
+
+```sh
+pip install -e .          # deps: volkano, numpy; needs a Vulkan 1.2 driver
+```
+
+## Usage
+
+```python
+import numpy as np
+import gsvk
+
+dev = gsvk.device(0)                                   # or $GSVK_DEVICE
+print(gsvk.devices())                                  # [(index, name, type), ...]
+
+# Basis: (coef_period, order, degp1) polynomial pieces, LOOKBACK addressing
+# (stride 1, identity table) unless you pass stride= / table=.
+tpb = [gsvk.upload_basis(dev, coefs_x), gsvk.upload_basis(dev, coefs_y)]
+
+x_enc  = dev.tensor(x_encoded)                         # (n_samples, ndim) float32
+primal = dev.tensor(grid)                              # (*extents, n_channels)
+dual   = dev.zeros((n_samples, n_channels))
+
+gsvk.apply(tpb, x_enc, primal, dual)                   # dual   += A(x) primal
+gsvk.apply(tpb, x_enc, primal, dual, adjoint=True)     # primal += Aᵀ(x) dual
+values = dual.numpy()
+```
+
+`apply` **accumulates** into its output, like every genspline kernel.
+Zero the output first for a plain evaluation.
+
+The sort-layout fast path composes the same way as the C ABI:
+
+```python
+axes = [gsvk.upload_axis(dev, kv) for kv in knot_vectors]
+gsvk.encode(axes, x_world, x_enc)                      # world → interval + frac
+si = dev.zeros((n,), np.int32)
+bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
+gsvk.histogram(axes, x_enc, si, bo)                    # counting sort, composite key
+gsvk.permute(x_enc, x_sorted, si)                      # gather into sort order
+gsvk.apply(tpb, x_sorted, primal, dual_sorted)
+gsvk.permute(dual_sorted, dual, si, inverse=True)      # scatter back (forward only)
+```
+
+| C ABI (`gs_kernel_vtable`)         | gsvk                                                  |
+|------------------------------------|-------------------------------------------------------|
+| `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
+| `gs_basis_1d` / `gs_tpb`           | `gsvk.Basis1D` / a list of them                       |
+| `ntm_tensor` on the Vulkan platform| `gsvk.Tensor` (device-local, float32 or int32)        |
+| `apply`, `encode`, `histogram`, `permute` | same names, module-level functions             |
+| `wait_idle`, `release`             | `gsvk.wait_idle()`, `gsvk.release()`                  |
+| `gs_encode_host`, cpu_naive        | `gsvk.reference.encode`, `gsvk.reference.apply` (numpy oracle) |
+| `NTM_ERR_NDIM` / `_SHAPE` / `_INVALID` / `_DEVICE_MISMATCH` | `NdimError` / `ShapeError` / `InvalidError` / `DeviceMismatchError` |
+
+Every `GS_VK_TUNED_*` knob from the C kernel works under the same name
+with the same default. [docs/TUNING.md](docs/TUNING.md) has the table,
+the measurements behind each default, and the driver-quirk notes.
+
+## Differences from the C kernel
+
+- **No `stream` argument.** There are no ntm platform streams to drain. Each
+  call returns once the GPU is done, except under `GS_VK_TUNED_ASYNC=1`; in
+  that mode, call `gsvk.wait_idle()` before reading outputs.
+- **Submissions are ordered.** Each submission on a device, including tensor
+  transfers, waits on the previous one's timeline value. In sync mode this
+  is free. Under async it closes an ordering gap the C kernel left open:
+  back-to-back submissions had no memory dependency between them.
+- **Recording-cache key.** For ndim > 1 the C signature omitted the per-dim
+  coefficient and table source tensors. Swapping in a different basis with
+  the same shapes replayed stale copies (reproduced: 0.75 relative error).
+  gsvk keys on per-allocation tensor ids instead of `VkBuffer` handles, which
+  the driver can recycle, and includes the sources.
+  `RecordingCache.test_swapped_basis_tensors_rerecord` covers this.
+- **Aligned table sub-range.** For ndim > 1, the table region of the
+  concat buffer starts at a multiple of `minStorageBufferOffsetAlignment`.
+  The C kernel bound it at the raw end of the coefs, which violates the
+  spec. NVIDIA and llvmpipe tolerate it today.
+- **Dispatch-size check.** Encode-family dispatches that would exceed
+  `maxComputeWorkGroupCount[0]` raise instead of submitting.
+- **`GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR`** is new. It exercises the
+  allocated-descriptor-set path on hardware that has push descriptors.
+- Device/extension setup (ntm's `platform_vulkan.c`) lives in
+  `gsvk/device.py`. The probed extensions and features are the same:
+  timeline semaphores, std430 UBOs, atomic float, push descriptors,
+  performance query.
+
+## Layout
+
+```
+gsvk/device.py     instance, Device (queue, timeline, transfers), Tensor
+gsvk/kernel.py     the port: pipeline slots, ring slots, apply / encode / histogram / permute
+gsvk/knobs.py      GS_VK_TUNED_* env knobs
+gsvk/validate.py   gs_validate port
+gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
+gsvk/_vk.py        volkano glue (result checks, pNext, extension entry points)
+gsvk/shaders/      GLSL sources + committed .spv
+scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator from $GLSLANG or PATH)
+bench/bench_apply.py       steady-state `apply fwd/adj sorted` throughput
+```
+
+## Development
+
+```sh
+python -m unittest discover tests                      # device $GSVK_TEST_DEVICE (default 0)
+GSVK_TEST_DEVICE=3 python -m unittest discover tests   # e.g. llvmpipe
+GLSLANG=/path/to/glslangValidator python scripts/build_shaders.py   # after editing GLSL
+python bench/bench_apply.py --device 0 --ndim 4
+```
+
+Shaders compile with `-V --target-env vulkan1.2`, plus `-DUSE_ATOMIC_FLOAT`
+for `kernel_apply_tuned_af.spv`. glslang must know
+`GL_EXT_shader_atomic_float` (16.x is fine).

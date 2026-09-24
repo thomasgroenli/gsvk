@@ -1,0 +1,747 @@
+# `vulkan_tuned` — tuning notes, driver quirks, and vendor matrix
+
+This is the lab notebook for the tuned Vulkan compute kernel, carried over
+from genspline's `gs/src/kernel_vulkan_tuned.md`. Every measurement below
+was taken with the **C host** (`kernel_vulkan_tuned.c`); the shaders in
+`gsvk/shaders/` are the same GLSL, so shader-side conclusions transfer
+directly. Host-side numbers (per-call overhead, §1.5 spin budget) do not —
+the Python host adds ~20–25 µs per cache-hit call on top.
+
+Name mapping for the C identifiers used below: `do_apply` →
+`Kernel.apply`, `ensure_device_cache` → `Kernel.__init__`, `tile_k_value`
+/ `wg_size_value` / `smem_floats_for_call` / `cluster_add_default` / … →
+the same names in `gsvk/knobs.py`, `probe_subgroup_caps` →
+`Kernel._probe_subgroup_caps`, `alloc_host_visible_ubo` →
+`Device.create_host_visible`, `slot->meta_ubo_mapped` →
+`RingSlot.meta_view`, `do_profile_pass` → `_PerfQuery.maybe_profile`.
+
+## 1. Hardware-tuned defaults
+
+### 1.1 `TILE_K` — sample-tiling factor
+
+Each apply thread processes `TILE_K` samples per outer iteration. Higher K
+exposes more per-thread instruction-level parallelism (independent
+dependency chains in the combo loop) but linearly grows per-thread live
+state (`acc[K][N_CHANNELS]` / `dv[K][N_CHANNELS]`), risking register spill.
+
+Default from `tile_k_value(ndim)`:
+
+| ndim | TILE_K |
+|---|---|
+| 1 | 2 |
+| 2 | 2 |
+| ≥ 3 | 1 |
+
+Override via `GS_VK_TUNED_TILE_K`.
+
+Measurements:
+
+| GPU (arch) | regfile | ndim=1 | ndim=2 | ndim=3 |
+|---|---|---|---|---|
+| Quadro T2000 (Turing, 32 KB effective) | small | K=2 wins ~8% over K=1; K≥4 spills | K=2 wins ~4%; K≥4 spills | K=1 best |
+| RTX 3090 / A6000 (Ampere GA102, 64 KB) | larger | K=2 marginal win | K=2 win | **K=1 wins by ~45%** over K=2 — SPIR-V → SASS spills at K=2 even though CUDA's PTX → SASS handles the same shape in registers |
+| RTX 4070 Laptop (Ada AD106, Windows) | mid | K=2 wins ~2% over K=1; K≥4 collapses | K=1 ≈ K=2 within noise; K≥4 collapses | K=1 best; K=2 −25%, K=4 −27%, K=8 −53% |
+
+For ndim≥3 on Ampere, the inner combo loop runs `order^ndim = 64` iters
+per sample. With K=2 the per-thread state crosses the spill threshold
+because SPIR-V's life-range analysis isn't as tight as nvcc's. K=1 keeps
+state small. Ada laptop measured the same — the SPIR-V compiler is the
+binding constraint, not the regfile size. Desktop Ada (RTX 4090 / L40S)
+not measured; the existing K=1 default is the safe bet there too unless
+a sweep proves otherwise. Override via `GS_VK_TUNED_TILE_K=1|2|4|8` to
+re-sweep on new hardware.
+
+### 1.2 `WG_SIZE` — workgroup width
+
+`wg_size_value(ndim)` returns **64 uniformly across ndim** on Ampere.
+
+Override via `GS_VK_TUNED_WG_SIZE`.
+
+History: an earlier version returned 512 for ndim=2 (measured ~4% faster
+than WG=64 on Ampere at the time, when meta lived in an SSBO). Migrating
+meta to push constants changed the per-WG register/cache profile enough
+that WG=512 became **~80% slower** on ndim=2 fwd. WG=64 stayed roughly the
+same. The heuristic collapsed to a single value. The apply meta later
+moved back to a UBO (§1.7) — WG=64 still measured fine across both
+moves, but the rule below stands.
+
+**Lesson worth keeping in mind:** when changing host plumbing that affects
+per-WG resource use (push constants vs UBO, push descriptors vs allocated
+DS, SMEM tier, etc.), re-sweep `GS_VK_TUNED_WG_SIZE` before trusting the
+previous default. Empirically-tuned scalars are fragile to plumbing
+changes.
+
+Per-ndim observations that still hold (shape-related, not size-related):
+- ndim=2: TILE_K=2 with WG=64 keeps the ~3-channel-worth of per-thread
+  state cleanly in the regfile.
+- ndim=3: combo loop is already 64 iters at order=4. TILE_K=1 keeps state
+  small; cross-WG warp interleaving wins over intra-WG.
+
+Caveats:
+- WG must be a multiple of the subgroup size (32 on NVIDIA / AMD, 8/16 on
+  Intel) for full warp utilization. Non-multiples work but waste lanes.
+- Capped at 1024 (Vulkan minimum-guarantee for the x dim).
+- WG choice matters more when GPU work dominates wall clock. At the bench
+  workload (n_samples = 1 M), 1D fwd is launch-overhead-bound so WG matters
+  little. At larger n_samples (1e7+) the sweep should be re-run.
+
+### 1.3 `SMEM_FLOATS` — LDS cache for kv + coefs
+
+**Disabled by default.** `smem_floats_for_call(...)` returns 0 unless
+`GS_VK_TUNED_SMEM_CAP` is set to a non-zero tier ∈ {1024, 2048, 4096,
+8192}.
+
+Measurements (Quadro T2000, 48 KB max per-WG SMEM):
+- The 4096-float tier (16 KB) limits the SM to ~3 concurrent WGs (down from
+  ~8 without LDS) — the occupancy loss dwarfs the cache-locality win
+  because L1 was already absorbing kv/coefs reads efficiently.
+- Re-confirmed on Ampere (RTX A6000): SMEM hurts at all tiers tested.
+
+LDS is left in the shader for workloads with very large `n_intervals`
+where coefs L1-thrash — sweep `GS_VK_TUNED_SMEM_CAP=4096|8192` against your
+real workload before enabling.
+
+### 1.4 `max_workgroups()` — dispatched WG count cap
+
+Default 65535 (the Vulkan-spec floor for `maxComputeWorkGroupCount[0]`,
+so `group_x = min(natural_wgs, 65535)` is always a valid dispatch on any
+device). Override via `GS_VK_TUNED_MAX_WGS`.
+
+The apply shader is grid-stride-loop-aware: dispatching below the natural
+chunk count just means each WG processes more chunks. The previous default
+of 1024 was tuned on RTX 4090 / L40S; it **underfills the RTX 3090** (82
+SMs). Measured on a 3090 (cubic, n_channels=4, `apply fwd sorted`,
+steady-state, DVFS-ramp-controlled — see below), raising the cap from 1024
+to ≥ the natural WG count gives:
+
+| ndim | 1024 | uncapped | gain |
+|---|---|---|---|
+| 1D | 9117 | 11266 MS/s | +24% |
+| 2D | 1241 | 1452 | +17% |
+| 3D | 364 | 383 | +5% |
+| 4D | 99 | 115 | +16% |
+
+The win is from filling the machine / removing grid-stride tail imbalance
+(at 1024 WGs each does `natural/1024` chunks with a ragged tail; at the
+natural count each does exactly one). It helps in both the cold and fully
+clock-ramped regimes. No dimension regresses, so 65535 (≈ "dispatch the
+natural count" for these workloads) is the safer default.
+
+**DVFS measurement caveat (critical on this box):** the 3090's memory
+clock ramps 405→9751 MHz (24×) over ~6 s of sustained load, and the
+built-in `WARMUP=3` is far too short to ramp it — a single short bench
+measures under-ramped and ~2.3× slow, which is *larger* than this tuning
+effect. The numbers above are steady-state across `--repeat=10` (late
+repeats fully ramped). `nvidia-smi -lgc/-lmc` clock-locking is not
+permitted for the current user, so ramp-controlled `--repeat` + matched
+within-session A/B is the only reliable protocol here.
+
+### 1.5 `TIMELINE_SPIN_BUDGET_NS = 64 µs`
+
+Time to spin-poll `vkWaitSemaphores(timeout=0)` before falling back to a
+blocking wait. Picked so:
+- Short kernels (1D apply, ~120 µs GPU on Ampere) often finish *inside*
+  the spin, skipping the syscall transition `vkWaitForFences` forces
+  unconditionally.
+- Long kernels (3D apply, multi-ms) blow past the spin and hit the
+  blocking path, where 64 µs of wasted CPU is invisible against wall time.
+
+`vkWaitSemaphores(timeout=0)` is a driver-side query on NVIDIA Linux
+(~0.1–0.2 µs per poll), so the spin itself is cheap.
+
+### 1.6 Pipeline variant cache — growing array
+
+Each `pipeline_slot` owns a heap-allocated array of `(ndim, n_channels,
+tile_k, wg_size, smem_floats) → VkPipeline` entries (encode keys on
+`ndim` alone, other fields stored as −1). The array is empty at slot
+init and doubles in capacity on overflow (8 → 16 → 32 → …); compiled
+pipelines are kept alive for the slot's lifetime so a previously-seen
+tuple is never recompiled. Lookup is a linear scan — ~10–20 ns at the
+realistic N=2–8 in steady state, branch-predictor-friendly because the
+hit nearly always lands on the same index across a sweep. No LRU
+eviction: a cache miss costs `vkCreateComputePipelines` (1–10 ms of
+SPIR-V → SASS), which dwarfs the few KB of host memory the array would
+ever grow to even in pathological sweeps.
+
+### 1.7 `MAX_NDIM = 16` (= `NTM_MAX_NDIM`)
+
+Per-call `ndim` ceiling, matched to the NTM-wide tensor cap. Sizes the
+per-dim arrays in both meta UBOs: apply meta is `8 + 7 × MAX_NDIM`
+int32 = 480 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes.
+
+**Both metas ride std430 UBOs** — apply at set=0, binding=5; encode at
+set=0, binding=3. One persistently-mapped buffer per ring slot,
+refreshed via memcpy before each dispatch. std430 on a UBO needs the
+Vulkan 1.2 core `uniformBufferStandardLayout` feature (enabled by the
+platform at `vkCreateDevice`) plus the GLSL `GL_EXT_scalar_block_layout`
+extension (enabled in both shaders). Keeping std430 means the C-side
+`apply_meta_t` / `encode_meta_t` structs are bytewise identical to the
+GLSL blocks — no per-variant packers.
+
+**Why neither meta uses push constants.** Apply's 480-byte block exceeds
+the 128-byte `maxPushConstantsSize` floor (AMD Radeon 610M integrated,
+plenty of mobile/Intel) regardless of MAX_NDIM choice. Encode's 144-byte
+block at MAX_NDIM=16 also exceeds the floor; at MAX_NDIM=14 it'd fit
+exactly, but capping encode lower than apply just to keep push constants
+adds complexity for no measured win. Measurement showed UBO ≈ PC within
+±2% on NVIDIA (RTX 4070, 5 trials/path) and UBO **+4% faster** than PC
+on the AMD 610M for 1D fwd (with non-overlapping spreads), identical
+elsewhere. With no measured device favoring PC, the dual-path machinery
+was retired and both metas went UBO-only.
+
+If a future device shows real PC-vs-UBO gap, the path back is to
+re-introduce push-const variants gated on `(device.maxPushConstantsSize,
+ndim)` — the SPV-variant + per-tier packer sketch from the retirement
+discussion still applies.
+
+### 1.8 `n_samples` lives in the meta UBO — decision record
+
+`n_samples` is read twice in the apply shader: as the outer
+grid-stride-loop bound (`chunk_base < n_samples`) and as the per-K
+validity gate (`int(sn_k[k]) < n_samples`). Both reads come from the
+meta UBO at binding=5. Promoting `n_samples` to a spec constant was
+prototyped and rejected.
+
+**Measurement.** Back-to-back UBO vs spec-const bench runs on RTX 4070
+(Ada AD106, Windows 581.80) across ndim ∈ {1,2,3,4} × n_samples
+∈ {1048576 clean, 1000003 ragged} × forward/adjoint = 16 cells.
+Steady-state mins within ±2% in all cells, with one cell showing the
+spec-const path **+4.6% slower** (4D clean fwd) — random noise, no
+consistent sign or scaling. The UBO scalar load gets hoisted out of the
+inner loops and lives in a register; NVIDIA's dedicated const cache
+makes UBO reads essentially free at the granularity this shader hits
+them.
+
+**Why no env-var opt-in.** The other runtime knobs (`TILE_K`,
+`WG_SIZE`, `SMEM_CAP`, `MAX_WGS`) all stay within a single compiled
+pipeline — flipping them changes the perf curve, never the resource
+shape. Promoting `n_samples` to a spec constant adds a high-cardinality
+axis to the pipeline cache key: every distinct `n_samples` value pays a
+fresh SPIR-V → SASS compile, and the variant cache + GPU memory grow
+unboundedly under resampling-style workloads where `n_samples` varies
+per call. That structural cost belongs to a different drawer than the
+perf-tuning knobs, so the env-var path was withdrawn after measurement.
+If a future device shows a real gap that justifies the cache axis, the
+re-introduction should come with a variant-count cap + eviction policy,
+not a bare env flag.
+
+**Methodology note.** First-invocation bench numbers on NVIDIA mobile
+Ada are 30–50% slower than steady-state on 1D/2D — the GPU clock
+warmup takes longer than the bench's internal `WARMUP=3` iters. Run
+the bench binary at least once before trusting numbers; back-to-back
+invocations stabilize after the first run.
+
+### 1.9 `MAX_CACHED_CH` — channel-chunk size for the register cache
+
+`n_channels` is user-controlled and unbounded, so it cannot live in the
+pipeline cache key without exposing resampling-style workloads to
+pipeline-compile cliffs (every distinct channel count → fresh SPIR-V
+→ SASS compile). It now rides the meta UBO. Replacing it on the
+spec-const axis is `MAX_CACHED_CH` (constant_id = 1, default 4) — a
+small bounded tier value that sizes the per-thread register cache
+`acc[TILE_K][MAX_CACHED_CH]` (forward) / `dv[TILE_K][MAX_CACHED_CH]`
+(adjoint) and the inner channel-loop unroll.
+
+**Structure: chunks-outer / combo-inner with prologue-epilogue split.**
+The shader iterates channels in `MAX_CACHED_CH`-wide chunks; each
+chunk pre-loads its slice of `dual` into the cache, runs the *full*
+combo loop accumulating into the cache, then writes the cache back
+(forward) or atomic-scatters into primal (adjoint). The chunk loop is
+split into:
+
+1. **Prologue** — `n_full_chunks = meta.n_channels / MAX_CACHED_CH`
+   iterations. Inner pre-load / combo / write-back fully unrolled, no
+   break — every `ci ∈ [0, MAX_CACHED_CH)` is valid by construction.
+   Vec4-chunk I/O on the pre-load and write-back encourages the driver
+   to emit 128-bit LDG/STG instructions.
+2. **Epilogue** — at most one tail chunk for the partial-width remainder
+   (`tail = meta.n_channels - n_full_chunks * MAX_CACHED_CH`). Inner
+   loops use `if (ci >= tail) break;` guards. Skipped entirely when
+   `n_channels` is a multiple of `MAX_CACHED_CH`.
+
+The combo arithmetic (NDIM horner evals, mixed-radix counter, weight
+and prim computation) is duplicated `ceil(n_channels / MAX_CACHED_CH)`
+times per sample. That's the price; in exchange, every chunk runs at
+register-cache speed regardless of how large `n_channels` is, and the
+pipeline cache stays bounded by the spec-const tier set instead of by
+the user's channel count.
+
+**Trade-off knobs:**
+- *Lower* MAX_CACHED_CH: frees registers (more warps/SM, higher
+  occupancy); more chunks per sample (more combo-arithmetic
+  duplication). Better for high-ndim configs where per-thread state is
+  already large.
+- *Higher* MAX_CACHED_CH: fewer chunks (less combo duplication); larger
+  acc[] / dv[] footprint can drop occupancy and spill. Better for
+  low-ndim configs with wide channels where occupancy isn't the
+  bottleneck.
+
+**Measurement (RTX 4070 Laptop, Ada AD106, Windows 581.80; n_samples=1M,
+forward fused).** Comparing against the prior spec-const-on-n_channels
+baseline (which had specialized pipelines per n_channels value, no
+runtime channel loop):
+
+| ndim | n_ch | base (ms) | MAX_CACHED_CH=4 (ms) | Δ      |
+|-----:|-----:|----------:|---------------------:|-------:|
+| 1D   | 4    | 0.24      | 0.42                 | −74%   |
+| 1D   | 16   | 2.85      | 1.31 *(MCC=32)*      | +118%  |
+| 1D   | 64   | 22.1      | 5.86 *(MCC=32)*      | +277%  |
+| 1D   | 1024 | 432       | 96.0 *(MCC=32)*      | +350%  |
+| 2D   | 4    | 1.04      | 1.57                 | −51%   |
+| 2D   | 64   | 85.6      | 18.4 *(MCC=64)*      | +365%  |
+| 2D   | 256  | 383       | 131.6 *(MCC=8)*      | +191%  |
+| 4D   | 16   | 38.1      | 58.4 *(MCC=16)*      | −35%   |
+| 4D   | 64   | 1341      | 213.4 *(MCC=64)*    | +528%  |
+
+The previous spec-const code had a hard ceiling at n_channels ≈ 64-1024
+where the fully-unrolled SPIR-V produced gigantic shaders that hit
+ICache/compile-time cliffs (e.g. 1341 ms on 4D-64). The chunked path
+breaks both: never emits more unrolled iterations than MAX_CACHED_CH
+per chunk regardless of `n_channels`.
+
+**Cost**: ~1.5× regression on the n_channels=4 sweet spot (1D-4 from
+0.24 → 0.42 ms, 2D-4 from 1.04 → 1.57 ms), where the baseline's
+fully-specialized N_CHANNELS=4 pipeline had no chunk-loop overhead.
+Absolute times in that regime are already sub-2 ms, so the regression
+is small in wall-clock terms; the structural axis (unbounded n_channels
+support without pipeline cache bloat) is the load-bearing win.
+
+**Pick rule for `GS_VK_TUNED_MAX_CACHED_CH`:**
+- Default is tiered: `n_channels ≤ 4 → CH=4`, `≤ 16 → CH=16`,
+  else CH=64. The tier set is small (3 entries) to keep the pipeline
+  variant cache bounded.
+- Override forces a single tier for all `n_channels`. Higher CH
+  values stage bigger per-chunk cache-line bursts; below the n_ch≈640
+  range the previous flat-4 default suffered ~30× regressions because
+  each cache line was touched only ~16/128 bytes per chunk before
+  eviction, and scaling CH up to 64 flattens that to ≤4×. The cost
+  of a fixed-large CH is wasted SMEM when n_channels is small, which
+  lowers SM occupancy — the tiered default keeps CH proportional to
+  the workload.
+- Don't pick MAX_CACHED_CH > 32 for ndim ≥ 4 — register pressure
+  cliff kicks in.
+
+### 1.10 Adjoint layout: sort-only
+
+The adjoint apply has a single permutation: sort, produced by the
+histogram pipeline and gathered into caller-allocated sort-order
+tensors by the `permute` ABI entry. The caller composes the call
+shape (`permute(x_enc)` + `permute(dual)` + `apply(adjoint=true)`);
+no kernel-internal scratch, no hidden redirect flags.
+
+Earlier revisions of this kernel carried an "anti-sort" alternative
+(round-robin by bucket, theoretically distributing atomic-add
+writes across cache lines) and a "warp-strided" variant. Both were
+removed: anti was math-correct under CSR-based emit but pathologically
+slow on Ada due to HW-predictor lockstep on its deterministic
+address sequence, and warp-strided's closed-form emit produced
+duplicate writes under non-uniform bucket counts. See
+permutation_design.md §5 for the investigation trail and why the
+final architecture has just sort.
+
+The adjoint atomic-write strategy is the load-bearing decision that
+replaced the layout picker: see §1.11.
+
+### 1.11 `CLUSTER_ADD` — adjoint atomic-add aggregator
+
+`apply_adj` writes are 32-wide atomic_adds into the primal grid.
+Two strategies, selected by a single n_channels threshold:
+
+- **CLUSTER_ADD = 0** (plain): each lane issues its own atomic_add.
+  The L2 atomic unit aggregates same-address lanes in hardware via
+  an identify-and-reduce pipeline stage before applying the reduced
+  write.
+
+- **CLUSTER_ADD = 1** (cluster-add): software fast-path detects
+  warp-uniform addresses (`subgroupAll(idx == first_idx)`) and
+  collapses 32 atomics into 1 via `subgroupAdd + leader-only write`.
+  Boundary warps (lanes spanning two buckets at a sort permutation
+  boundary) fall through to per-lane atomic. Universally math-correct.
+
+The motivating mechanism (why HW aggregation isn't a free pass): the
+L2 atomic unit's identify-and-reduce stage is a non-trivial pipeline
+phase that consumes throughput. Under high cross-warp same-cell
+pressure (low n_channels, where every warp's 32 lanes target the
+same cache line), that stage becomes the serialization bottleneck.
+CLUSTER_ADD = 1 moves the reduction onto the SM's subgroup-reduction
+tree so the L2 unit sees 1-wide atomic requests instead of 32-wide
+aggregation requests — skipping the identify-and-reduce stage
+entirely. See permutation_design.md §3.2-§3.3 for the full cost model.
+
+**Threshold measurement (RTX 4070 Laptop, 1D order=4, n_samples=500K,
+uniform-random bucketing, min of 3 trials, each min-of-10 internally):**
+
+| n_ch | plain (ms) | CLUSTER_ADD=1 (ms) | winner | gap |
+|---:|---:|---:|---|---:|
+|   1 | 0.374 | 0.058 | CLUSTER_ADD | 6.4× |
+|   4 | 1.100 | 0.125 | CLUSTER_ADD | 8.8× |
+|   8 | 0.610 | 0.129 | CLUSTER_ADD | 4.7× |
+|  16 | 0.365 | 0.127 | CLUSTER_ADD | 2.9× |
+|  64 | 0.332 | 0.318 | CLUSTER_ADD | 1.04× |
+| 256 | 0.271 | 0.187 | CLUSTER_ADD | 1.45× |
+| 384 | 0.299 | 0.286 | tie | 1.04× |
+| 512 | 0.236 | 0.357 | **plain** | 1.51× |
+| 768 | 0.363 | 0.533 | **plain** | 1.47× |
+|1024 | 0.449 | 0.707 | **plain** | 1.57× |
+
+Order and ndim sweeps confirm the threshold tracks n_channels alone.
+At order=2 nc=4: 7.9× speedup. At order=6 nc=4: 9.3×. The mechanism
+(same-cell saturation) depends only on the per-cell footprint
+determined by n_channels, not on order or ndim.
+
+**Default:** `cluster_add_for_channels` enables CLUSTER_ADD = 1 for
+`n_channels ≤ 256`. The crossover sits at ~384 (tied within noise);
+256 is the conservative threshold that captures every measured ≥1.4×
+win without crossing the noisy region.
+
+**Disabled when subgroup features are missing.** `probe_subgroup_caps`
+queries the device's `VkPhysicalDeviceSubgroupProperties` for the
+required feature bits (basic + vote + ballot + arithmetic on compute
+stage). If any are missing, the picker forces CLUSTER_ADD = 0 — the
+apply shader falls back to plain per-lane atomic_add and the
+spec-const-folded subgroup branches are dead-stripped at pipeline-
+create time. Vulkan 1.1+ guarantees basic subgroup support on
+compute, but the specific feature bits are device-optional per the
+spec; modern discrete GPUs have them universally.
+
+**Knobs:**
+- `GS_VK_TUNED_CA_MAX_NCH` (integer ≥ 0): threshold below which
+  CLUSTER_ADD = 1 is selected. Default 256. Set to 0 to disable
+  globally; set very large to force on for every config.
+- `GS_VK_TUNED_FORCE_NO_SUBGROUP=1`: artificially fail the subgroup
+  probe even on capable hardware. Lets us exercise the fallback path
+  on any device for testing.
+
+**Rejected alternatives:**
+
+- **Full O(SubgroupSize) value-keyed scan** (originally CLUSTER_ADD=1
+  in the research phase, before the boolean collapse). Catches mixed
+  clusters mode 1 misses, but the 32-iter `subgroupShuffle` loop pays
+  per atomic site even on the uniform-warp common case. Loses to the
+  fast-path-only variant in every measured config.
+- **Hierarchical via subgroupClusteredAdd at K=16, K=8.** Underperforms
+  in every measured config — the clustered ops only catch positional
+  alignment, which doesn't correlate with value-based same-address
+  patterns in any of the layouts we use.
+- **Warp-aggregated atomics under sort with no fast-path probe**
+  (`SUBGROUP_REDUCE`, an earlier mode that always issued
+  `subgroupAdd + leader-only write`). Math-correct only when every
+  warp is uniform; sort's bucket-boundary warps span two buckets and
+  silently corrupt under this mode. Replaced by CLUSTER_ADD which
+  adds the runtime check.
+
+## 2. Shader-level tuning lessons
+
+### 2.1 `[[unroll]]` hints — big win
+
+The NVIDIA Vulkan driver does **not** aggressively unroll spec-const-bounded
+loops by default, even though the bounds are statically known at
+pipeline-compile time. CUDA's PTX → SASS path does.
+
+Measured on Ampere:
+- 3D fwd: **−31%** (2.739 → 1.879 ms)
+- 3D adj: **−23%** (5.446 → 4.195 ms)
+- 1D / 2D moved marginally (smaller `order^ndim` combo body)
+
+After hints, vulkan_tuned 3D fwd went from 25% slower than CUDA to tied.
+
+`[[unroll]]` annotates loops bounded by NDIM / N_CHANNELS / TILE_K spec
+consts. The combo loop stays `[[loop]]` (runtime bound `meta.num_combos`).
+
+### 2.2 Warp atomic pre-reduction — regression on Ampere
+
+Tried subgroupBallot + subgroupShuffle + subgroupAdd loop to merge
+colliding adj scatter writes before atomicAdd. Theory: NVIDIA's atomic
+unit serializes contended atomicAdds.
+
+Result: **3× / 7.5× / 9× regression** on 1D / 2D / 3D adj. Reverted.
+
+Why: NVIDIA's L2 atomic-float engine on Ampere processes contended
+`atomicAdd(float)` in parallel at a throughput exceeding the per-iteration
+cost of the reduction loop (one subgroup ballot + shuffle + add + atomic
+per matched group). At low collision rates (1D, intvls=1000) every thread
+has a unique key → 32 loop iterations → 30× more work. At high collisions
+(3D, intvls=16, ~14 distinct keys / warp) the overhead still beats the
+savings because it's multiplied by `num_combos × N_CHANNELS = 256` calls.
+
+Don't re-implement on Ampere/Ada with `VK_EXT_shader_atomic_float`. The
+technique can win on hardware without fast HW atomic-float (older GPUs,
+AMD pre-RDNA2 emulation) — re-evaluate if porting there.
+
+### 2.2.1 AF vs CAS adjoint — measured cost of the fallback
+
+`VK_EXT_shader_atomic_float` (the AF path) vs the
+`atomicCompSwap`-on-uint-aliased-primal fallback (CAS path), measured
+on RTX 4070 Laptop GPU with 1M random samples, order=4, n_channels=4
+(forward path is identical between the two binaries since it doesn't
+touch atomics):
+
+| Config | AF (default) | CAS forced | CAS slowdown |
+|---|---|---|---|
+| 1D adj | 1.777 ms | 9.515 ms | **5.4×** |
+| 2D adj | 3.337 ms | 10.135 ms | **3.0×** |
+| 3D adj | 8.911 ms | 39.864 ms | **4.5×** |
+
+The HW L2 atomic-float engine parallelizes contended `atomicAdd(float)`
+across L2 banks; the CAS retry loop serializes every contended write
+through a compare-exchange retry, which is what the GPU treats it as.
+3D is the worst case (high collision: `num_combos=64` scatters per
+sample into only `intvls^3 = 4096` cells), 5× there is real
+serialization. Forced via `GS_VK_TUNED_FORCE_CAS=1`.
+
+### 2.3 Vec4-chunk channel I/O — generalizes the vec4 fast path
+
+The cached fwd/adj load+store paths emit an N_CHANNELS-wide row as
+`N_CHANNELS / 4` consecutive **vec4** chunks followed by an
+`(N_CHANNELS % 4)`-wide **scalar** tail (0..3 scalar ops).
+
+So `N=4`→vec4; `N=5`→vec4+1; `N=6`→vec4+2; `N=7`→vec4+3; `N=8`→two vec4;
+`N=16`→four vec4; `N=66`→sixteen vec4 + 2 scalar; etc. GLSL has no
+`vec8`/`vec16`, so the upper bits collapse into multiple vec4 emissions
+automatically (handled by the unrolled `for q < N/4` loop). For
+`N ∈ {1, 2, 3}` the vec4 loop runs zero times and the path is pure
+scalars.
+
+Both loop bounds are spec-const expressions so the compiler unrolls both
+at pipeline creation. For `N=4` this produces the same SPIR-V as the
+prior `if (N_CHANNELS == 4)` hardcoded branch (1 vec4, empty tail) —
+keeping the −3%/−5% win measured on 1D/2D fwd+adj for the channels-4
+case.
+
+**Why vec4-only (no vec2 path).** An earlier draft included a vec2 tail
+block (`if ((N_CHANNELS & 2) != 0) { vec2 ... }`). Dropped because:
+
+- The vec4 win (3-5%) comes mostly from issuing a single aligned
+  128-bit transaction per thread vs four 32-bit issues. vec2's
+  64-bit-vs-two-32-bit advantage is expected to be in the noise band.
+- The NVIDIA SPIR-V → SASS lowering coalesces stride-1 scalar loads
+  with statically-known offsets — at the tail (1-3 scalars) the
+  compiler already does the right thing.
+- Removing the vec2 branch makes the per-N decomposition trivial:
+  a single vec4 loop + a single scalar loop, both spec-const-bounded.
+
+If a future N-sweep shows vec2 buying measurable margin at N ∈ {2, 3, 6, 7, 10, 11, ...},
+re-introduce as a middle block between the vec4 loop and the scalar tail.
+
+Not yet measured at N ∉ {4} on real workloads (bench config is N=4 only).
+For a future N-sweep the data points worth collecting are:
+- N ∈ {1, 2, 3}: pure scalar tail — baseline against the vec4 path.
+- N ∈ {5, 6, 7}: vec4 + 1..3 scalar tail — overhead of the tail vs
+  the vec4 baseline.
+- N ∈ {8, 12, 16}: multiple vec4 chunks — does the unrolled `for q < N/4`
+  hit register-pressure thresholds analogous to TILE_K?
+
+Implementation gotchas (see §3.2): vec4 typing is via inline construction,
+not buffer-block aliasing; all spec-const branching uses literal arithmetic
+inside `if` / loop-bound expressions, never `const bool` at module scope.
+
+### 2.4 IS_ADJOINT spec-const split — neutral
+
+Tried splitting fwd / adj into separate pipelines via an `IS_ADJOINT`
+spec const. Theory: even with a uniform `if (meta.adjoint == 0) {...}`,
+the SPIR-V compiler might allocate registers conservatively across both
+paths' live ranges. Splitting would let it dead-eliminate the unused
+path and tighten regfile use.
+
+A/B on RTX 3090, 5 runs each, ±0.5% noise:
+
+| | Pre-split | Post-split | Δ |
+|---|---|---|---|
+| 1D fwd | 0.163 ms | 0.167 ms | +2.5% |
+| 1D adj | 0.821 ms | 0.823 ms | flat |
+| 2D fwd | 0.601 ms | 0.606 ms | flat |
+| 2D adj | 1.148 ms | 1.172 ms | +2% |
+| 3D fwd | 1.918 ms | 1.885 ms | −1.7% |
+| 3D adj | 4.473 ms | 4.434 ms | −0.9% |
+
+Net: neutral. Most likely the SPIR-V compiler already does life-range
+analysis correctly on the uniform `if` — adding the spec-const split gave
+it no new information.
+
+**Reopened pending hardware-counter profiling** (`VK_KHR_performance_query`
+needs NVIDIA Linux driver 565+; ncu Vulkan compute support is Windows-only
+through 2024.x). When proper profiling becomes available, the question
+to answer is: *do merged vs split pipelines differ in regs/thread?* If
+they're equal → compiler already optimizes; if split is smaller and still
+no wall-clock win → bottleneck isn't occupancy.
+
+## 3. Driver / SPIR-V quirks
+
+### 3.1 NVIDIA Windows WDDM workarounds
+
+These workarounds are **required** to avoid silent `DEVICE_LOST` on
+discrete NVIDIA cards under Windows. Each was confirmed by stress-testing
+the alternative until the GPU went `DEVICE_LOST` + `nvidia-smi` reported
+"GPU is lost; reboot required." Validation (including
+`SYNCHRONIZATION_VALIDATION`) finds zero issues with either pattern — the
+bugs are in the driver, not the spec.
+
+**Per-call map/unmap on the host-visible meta buffer.** Historically, a
+persistently-mapped `HOST_VISIBLE | HOST_COHERENT` buffer written via
+memcpy in a tight loop and read by the compute shader as an **SSBO**
+triggered DEVICE_LOST after some number of cycles on NVIDIA Windows. The
+workaround was `vkMapMemory + memcpy + vkUnmapMemory` per call (~5
+µs/call, invisible vs any dispatch).
+
+Status: both apply and encode meta now ride persistently-mapped
+HOST_VISIBLE | HOST_COHERENT buffers — this time bound as **UBOs**, not
+SSBOs. The bench's NVIDIA RTX 4070 Laptop (driver 581.80) ran the apply
+path across thousands of dispatches with no DEVICE_LOST. The original
+symptom may have been driver-version-bounded, or specific to the SSBO
+read path rather than UBO. If DEVICE_LOST returns on older NVIDIA
+Windows drivers in production, the fix is the same as before: revive
+`vkMapMemory + memcpy + vkUnmapMemory` per dispatch around the
+`slot->meta_ubo_mapped` write in `do_apply` / `do_encode`. The
+`alloc_host_visible_ubo` helper is the only host-visible alloc
+currently in the kernel — drop the `vkMapMemory` in its setup and add
+the map/unmap pair around the memcpy sites.
+
+**Per-slot concat buffer (merged coefs + kv) for ndim > 1.** A SHARED
+long-lived device-local storage buffer used as `vkCmdCopyBuffer`
+destination AND compute shader read across many submissions ALSO
+triggered DEVICE_LOST. Per-slot ownership (each ring slot has its own
+buffer, sees ~1/RING_SIZE of the submissions) plus only freeing on
+capacity exceeded keeps each buffer's reuse rate below whatever threshold
+the driver bug needs.
+
+**Sync-only submission.** Concurrent ndim > 1 submissions reliably
+triggered DEVICE_LOST on the original Turing/WDDM target — likely an
+interaction between concurrent transfer→compute barriers, heavier 2D
+dispatches, and non-atomic dual writes racing across slots. The ring
+stays because per-slot concat ownership is the actual perf win; slots
+just take turns instead of running concurrently.
+
+*Update — Ada / NVIDIA Windows driver 581.80:* the historical
+DEVICE_LOST symptom **was not reproduced** on RTX 4070 Laptop with
+RING_SIZE-deep async submission under `GS_VK_TUNED_ASYNC=1`. All four
+bench configs (ndim 1–4, including 4D adj with heaviest atomic
+scatter) ran to completion with no DEVICE_LOST and no validation-layer
+synchronization warnings during in-flight dispatches. The workaround
+should be considered Turing/legacy-specific; the sync model is kept as
+default for robustness but `GS_VK_TUNED_ASYNC=1` is safe to opt into
+on Ada+.
+
+### 3.2 NVIDIA SPIR-V quirks (Linux + Windows)
+
+Two crash modes hit while tuning the apply shader. Both crash at apply
+time with no validation-layer warning; bisecting cold takes hours.
+
+**Buffer-block aliasing at the same `(set, binding)`.** Declaring two SSBO
+blocks at the same `(set, binding)` with different `std430` types — the
+standard GLSL trick for getting a `vec4`-typed view of a `float[]` buffer
+— crashes NVIDIA Vulkan **even when the alias isn't used**:
+
+```glsl
+layout(set=0, binding=3, std430) buffer DualBuffer  { float dual[];  };
+layout(set=0, binding=3, std430) buffer DualBuffer4 { vec4  dual4[]; };  /* CRASH */
+```
+
+Pipeline creation succeeds; the first apply dispatch segfaults inside the
+driver. To force vec4 instructions we'd need separate bindings with
+their own DSL entries — deferred because the inline-vec4-construction
+approach (§2.3) gets ~the same SASS via compiler coalescing.
+
+**Module-level `const bool` derived from a spec const.** Crashes at apply
+time **even when unused**:
+
+```glsl
+const bool CH_VEC4 = (N_CHANNELS > 0) && ((N_CHANNELS % 4) == 0);  /* CRASH at apply */
+```
+
+Same with `for (int v = 0; v < CH_V4_macro; v++)` where the bound macro
+expands to a spec-const-derived expression — crashes even without
+`[[unroll]]`.
+
+**The safe pattern** for spec-const-dependent branching is a literal-
+equality `if` with a fully-hardcoded body:
+
+```glsl
+if (N_CHANNELS == 4) {
+    vec4 row = vec4(dual[b], dual[b+1u], dual[b+2u], dual[b+3u]);
+    /* ... hardcoded 4-wide body ... */
+} else {
+    /* generic per-channel scalar path */
+}
+```
+
+The compiler folds the `N_CHANNELS == 4` branch at pipeline-creation time
+based on the bound spec-const value. Generalizing to {8, 12, 16} means an
+explicit `if / else if` cascade per literal value — ugly but works.
+
+Likely a SPIR-V optimizer bug on whichever pass evaluates spec-const-bool
+expressions or spec-const-derived loop bounds. Worked around, not pinned
+down.
+
+### 3.3 NVIDIA Linux driver version for `VK_KHR_performance_query`
+
+The extension is not exposed by NVIDIA Linux drivers below ~565. Driver
+550 exposes 218 extensions on RTX 3090, **none** containing "performance"
+or "profile" in the name. The kernel's `probe_performance_query` returns
+0 in that case and the perf-query path is a no-op (zero overhead). On
+driver 565+, NVIDIA exposes the extension and the kernel will activate
+automatically.
+
+The full perf-query implementation is vendor-agnostic — it enumerates and
+prints whatever counters the device returns, no ncu-style metric
+translation. AMD (Mesa RADV) and Intel (ANV) have exposed this extension
+since ~2020; the kernel should produce useful output on those without
+code changes.
+
+## 4. Vendor / extension matrix
+
+| Extension / feature | When | Fallback | Status on target hw |
+|---|---|---|---|
+| `VK_KHR_timeline_semaphore` (1.2 core) | required | none — fails at device-create | always available on Vulkan 1.2+ |
+| `uniformBufferStandardLayout` (1.2 core) | required for apply meta UBO std430 layout | none — UBO is unconditional now | always available on Vulkan 1.2+ |
+| `VK_EXT_shader_atomic_float` | preferred for adj | CAS retry loop on uint-aliased primal | NVIDIA / AMD desktop: yes |
+| `VK_KHR_push_descriptor` | preferred | allocated descriptor sets + `vkUpdateDescriptorSets` | NVIDIA / AMD desktop: yes (~2017+) |
+| `VK_KHR_performance_query` | opt-in via `GS_VK_TUNED_PERF=1` | no-op | NVIDIA Linux 565+; AMD RADV ~2020+; Intel ANV ~2020+ |
+| GLSL `GL_EXT_control_flow_attributes` | used for `[[unroll]]` / `[[loop]]` hints | hints are advisory; drivers may ignore | glslangValidator universal |
+| GLSL `GL_EXT_scalar_block_layout` (shader-side) | paired with `uniformBufferStandardLayout` to allow std430 on the apply meta UBO | none — required at shader compile | glslangValidator universal |
+| GLSL `GL_EXT_shader_atomic_float` (shader-side) | paired with the Vulkan ext above | CAS path compiled instead | matches the Vulkan-side fallback |
+
+## 5. Runtime knobs (env vars)
+
+| Env var | Default | Range | Effect |
+|---|---|---|---|
+| `GS_VK_TUNED_TILE_K` | from `tile_k_value(ndim)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
+| `GS_VK_TUNED_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
+| `GS_VK_TUNED_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
+| `GS_VK_TUNED_MAX_WGS` | 65535 | ≥ 1 | Cap on dispatched WG count (grid-stride loop handles overflow) |
+| `GS_VK_TUNED_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |
+| `GS_VK_TUNED_PERF` | unset | any value enables | Print HW counters for every (ndim, direction) on its first apply call. Requires the driver to support `VK_KHR_performance_query` |
+| `GS_VK_TUNED_CACHE_DIR` | unset | directory path | Persist the per-device `VkPipelineCache` blob across runs. File name `gs_vk_pipeline_cache_v<vendor>_d<device>_dv<driver>.bin` under the given dir. Saves ~5 ms × first-call-per-variant of cold-start SPIR-V → SASS compile after the first run. Driver validates and silently rejects stale blobs on load |
+| `GS_VK_TUNED_ASYNC` | unset | any non-zero value enables | Switch to async dispatch: apply submits and returns immediately, the next reuse of the same ring slot waits on its prior signal. Up to RING_SIZE submissions in flight. **Caller-side API contract changes:** the output (dual) buffer is not safe to read until the kernel's `wait_idle` vtable call is invoked, or until RING_SIZE subsequent submissions have cycled through. Wall-clock measurements from a sync-style timing loop become host-overhead only — the bench's per-call timings under async are *not* directly comparable to sync. Historically blocked on the Turing/WDDM `DEVICE_LOST` bug (md §3.1); confirmed safe on Ada/Windows 581.80 |
+| `GS_VK_TUNED_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |
+| `GS_VK_TUNED_MAX_CACHED_CH` | tiered: 4 / 16 / 64 for `n_channels` ≤ 4 / ≤ 16 / else | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
+| `GS_VK_TUNED_MAX_REGISTER_CH` | 4 (clamped to `MAX_CACHED_CH`) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
+| `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
+| `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
+| `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Take the allocated-descriptor-set apply path even when `VK_KHR_push_descriptor` is present. Like a device without the extension, this also makes encode / histogram / permute unavailable. |
+
+## 6. Test matrix
+
+| GPU | Arch | Driver | OS | Status |
+|---|---|---|---|---|
+| RTX A6000 | Ampere GA102 | NVIDIA 550 | Linux | confirmed working; primary tuning target |
+| RTX 3090 | Ampere GA102 | NVIDIA 550 | Linux | confirmed working |
+| Quadro T2000 Max-Q | Turing | (legacy) | Windows | historical reference for original WDDM workarounds |
+| RTX 4070 Laptop | Ada AD106 | NVIDIA 581.80 | Windows | confirmed working; K-sweep confirms K=1 best for ndim≥3 (same as Ampere), no Ada-specific tuning needed |
+| RTX 4090 / L40S | Ada | — | Linux | not measured; defaults likely fine but unverified |
+| AMD RX / Mesa RADV | RDNA2+ | — | Linux | not measured; perf-query path should activate |
+| Intel Arc / ANV | Xe-HPG | — | Linux | not measured; perf-query path should activate |
+| AMD Radeon 610M | RDNA2 integrated | AMD 24.10.02 | Windows | confirmed working via apply UBO path (max_pc=128 bytes wouldn't fit the legacy push-const meta) |
+| Apple Silicon / MoltenVK | — | — | macOS | untested; should work now that apply meta is on a UBO (encode meta is 80 bytes, fits the 128-byte spec floor MoltenVK typically exposes) — `uniformBufferStandardLayout` support is the open question |
+
+## 7. Open follow-ups
+
+- **IS_ADJOINT split**: re-evaluate with `VK_KHR_performance_query` HW
+  counters once a 565+ driver is available, or on AMD/Intel where the
+  extension is already exposed.
+- **WG sweep at n_samples ≥ 1e7**: at that scale 1D fwd transitions from
+  launch-overhead bound to compute bound, and WG choice gets real
+  leverage. The current uniform WG=64 was picked at n_samples=1e6.
+- **Multi-pass perf-query support**: would require save/restore of
+  primal across passes (adj is non-idempotent under multi-submit).
+  Currently the kernel only profiles the maximal single-pass counter
+  subset.

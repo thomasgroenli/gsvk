@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gsvk"
+version = "0.1.0"
+description = "genspline's tuned Vulkan spline kernel, dispatched from Python via volkano"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Thomas Grønli", email = "thomas.gronli@gmail.com" }]
+dependencies = ["volkano>=0.1", "numpy>=1.23"]
+
+[tool.setuptools]
+packages = ["gsvk"]
+
+[tool.setuptools.package-data]
+gsvk = ["shaders/*.spv", "shaders/*.glsl"]

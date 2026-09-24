@@ -1,0 +1,66 @@
+"""Shared test helpers. Device under test: $GSVK_TEST_DEVICE (default 0)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import numpy as np
+
+import gsvk
+from gsvk import reference as ref
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def test_device() -> gsvk.Device:
+    return gsvk.device(int(os.environ.get('GSVK_TEST_DEVICE', '0')))
+
+
+def tent_coefficients(coef_period: int) -> np.ndarray:
+    """Order-2 linear pieces: slot 0 = 1 - f, slot 1 = f (LOOKBACK tent)."""
+    c = np.zeros((coef_period, 2, 2), np.float32)
+    c[:, 0] = (1.0, -1.0)
+    c[:, 1] = (0.0, 1.0)
+    return c
+
+
+def random_problem(rng, extents, order, n_samples, n_channels, degp1=None,
+                   strides=None, tables=None):
+    """Random coefficients / x / primal / dual for a given primal grid."""
+    degp1 = degp1 or order
+    ndim = len(extents)
+    coefs = [rng.standard_normal((e, order, degp1)).astype(np.float32) for e in extents]
+    tables = tables or [np.arange(order, dtype=np.int32)[None] for _ in extents]
+    strides = strides or [1] * ndim
+    x = np.stack([rng.uniform(0, e, n_samples) for e in extents], 1).astype(np.float32)
+    primal = rng.standard_normal((*extents, n_channels)).astype(np.float32)
+    dual = rng.standard_normal((n_samples, n_channels)).astype(np.float32)
+    return coefs, strides, tables, x, primal, dual
+
+
+def upload_tpb(dev, coefs, strides, tables):
+    return [gsvk.upload_basis(dev, c, s, t) for c, s, t in zip(coefs, strides, tables)]
+
+
+def expected(coefs, strides, tables, x, primal, dual, adjoint):
+    """Oracle result of one apply starting from zeroed output."""
+    if adjoint:
+        return ref.apply(coefs, strides, tables, x, np.zeros_like(primal), dual.copy(), True)
+    return ref.apply(coefs, strides, tables, x, primal.copy(), np.zeros_like(dual), False)
+
+
+def rel_err(got, want) -> float:
+    scale = max(float(np.abs(want).max()), 1e-30)
+    return float(np.abs(got - want).max()) / scale
+
+
+def run_isolated(code: str, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Run ``code`` in a fresh interpreter (env knobs are cached per process)."""
+    full_env = {**os.environ, **env,
+                'PYTHONPATH': os.pathsep.join([str(REPO), os.environ.get('PYTHONPATH', '')])}
+    return subprocess.run([sys.executable, '-c', textwrap.dedent(code)], env=full_env,
+                          capture_output=True, text=True, timeout=300)

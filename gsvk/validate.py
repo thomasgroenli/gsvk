@@ -1,0 +1,158 @@
+"""Input validation — port of gs_validate.c.
+
+Checks run in the same order as the C validators and raise the error
+class matching the status code they would have returned.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .basis import bucket_count
+from .device import Tensor
+from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
+
+#: NTM_MAX_NDIM — sizes the per-dim arrays in the shader meta UBOs.
+MAX_NDIM = 16
+
+_F32 = np.dtype(np.float32)
+_I32 = np.dtype(np.int32)
+
+
+def _tensor(t, what: str) -> Tensor:
+    if not isinstance(t, Tensor):
+        raise InvalidError(f'{what}: expected gsvk.Tensor, got {type(t).__name__}')
+    if not t._finalizer.alive:
+        raise InvalidError(f'{what}: tensor has been freed')
+    return t
+
+
+def _dtype(t: Tensor, dtype, what: str) -> None:
+    if t.dtype != dtype:
+        raise InvalidError(f'{what}: dtype {t.dtype}, expected {dtype}')
+
+
+def _on(t: Tensor, device, what: str) -> None:
+    if t.device is not device:
+        raise DeviceMismatchError(f'{what} is on device {t.device.index}, '
+                                  f'expected {device.index}')
+
+
+def validate_axes(axes):
+    if not axes:
+        raise NdimError('axes: empty')
+    if len(axes) > MAX_NDIM:
+        raise NdimError(f'axes: {len(axes)} > MAX_NDIM={MAX_NDIM}')
+    device = None
+    for d, a in enumerate(axes):
+        kv = _tensor(a.kv, f'axes[{d}].kv')
+        if kv.ndim != 1:
+            raise NdimError(f'axes[{d}].kv: ndim {kv.ndim} != 1')
+        if kv.shape[0] < 2:
+            raise InvalidError(f'axes[{d}].kv: needs >= 2 knots')
+        _dtype(kv, _F32, f'axes[{d}].kv')
+        device = device or kv.device
+        _on(kv, device, f'axes[{d}].kv')
+    return device
+
+
+def validate_tpb(tpb):
+    if not tpb:
+        raise NdimError('tpb: empty')
+    if len(tpb) > MAX_NDIM:
+        raise NdimError(f'tpb: {len(tpb)} > MAX_NDIM={MAX_NDIM}')
+    device = None
+    for d, b in enumerate(tpb):
+        c = _tensor(b.coefficients, f'tpb[{d}].coefficients')
+        if c.ndim != 3:
+            raise NdimError(f'tpb[{d}].coefficients: ndim {c.ndim} != 3')
+        if c.shape[0] < 1:
+            raise InvalidError(f'tpb[{d}].coefficients: coef_period < 1')
+        _dtype(c, _F32, f'tpb[{d}].coefficients')
+        if b.table is None:
+            raise InvalidError(f'tpb[{d}].table: missing')
+        tb = _tensor(b.table, f'tpb[{d}].table')
+        if tb.ndim != 2:
+            raise NdimError(f'tpb[{d}].table: ndim {tb.ndim} != 2')
+        if tb.shape[0] < 1:
+            raise InvalidError(f'tpb[{d}].table: period < 1')
+        if tb.shape[1] != c.shape[1]:
+            raise ShapeError(f'tpb[{d}].table: width {tb.shape[1]} != order {c.shape[1]}')
+        _dtype(tb, _I32, f'tpb[{d}].table')
+        if tb.device is not c.device:
+            raise DeviceMismatchError(f'tpb[{d}]: table and coefficients on different devices')
+        device = device or c.device
+        _on(c, device, f'tpb[{d}].coefficients')
+    return device
+
+
+def validate_apply_inputs(tpb, x_encoded, primal, dual):
+    device = validate_tpb(tpb)
+    for t, what in ((x_encoded, 'x_encoded'), (primal, 'primal'), (dual, 'dual')):
+        _tensor(t, what)
+    if x_encoded.ndim != 2:
+        raise NdimError(f'x_encoded: ndim {x_encoded.ndim} != 2')
+    if primal.ndim != len(tpb) + 1:
+        raise NdimError(f'primal: ndim {primal.ndim} != n_basis + 1 = {len(tpb) + 1}')
+    if dual.ndim != 2:
+        raise NdimError(f'dual: ndim {dual.ndim} != 2')
+    if x_encoded.shape[0] != dual.shape[0]:
+        raise ShapeError(f'x_encoded rows {x_encoded.shape[0]} != dual rows {dual.shape[0]}')
+    if x_encoded.shape[1] != len(tpb):
+        raise ShapeError(f'x_encoded width {x_encoded.shape[1]} != n_basis {len(tpb)}')
+    if primal.shape[len(tpb)] != dual.shape[1]:
+        raise ShapeError(f'primal channels {primal.shape[-1]} != dual channels {dual.shape[1]}')
+    for t, what in ((x_encoded, 'x_encoded'), (primal, 'primal'), (dual, 'dual')):
+        _on(t, device, what)
+        _dtype(t, _F32, what)
+    return device
+
+
+def validate_encode_inputs(axes, x_world, x_encoded):
+    device = validate_axes(axes)
+    _tensor(x_world, 'x_world')
+    _tensor(x_encoded, 'x_encoded')
+    if x_world.ndim != 2:
+        raise NdimError(f'x_world: ndim {x_world.ndim} != 2')
+    if x_encoded.ndim != 2:
+        raise NdimError(f'x_encoded: ndim {x_encoded.ndim} != 2')
+    if x_world.shape != x_encoded.shape:
+        raise ShapeError(f'x_world {x_world.shape} != x_encoded {x_encoded.shape}')
+    if x_world.shape[1] != len(axes):
+        raise ShapeError(f'x_world width {x_world.shape[1]} != n_axes {len(axes)}')
+    for t, what in ((x_world, 'x_world'), (x_encoded, 'x_encoded')):
+        _on(t, device, what)
+        _dtype(t, _F32, what)
+    return device
+
+
+def validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets):
+    device = validate_axes(axes)
+    for t, what in ((x_encoded, 'x_encoded'), (sample_indices, 'sample_indices'),
+                    (bucket_offsets, 'bucket_offsets')):
+        _tensor(t, what)
+    if x_encoded.ndim != 2:
+        raise NdimError(f'x_encoded: ndim {x_encoded.ndim} != 2')
+    if sample_indices.ndim != 1:
+        raise NdimError(f'sample_indices: ndim {sample_indices.ndim} != 1')
+    if bucket_offsets.ndim != 1:
+        raise NdimError(f'bucket_offsets: ndim {bucket_offsets.ndim} != 1')
+    if x_encoded.shape[1] != len(axes):
+        raise ShapeError(f'x_encoded width {x_encoded.shape[1]} != n_axes {len(axes)}')
+    # Oversized sample_indices is allowed (buffer reuse across n_samples).
+    if sample_indices.shape[0] < x_encoded.shape[0]:
+        raise ShapeError(f'sample_indices length {sample_indices.shape[0]} < '
+                         f'n_samples {x_encoded.shape[0]}')
+    b = bucket_count(axes)
+    if b <= 0:
+        raise ShapeError('axes: degenerate bucket count')
+    if bucket_offsets.shape[0] != b + 1:
+        raise ShapeError(f'bucket_offsets length {bucket_offsets.shape[0]} != '
+                         f'bucket_count + 1 = {b + 1}')
+    _on(x_encoded, device, 'x_encoded')
+    _on(sample_indices, device, 'sample_indices')
+    _on(bucket_offsets, device, 'bucket_offsets')
+    _dtype(x_encoded, _F32, 'x_encoded')
+    _dtype(sample_indices, _I32, 'sample_indices')
+    _dtype(bucket_offsets, _I32, 'bucket_offsets')
+    return device

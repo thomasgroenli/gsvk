@@ -1,0 +1,585 @@
+"""Devices and tensors — the Python stand-in for ntm's Vulkan platform.
+
+A :class:`Device` owns one logical VkDevice, its compute queue, and a
+timeline semaphore shared by every submission on that queue (tensor
+transfers and kernel dispatches alike). Every submission waits on the
+previous one's signal value, so work on a device runs in submission
+order with full memory dependencies between submissions, in both the
+synchronous and ``GS_VK_TUNED_ASYNC`` modes.
+
+A :class:`Tensor` is a contiguous, row-major, device-local buffer with
+a shape and a dtype (float32 or int32 — the shaders alias int32 index
+buffers through the same SSBO bindings).
+"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import itertools
+import os
+import threading
+import time
+import weakref
+
+import numpy as np
+import volkano as vk
+from volkano.cbase import Pointer, char
+
+from . import _vk
+from ._vk import VOID_P, UINT64_MAX, check, cstr, void_ptr
+from .errors import InvalidError
+
+#: Spin-poll budget before a timeline wait blocks in the driver. TUNING.md §1.5.
+TIMELINE_SPIN_BUDGET_NS = 64_000
+
+# Hot-path bindings: each `vk.<name>` goes through volkano's module
+# facade (~µs), so the per-call submit / wait path uses these instead.
+_vkWaitSemaphores = vk.vkWaitSemaphores
+_VK_SUCCESS = vk.VK_SUCCESS
+_VK_TIMEOUT = vk.VK_TIMEOUT
+_perf_ns = time.perf_counter_ns
+
+_DTYPES = (np.dtype(np.float32), np.dtype(np.int32))
+
+_instance_lock = threading.Lock()
+_instance: vk.VkInstance | None = None
+_physical: list = []
+_devices: dict[int, 'Device'] = {}
+
+
+def _ensure_instance():
+    global _instance
+    with _instance_lock:
+        if _instance is not None:
+            return _instance
+        app = vk.VkApplicationInfo(
+            sType=vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            pApplicationName=b'gsvk', applicationVersion=1,
+            pEngineName=b'gsvk', engineVersion=1,
+            apiVersion=vk.VK_API_VERSION_1_2)  # core timeline semaphores need 1.2
+        ci = vk.VkInstanceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                                     pApplicationInfo=app.ptr)
+        inst = vk.VkInstance()
+        check(vk.vkCreateInstance(ci.ref, None, inst.ref), 'vkCreateInstance')
+        n = vk.uint32()
+        check(vk.vkEnumeratePhysicalDevices(inst, n.ref, None), 'vkEnumeratePhysicalDevices')
+        arr = (vk.VkPhysicalDevice * n.value)()
+        if n.value:
+            check(vk.vkEnumeratePhysicalDevices(inst, n.ref, arr), 'vkEnumeratePhysicalDevices')
+        _physical[:] = list(arr)
+        _instance = inst
+        return inst
+
+
+_DEVICE_TYPES = {
+    vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: 'integrated',
+    vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: 'discrete',
+    vk.VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: 'virtual',
+    vk.VK_PHYSICAL_DEVICE_TYPE_CPU: 'cpu',
+}
+
+
+def devices() -> list[tuple[int, str, str]]:
+    """``(index, name, type)`` for every physical device, in Vulkan order."""
+    _ensure_instance()
+    out = []
+    for i, phys in enumerate(_physical):
+        props = vk.VkPhysicalDeviceProperties()
+        vk.vkGetPhysicalDeviceProperties(phys, props.ref)
+        out.append((i, cstr(props.deviceName), _DEVICE_TYPES.get(props.deviceType, '?')))
+    return out
+
+
+def device(index: int | None = None) -> 'Device':
+    """The process-wide :class:`Device` for physical device ``index``.
+
+    ``index=None`` reads ``$GSVK_DEVICE`` (default 0).
+    """
+    if index is None:
+        index = int(os.environ.get('GSVK_DEVICE', '0'))
+    _ensure_instance()
+    with _instance_lock:
+        dev = _devices.get(index)
+        if dev is None or dev.closed:
+            if not 0 <= index < len(_physical):
+                raise InvalidError(f'no Vulkan device {index} ({len(_physical)} present)')
+            dev = _devices[index] = Device(index, _instance, _physical[index])
+        return dev
+
+
+def _extension_names(phys) -> set[str]:
+    n = vk.uint32()
+    vk.vkEnumerateDeviceExtensionProperties(phys, None, n.ref, None)
+    if not n.value:
+        return set()
+    arr = (vk.VkExtensionProperties * n.value)()
+    vk.vkEnumerateDeviceExtensionProperties(phys, None, n.ref, arr)
+    return {cstr(e.extensionName) for e in arr}
+
+
+def _pick_queue_family(phys) -> int:
+    """First compute-or-transfer family, preferring compute+graphics (ntm's rule)."""
+    n = vk.uint32()
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, n.ref, None)
+    props = (vk.VkQueueFamilyProperties * n.value)()
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, n.ref, props)
+    best = -1
+    for i, p in enumerate(props):
+        f = int(p.queueFlags)
+        if not f & vk.VK_QUEUE_TRANSFER_BIT and not f & vk.VK_QUEUE_COMPUTE_BIT:
+            continue
+        if best < 0:
+            best = i
+        if f & vk.VK_QUEUE_COMPUTE_BIT and f & vk.VK_QUEUE_GRAPHICS_BIT:
+            best = i
+            break
+    if best < 0:
+        raise InvalidError('no compute/transfer queue family')
+    return best
+
+
+class Device:
+    """One logical Vulkan device plus its queue and shared timeline."""
+
+    def __init__(self, index: int, instance, phys):
+        self.index = index
+        self.instance = instance
+        self.phys = phys
+        self.closed = False
+        self.lock = threading.RLock()
+
+        self.props = vk.VkPhysicalDeviceProperties()
+        vk.vkGetPhysicalDeviceProperties(phys, self.props.ref)
+        self.name = cstr(self.props.deviceName)
+        self.type = _DEVICE_TYPES.get(self.props.deviceType, '?')
+        self.mem_props = vk.VkPhysicalDeviceMemoryProperties()
+        vk.vkGetPhysicalDeviceMemoryProperties(phys, self.mem_props.ref)
+        self.queue_family = _pick_queue_family(phys)
+
+        # Optional extensions worth opting into — same probe as ntm:
+        # atomic-float adjoint, push descriptors, performance counters.
+        exts = _extension_names(phys)
+        af = vk.VkPhysicalDeviceShaderAtomicFloatFeaturesEXT(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT)
+        pq = vk.VkPhysicalDevicePerformanceQueryFeaturesKHR(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PERFORMANCE_QUERY_FEATURES_KHR)
+        self.has_atomic_float = self._probe_feature(
+            'VK_EXT_shader_atomic_float' in exts, af, 'shaderBufferFloat32AtomicAdd')
+        self.has_push_descriptor = 'VK_KHR_push_descriptor' in exts
+        self.has_performance_query = self._probe_feature(
+            'VK_KHR_performance_query' in exts, pq, 'performanceCounterQueryPools')
+
+        # Feature chain: timeline → std430 UBO → (atomic float) → (perf query).
+        tail = None
+        for enabled, feat in ((self.has_performance_query, pq), (self.has_atomic_float, af)):
+            if enabled:
+                feat.pNext = tail
+                tail = void_ptr(feat)
+        ubsl = vk.VkPhysicalDeviceUniformBufferStandardLayoutFeatures(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES,
+            uniformBufferStandardLayout=1, pNext=tail)
+        ts = vk.VkPhysicalDeviceTimelineSemaphoreFeatures(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+            timelineSemaphore=1, pNext=void_ptr(ubsl))
+
+        names = [n for n, on in ((b'VK_EXT_shader_atomic_float', self.has_atomic_float),
+                                 (b'VK_KHR_push_descriptor', self.has_push_descriptor),
+                                 (b'VK_KHR_performance_query', self.has_performance_query)) if on]
+        name_arr, _keep = _vk.string_array(names)
+        prio = vk.float32(1.0)
+        qci = vk.VkDeviceQueueCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueFamilyIndex=self.queue_family, queueCount=1, pQueuePriorities=prio.ptr)
+        dci = vk.VkDeviceCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, pNext=void_ptr(ts),
+            queueCreateInfoCount=1, pQueueCreateInfos=qci.ptr,
+            enabledExtensionCount=len(names),
+            ppEnabledExtensionNames=ctypes.cast(name_arr, Pointer[Pointer[char]])
+            if names else None)
+        self.device = vk.VkDevice()
+        check(vk.vkCreateDevice(phys, dci.ref, None, self.device.ref), 'vkCreateDevice')
+        self.queue = vk.VkQueue()
+        vk.vkGetDeviceQueue(self.device, self.queue_family, 0, self.queue.ref)
+
+        # Shared timeline semaphore; `last_signal` is the most recent value
+        # any submission on this device will signal.
+        stci = vk.VkSemaphoreTypeCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            semaphoreType=vk.VK_SEMAPHORE_TYPE_TIMELINE, initialValue=0)
+        sci = vk.VkSemaphoreCreateInfo(sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                                       pNext=void_ptr(stci))
+        self.timeline = vk.VkSemaphore()
+        check(vk.vkCreateSemaphore(self.device, sci.ref, None, self.timeline.ref),
+              'vkCreateSemaphore(timeline)')
+        self.last_signal = 0
+        self._wait_value = vk.uint64(0)
+        self._wait_info = vk.VkSemaphoreWaitInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, semaphoreCount=1,
+            pSemaphores=self.timeline.ptr, pValues=self._wait_value.ptr)
+        self._counter = vk.uint64(0)
+        self.all_commands_stage = vk.uint32(vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
+
+        # Transfer plumbing: one resettable cmd buffer + a growable staging buffer.
+        cpci = vk.VkCommandPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            flags=vk.VK_COMMAND_POOL_CREATE_TRANSIENT_BIT
+            | vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            queueFamilyIndex=self.queue_family)
+        self._xfer_pool = vk.VkCommandPool()
+        check(vk.vkCreateCommandPool(self.device, cpci.ref, None, self._xfer_pool.ref),
+              'vkCreateCommandPool(transfer)')
+        self._xfer_cmd = self.allocate_command_buffer(self._xfer_pool)
+        self._staging = None  # (buffer, memory, capacity, np.uint8 view)
+
+        self._tensors: weakref.WeakSet = weakref.WeakSet()
+        self._graveyard: list = []
+        self.kernel = None  # set lazily by gsvk.kernel
+
+    def __repr__(self):
+        return f'<gsvk.Device {self.index}: {self.name} ({self.type})>'
+
+    def _probe_feature(self, have_ext: bool, feat, field: str) -> bool:
+        if not have_ext:
+            return False
+        f2 = vk.VkPhysicalDeviceFeatures2(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                          pNext=void_ptr(feat))
+        vk.vkGetPhysicalDeviceFeatures2(self.phys, f2.ref)
+        feat.pNext = None  # reuse the struct as the enable
+        return bool(int(getattr(feat, field)))
+
+    # ---- memory ---------------------------------------------------------
+
+    def find_memory_type(self, type_bits: int, want: int) -> int:
+        mp = self.mem_props
+        for i in range(mp.memoryTypeCount):
+            if type_bits & (1 << i) and (int(mp.memoryTypes[i].propertyFlags) & want) == want:
+                return i
+        raise InvalidError(f'no memory type with flags {want:#x} in mask {type_bits:#x}')
+
+    def create_buffer(self, size: int, usage: int, flags: int):
+        """Create and bind a buffer; returns ``(VkBuffer, VkDeviceMemory)``."""
+        bci = vk.VkBufferCreateInfo(sType=vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                    size=max(int(size), 4), usage=usage,
+                                    sharingMode=vk.VK_SHARING_MODE_EXCLUSIVE)
+        buf = vk.VkBuffer()
+        check(vk.vkCreateBuffer(self.device, bci.ref, None, buf.ref), 'vkCreateBuffer')
+        mr = vk.VkMemoryRequirements()
+        vk.vkGetBufferMemoryRequirements(self.device, buf, mr.ref)
+        try:
+            mai = vk.VkMemoryAllocateInfo(
+                sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize=mr.size,
+                memoryTypeIndex=self.find_memory_type(int(mr.memoryTypeBits), flags))
+            mem = vk.VkDeviceMemory()
+            check(vk.vkAllocateMemory(self.device, mai.ref, None, mem.ref), 'vkAllocateMemory')
+        except Exception:
+            vk.vkDestroyBuffer(self.device, buf, None)
+            raise
+        r = vk.vkBindBufferMemory(self.device, buf, mem, 0)
+        if r != vk.VK_SUCCESS:
+            vk.vkFreeMemory(self.device, mem, None)
+            vk.vkDestroyBuffer(self.device, buf, None)
+            check(r, 'vkBindBufferMemory')
+        return buf, mem
+
+    def create_device_local(self, size: int, usage: int):
+        return self.create_buffer(size, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+
+    def create_host_visible(self, size: int, usage: int):
+        """Persistently-mapped HOST_VISIBLE|HOST_COHERENT buffer.
+
+        Returns ``(VkBuffer, VkDeviceMemory, np.uint8 view of the mapping)``.
+        """
+        buf, mem = self.create_buffer(
+            size, usage,
+            vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        p = VOID_P()
+        r = vk.vkMapMemory(self.device, mem, 0, vk.VK_WHOLE_SIZE, 0, p.ref)
+        if r != vk.VK_SUCCESS:
+            self.destroy_buffer(buf, mem)
+            check(r, 'vkMapMemory')
+        view = np.ctypeslib.as_array((ctypes.c_uint8 * max(int(size), 4)).from_address(p.value))
+        return buf, mem, view
+
+    def destroy_buffer(self, buf, mem) -> None:
+        if buf:
+            vk.vkDestroyBuffer(self.device, buf, None)
+        if mem:
+            vk.vkFreeMemory(self.device, mem, None)
+
+    def allocate_command_buffer(self, pool):
+        cbai = vk.VkCommandBufferAllocateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool=pool,
+            level=vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount=1)
+        cmd = vk.VkCommandBuffer()
+        check(vk.vkAllocateCommandBuffers(self.device, cbai.ref, cmd.ref),
+              'vkAllocateCommandBuffers')
+        return cmd
+
+    # ---- submission ------------------------------------------------------
+
+    def next_signal(self) -> tuple[int, int]:
+        """Claim ``(wait_value, signal_value)`` for a new submission."""
+        wait = self.last_signal
+        self.last_signal += 1
+        return wait, self.last_signal
+
+    def submit(self, cmd, op: str, wait: bool = True) -> int:
+        """Submit ``cmd`` behind every earlier submission; optionally wait.
+
+        Returns the timeline value the submission signals. Not the hot
+        path — the kernel pre-builds its per-slot submit structs.
+        """
+        wait_v, signal_v = self.next_signal()
+        wv, sv = vk.uint64(wait_v), vk.uint64(signal_v)
+        tssi = vk.VkTimelineSemaphoreSubmitInfo(
+            sType=vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            waitSemaphoreValueCount=1, pWaitSemaphoreValues=wv.ptr,
+            signalSemaphoreValueCount=1, pSignalSemaphoreValues=sv.ptr)
+        si = vk.VkSubmitInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, pNext=void_ptr(tssi),
+            waitSemaphoreCount=1, pWaitSemaphores=self.timeline.ptr,
+            pWaitDstStageMask=self.all_commands_stage.ptr,
+            commandBufferCount=1, pCommandBuffers=cmd.ptr,
+            signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
+        check(vk.vkQueueSubmit(self.queue, 1, si.ref, None), op)
+        if wait:
+            self.wait_value(signal_v, op)
+        return signal_v
+
+    def completed_value(self) -> int:
+        check(vk.vkGetSemaphoreCounterValue(self.device, self.timeline, self._counter.ref),
+              'vkGetSemaphoreCounterValue')
+        return self._counter.value
+
+    def wait_value(self, value: int, op: str) -> None:
+        """Spin-poll the timeline up to the budget, then block. §1.5.
+
+        ``value == 0`` is the "never submitted" sentinel.
+        """
+        if value == 0:
+            return
+        self._wait_value.value = value
+        wi = self._wait_info.ref
+        d = self.device
+        spin_end = _perf_ns() + TIMELINE_SPIN_BUDGET_NS
+        while _perf_ns() < spin_end:
+            r = _vkWaitSemaphores(d, wi, 0)
+            if r is _VK_SUCCESS:
+                break
+            if r is not _VK_TIMEOUT:
+                check(r, op)
+        else:
+            check(_vkWaitSemaphores(d, wi, UINT64_MAX), op)
+        if self._graveyard and value >= self.last_signal:
+            self._reap()
+
+    def wait_idle(self) -> None:
+        """Block until every submission on this device has retired."""
+        with self.lock:
+            self.wait_value(self.last_signal, 'Device.wait_idle')
+            self._reap()
+
+    # ---- deferred destruction ---------------------------------------------
+
+    def _retire(self, buf, mem) -> None:
+        """Destroy now if the GPU is idle, else once it drains."""
+        if self.closed:
+            return
+        with self.lock:
+            if self.last_signal == 0 or self.completed_value() >= self.last_signal:
+                self.destroy_buffer(buf, mem)
+            else:
+                self._graveyard.append((buf, mem))
+
+    def _reap(self) -> None:
+        dead, self._graveyard = self._graveyard, []
+        for buf, mem in dead:
+            self.destroy_buffer(buf, mem)
+
+    # ---- transfers ---------------------------------------------------------
+
+    def _staging_view(self, nbytes: int) -> tuple:
+        st = self._staging
+        if st is None or st[2] < nbytes:
+            if st is not None:
+                self.destroy_buffer(st[0], st[1])
+            cap = 1 << max(12, (nbytes - 1).bit_length())
+            buf, mem, view = self.create_host_visible(
+                cap, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+            st = self._staging = (buf, mem, cap, view)
+        return st
+
+    def _record_and_submit(self, record, op: str) -> None:
+        cmd = self._xfer_cmd
+        check(vk.vkResetCommandBuffer(cmd, 0), f'{op}: reset')
+        cbi = vk.VkCommandBufferBeginInfo(sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                          flags=vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+        check(vk.vkBeginCommandBuffer(cmd, cbi.ref), f'{op}: begin')
+        record(cmd)
+        check(vk.vkEndCommandBuffer(cmd), f'{op}: end')
+        self.submit(cmd, op, wait=True)
+
+    def write(self, tensor: 'Tensor', array: np.ndarray) -> None:
+        data = np.ascontiguousarray(array, dtype=tensor.dtype)
+        if data.shape != tensor.shape:
+            raise InvalidError(f'write: array shape {data.shape} != tensor shape {tensor.shape}')
+        if tensor.nbytes == 0:
+            return
+        with self.lock:
+            buf, _, _, view = self._staging_view(tensor.nbytes)
+            view[:tensor.nbytes] = data.view(np.uint8).reshape(-1)
+            region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
+            self._record_and_submit(
+                lambda cmd: vk.vkCmdCopyBuffer(cmd, buf, tensor.buffer, 1, region.ref),
+                'Tensor.write')
+
+    def read(self, tensor: 'Tensor') -> np.ndarray:
+        if tensor.nbytes == 0:
+            return np.zeros(tensor.shape, tensor.dtype)
+        with self.lock:
+            buf, _, _, view = self._staging_view(tensor.nbytes)
+            region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
+            self._record_and_submit(
+                lambda cmd: vk.vkCmdCopyBuffer(cmd, tensor.buffer, buf, 1, region.ref),
+                'Tensor.read')
+            return view[:tensor.nbytes].copy().view(tensor.dtype).reshape(tensor.shape)
+
+    def fill_zero(self, tensor: 'Tensor') -> None:
+        if tensor.nbytes == 0:
+            return
+        with self.lock:
+            self._record_and_submit(
+                lambda cmd: vk.vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0),
+                'Tensor.zero')
+
+    def copy(self, src: 'Tensor', dst: 'Tensor') -> None:
+        if src.nbytes != dst.nbytes:
+            raise InvalidError(f'copy: {src.nbytes} bytes into {dst.nbytes}')
+        if src.nbytes == 0:
+            return
+        with self.lock:
+            region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=src.nbytes)
+            self._record_and_submit(
+                lambda cmd: vk.vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, 1, region.ref),
+                'Tensor.copy')
+
+    # ---- tensor constructors ------------------------------------------------
+
+    def empty(self, shape, dtype=np.float32) -> 'Tensor':
+        return Tensor(self, shape, dtype)
+
+    def zeros(self, shape, dtype=np.float32) -> 'Tensor':
+        t = Tensor(self, shape, dtype)
+        t.zero()
+        return t
+
+    def tensor(self, array, dtype=None) -> 'Tensor':
+        """Upload ``array`` into a new tensor (dtype defaults to the array's,
+        which must be float32 or int32 after conversion)."""
+        a = np.asarray(array)
+        if dtype is None:
+            dtype = np.int32 if np.issubdtype(a.dtype, np.integer) else np.float32
+        t = Tensor(self, a.shape, dtype)
+        t.write(a)
+        return t
+
+    # ---- teardown -------------------------------------------------------------
+
+    def close(self) -> None:
+        """Release the kernel cache, every live tensor, then the device.
+
+        Order matters: kernel objects and buffers must be gone before
+        vkDestroyDevice (some drivers crash otherwise).
+        """
+        with self.lock:
+            if self.closed:
+                return
+            vk.vkDeviceWaitIdle(self.device)
+            if self.kernel is not None:
+                self.kernel.release()
+                self.kernel = None
+            for t in list(self._tensors):
+                t.free()
+            self._reap()
+            if self._staging is not None:
+                self.destroy_buffer(self._staging[0], self._staging[1])
+                self._staging = None
+            vk.vkDestroyCommandPool(self.device, self._xfer_pool, None)
+            vk.vkDestroySemaphore(self.device, self.timeline, None)
+            vk.vkDestroyDevice(self.device, None)
+            self.closed = True
+
+
+_uids = itertools.count(1)
+
+
+class Tensor:
+    """A contiguous device-local float32/int32 buffer with a shape."""
+
+    def __init__(self, device: Device, shape, dtype=np.float32):
+        dtype = np.dtype(dtype)
+        if dtype not in _DTYPES:
+            raise InvalidError(f'unsupported dtype {dtype} (float32 or int32)')
+        shape = tuple(int(s) for s in (shape if np.iterable(shape) else (shape,)))
+        if any(s < 0 for s in shape):
+            raise InvalidError(f'negative extent in shape {shape}')
+        self.device = device
+        self.shape = shape
+        self.dtype = dtype
+        self.nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+        # Row-major element strides, as ntm_tensor.strides.
+        strides, acc = [], 1
+        for s in reversed(shape):
+            strides.append(acc)
+            acc *= s
+        self.strides = tuple(reversed(strides))
+        #: Unique per allocation — the kernel's recording cache keys on this
+        #: rather than on the VkBuffer handle, which the driver may recycle.
+        self.uid = next(_uids)
+        usage = (vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                 | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+        self.buffer, self.memory = device.create_device_local(self.nbytes, usage)
+        device._tensors.add(self)
+        self._finalizer = weakref.finalize(self, device._retire, self.buffer, self.memory)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    def __repr__(self):
+        state = '' if self._finalizer.alive else ', freed'
+        return f'<gsvk.Tensor {self.shape} {self.dtype} on device {self.device.index}{state}>'
+
+    def write(self, array) -> 'Tensor':
+        self.device.write(self, array)
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return self.device.read(self)
+
+    def zero(self) -> 'Tensor':
+        self.device.fill_zero(self)
+        return self
+
+    def copy_(self, src: 'Tensor') -> 'Tensor':
+        self.device.copy(src, self)
+        return self
+
+    def free(self) -> None:
+        """Release the buffer now (deferred until the GPU drains if busy)."""
+        self._finalizer()
+
+
+@atexit.register
+def shutdown() -> None:
+    """Close every device, then the instance. Registered with atexit."""
+    global _instance
+    with _instance_lock:
+        for dev in list(_devices.values()):
+            dev.close()
+        _devices.clear()
+        if _instance is not None:
+            vk.vkDestroyInstance(_instance, None)
+            _instance = None
+            _physical.clear()

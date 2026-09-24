@@ -1,0 +1,188 @@
+"""Runtime tuning knobs (``GS_VK_TUNED_*`` environment variables).
+
+Each knob is read once on first use and cached for the process, the
+same as the C kernel's function-local statics. Defaults, ranges and
+the measurements behind them: docs/TUNING.md (§ numbers below).
+"""
+
+from __future__ import annotations
+
+import os
+from functools import cache
+
+
+def _int_env(name: str) -> int | None:
+    s = os.environ.get(name)
+    if s is None:
+        return None
+    try:
+        return int(s.strip() or 0)
+    except ValueError:
+        return 0  # atoi() semantics: garbage reads as 0
+
+
+def _clamp(v: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, v))
+
+
+@cache
+def debug_enabled() -> bool:
+    """GS_VK_TUNED_DEBUG: print per-call GPU time from timestamp queries."""
+    return 'GS_VK_TUNED_DEBUG' in os.environ
+
+
+@cache
+def perf_enabled() -> bool:
+    """GS_VK_TUNED_PERF: one-shot HW-counter profile per (ndim, direction)."""
+    return 'GS_VK_TUNED_PERF' in os.environ
+
+
+@cache
+def async_dispatch() -> bool:
+    """GS_VK_TUNED_ASYNC>0: submit and return; wait at slot reuse. §3.1, §5."""
+    v = _int_env('GS_VK_TUNED_ASYNC')
+    return v is not None and v > 0
+
+
+@cache
+def _tile_k_env() -> int | None:
+    v = _int_env('GS_VK_TUNED_TILE_K')
+    return None if v is None else _clamp(v, 1, 16)
+
+
+def tile_k_value(ndim: int) -> int:
+    """TILE_K spec const: samples per apply thread. §1.1."""
+    env = _tile_k_env()
+    if env is not None:
+        return env
+    return 1 if ndim >= 3 else 2
+
+
+@cache
+def max_workgroups() -> int:
+    """Cap on dispatched apply WGs (grid-stride handles the rest). §1.4."""
+    v = _int_env('GS_VK_TUNED_MAX_WGS')
+    return 65535 if v is None else max(1, v)
+
+
+@cache
+def _smem_cap() -> int:
+    v = _int_env('GS_VK_TUNED_SMEM_CAP')
+    return 0 if v is None else max(0, v)
+
+
+_SMEM_TIERS = (1024, 2048, 4096, 8192)
+
+
+def smem_floats_for_call(total_kv_floats: int, total_coefs_floats: int,
+                         device_max_smem_floats: int) -> int:
+    """SMEM_FLOATS spec const. 1 is the shader's "cache disabled" value
+    (0 would be a zero-length OpTypeArray). §1.3."""
+    user_cap = _smem_cap()
+    if user_cap == 0:
+        return 1
+    needed = total_kv_floats + total_coefs_floats
+    cap = min(user_cap, device_max_smem_floats // 2)
+    if needed > cap:
+        return 1
+    for tier in _SMEM_TIERS:
+        if tier <= cap and needed <= tier:
+            return tier
+    return 1
+
+
+@cache
+def _wg_size_env() -> int | None:
+    v = _int_env('GS_VK_TUNED_WG_SIZE')
+    return None if v is None else _clamp(v, 1, 1024)
+
+
+def wg_size_value(ndim: int) -> int:
+    """Apply workgroup size (spec const 3). §1.2."""
+    env = _wg_size_env()
+    return 64 if env is None else env
+
+
+@cache
+def _max_cached_ch_env() -> int | None:
+    v = _int_env('GS_VK_TUNED_MAX_CACHED_CH')
+    return None if v is None else _clamp(v, 1, 256)
+
+
+def max_cached_ch_for_channels(n_channels: int) -> int:
+    """MAX_CACHED_CH spec const, tiered off n_channels. §1.9."""
+    env = _max_cached_ch_env()
+    if env is not None:
+        return env
+    if n_channels <= 4:
+        return 4
+    if n_channels <= 16:
+        return 16
+    return 64
+
+
+@cache
+def _max_register_ch_target() -> int:
+    v = _int_env('GS_VK_TUNED_MAX_REGISTER_CH')
+    return 4 if v is None else _clamp(v, 0, 64)
+
+
+def max_register_ch_for_channels(n_channels: int, max_cached_ch: int) -> int:
+    """MAX_REGISTER_CH spec const: register tier of the acc/dv cache. §1.9."""
+    return _clamp(_max_register_ch_target(), 0, max_cached_ch)
+
+
+@cache
+def _cluster_add_threshold() -> int | None:
+    v = _int_env('GS_VK_TUNED_CA_MAX_NCH')
+    return None if v is None else max(0, v)
+
+
+def cluster_add_env_decision(n_channels: int) -> int | None:
+    """Forced CLUSTER_ADD from GS_VK_TUNED_CA_MAX_NCH, or None if unset. §1.11."""
+    thr = _cluster_add_threshold()
+    if thr is None:
+        return None
+    return 1 if n_channels <= thr else 0
+
+
+def cluster_add_default(n_channels: int, n_samples: int, primal_extent) -> int:
+    """Occupancy-aware CLUSTER_ADD default: on when average samples per
+    primal cell reach the subgroup size (32), n_channels <= 256. §1.11."""
+    if n_channels > 256:
+        return 0
+    cells = 1
+    for e in primal_extent:
+        cells *= int(e)
+        if cells > n_samples:
+            return 0
+    return 1 if n_samples >= 32 * cells else 0
+
+
+@cache
+def force_no_subgroup() -> bool:
+    """GS_VK_TUNED_FORCE_NO_SUBGROUP: fail the subgroup probe (tests the
+    CLUSTER_ADD=0 fallback on capable hardware)."""
+    return 'GS_VK_TUNED_FORCE_NO_SUBGROUP' in os.environ
+
+
+@cache
+def force_cas() -> bool:
+    """GS_VK_TUNED_FORCE_CAS: use the atomicCompSwap adjoint even when
+    VK_EXT_shader_atomic_float is available. §2.2.1."""
+    return 'GS_VK_TUNED_FORCE_CAS' in os.environ
+
+
+@cache
+def force_no_push_descriptor() -> bool:
+    """GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR: take the allocated-descriptor-set
+    apply path even when VK_KHR_push_descriptor is available. New in the
+    Python port — lets the fallback run on hardware that has the extension."""
+    return 'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR' in os.environ
+
+
+def pipeline_cache_dir() -> str | None:
+    """GS_VK_TUNED_CACHE_DIR: persist VkPipelineCache blobs. Re-read on every
+    call, like the C kernel, so it can be cleared before release."""
+    d = os.environ.get('GS_VK_TUNED_CACHE_DIR')
+    return d or None

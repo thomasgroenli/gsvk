@@ -1,0 +1,242 @@
+"""apply(): the C apply_cases golden tests plus randomized oracle comparisons."""
+
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+import gsvk
+from common import (expected, random_problem, rel_err, tent_coefficients, test_device,
+                    upload_tpb)
+
+TOL = 2e-5
+
+
+class GoldenCases(unittest.TestCase):
+    """Port of gs/tests/common/apply_cases.c (tent basis, 4 intervals)."""
+
+    def setUp(self):
+        self.dev = test_device()
+        self.x = self.dev.tensor(np.array([[0.5], [1.5], [2.5], [3.5]], np.float32))
+
+    def forward(self, basis, primal):
+        p = self.dev.tensor(np.asarray(primal, np.float32).reshape(-1, 1))
+        d = self.dev.zeros((4, 1))
+        gsvk.apply([basis], self.x, p, d)
+        return d.numpy()[:, 0]
+
+    def test_forward(self):
+        b = gsvk.upload_basis(self.dev, tent_coefficients(4))
+        np.testing.assert_allclose(self.forward(b, [10, 20, 30, 40]), [15, 25, 35, 25], rtol=1e-6)
+
+    def test_adjoint(self):
+        b = gsvk.upload_basis(self.dev, tent_coefficients(4))
+        p = self.dev.zeros((4, 1))
+        d = self.dev.tensor(np.ones((4, 1), np.float32))
+        gsvk.apply([b], self.x, p, d, adjoint=True)
+        # Each sample splits 0.5/0.5 between its two cells; every cell gets 1.
+        np.testing.assert_allclose(p.numpy()[:, 0], [1, 1, 1, 1], rtol=1e-6)
+
+    def test_cardinal(self):
+        """coef_period = 1: one row of pieces shared by every interval."""
+        b = gsvk.upload_basis(self.dev, tent_coefficients(1))
+        np.testing.assert_allclose(self.forward(b, [10, 20, 30, 40]), [15, 25, 35, 25], rtol=1e-6)
+
+    def test_dg(self):
+        """stride = order, primal extent = intervals * order."""
+        b = gsvk.upload_basis(self.dev, tent_coefficients(4), stride=2)
+        np.testing.assert_allclose(self.forward(b, [10 * (k + 1) for k in range(8)]),
+                                   [15, 35, 55, 75], rtol=1e-6)
+
+    def test_textbook(self):
+        """Negative table offsets: textbook N_c labeling, table = [[-1, 0]]."""
+        b = gsvk.upload_basis(self.dev, tent_coefficients(4), table=[[-1, 0]])
+        np.testing.assert_allclose(self.forward(b, [10, 20, 30, 40]), [25, 15, 25, 35], rtol=1e-6)
+
+    def test_accumulates(self):
+        b = gsvk.upload_basis(self.dev, tent_coefficients(4))
+        p = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
+        d = self.dev.tensor(np.full((4, 1), 100, np.float32))
+        gsvk.apply([b], self.x, p, d)
+        np.testing.assert_allclose(d.numpy()[:, 0], [115, 125, 135, 125], rtol=1e-6)
+
+    def test_nan_skips_sample(self):
+        b = gsvk.upload_basis(self.dev, tent_coefficients(4))
+        x = self.dev.tensor(np.array([[0.5], [np.nan], [2.5], [3.5]], np.float32))
+        p = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
+        d = self.dev.zeros((4, 1))
+        gsvk.apply([b], x, p, d)
+        np.testing.assert_allclose(d.numpy()[:, 0], [15, 0, 35, 25], rtol=1e-6)
+
+
+class Validation(unittest.TestCase):
+    """Error classes stand in for the C validator's status codes."""
+
+    def setUp(self):
+        self.dev = dev = test_device()
+        self.b = gsvk.upload_basis(dev, tent_coefficients(4))
+        self.x = dev.zeros((4, 1))
+        self.p = dev.zeros((4, 1))
+        self.d = dev.zeros((4, 1))
+
+    def test_ok(self):
+        gsvk.apply([self.b], self.x, self.p, self.d)
+
+    def test_empty_tpb(self):
+        with self.assertRaises(gsvk.NdimError):
+            gsvk.apply([], self.x, self.p, self.d)
+
+    def test_primal_rank(self):
+        with self.assertRaises(gsvk.NdimError):
+            gsvk.apply([self.b], self.x, self.dev.zeros((4,)), self.d)
+
+    def test_sample_count_mismatch(self):
+        with self.assertRaises(gsvk.ShapeError):
+            gsvk.apply([self.b], self.dev.zeros((5, 1)), self.p, self.d)
+
+    def test_x_width(self):
+        with self.assertRaises(gsvk.ShapeError):
+            gsvk.apply([self.b], self.dev.zeros((4, 2)), self.p, self.d)
+
+    def test_channel_mismatch(self):
+        with self.assertRaises(gsvk.ShapeError):
+            gsvk.apply([self.b], self.x, self.dev.zeros((4, 2)), self.d)
+
+    def test_table_width(self):
+        bad = gsvk.upload_basis(self.dev, tent_coefficients(4), table=[[0, 1, 2]])
+        with self.assertRaises(gsvk.ShapeError):
+            gsvk.apply([bad], self.x, self.p, self.d)
+
+    def test_dtype(self):
+        with self.assertRaises(gsvk.InvalidError):
+            gsvk.apply([self.b], self.dev.zeros((4, 1), np.int32), self.p, self.d)
+
+    def test_freed(self):
+        x = self.dev.zeros((4, 1))
+        x.free()
+        with self.assertRaises(gsvk.InvalidError):
+            gsvk.apply([self.b], x, self.p, self.d)
+
+    def test_too_many_dims(self):
+        tpb = [self.b] * (gsvk.MAX_NDIM + 1)
+        with self.assertRaises(gsvk.NdimError):
+            gsvk.apply(tpb, self.x, self.p, self.d)
+
+
+class Randomized(unittest.TestCase):
+    """GPU vs gsvk.reference across ndim, order, channel tiers and addressing."""
+
+    def setUp(self):
+        self.dev = test_device()
+        self.rng = np.random.default_rng(1234)
+
+    def check(self, extents, order, n_samples, n_channels, **kw):
+        coefs, strides, tables, x, primal, dual = random_problem(
+            self.rng, extents, order, n_samples, n_channels, **kw)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X = self.dev.tensor(x)
+        for adjoint in (False, True):
+            with self.subTest(extents=extents, order=order, n_channels=n_channels,
+                              adjoint=adjoint, **{k: str(v) for k, v in kw.items()}):
+                if adjoint:
+                    out, other = self.dev.zeros(primal.shape), self.dev.tensor(dual)
+                    gsvk.apply(tpb, X, out, other, adjoint=True)
+                else:
+                    other, out = self.dev.tensor(primal), self.dev.zeros(dual.shape)
+                    gsvk.apply(tpb, X, other, out)
+                want = expected(coefs, strides, tables, x, primal, dual, adjoint)
+                self.assertLess(rel_err(out.numpy(), want), TOL)
+
+    def test_ndim_sweep(self):
+        for ndim, order in ((1, 4), (2, 4), (3, 4), (4, 4), (2, 2), (3, 3), (1, 6)):
+            self.check([9, 7, 5, 4][:ndim], order, 3001, 4)
+
+    def test_channel_tiers(self):
+        # Straddles the MAX_CACHED_CH tiers (4 / 16 / 64) and tail chunks.
+        for nch in (1, 3, 4, 5, 16, 17, 64, 70, 300):
+            self.check([8, 6], 3, 1500, nch)
+
+    def test_degree_differs_from_order(self):
+        self.check([11], 3, 2000, 2, degp1=5)
+
+    def test_anisotropic_addressing(self):
+        """Mixed stride / table period → the general (non-folded) spec path."""
+        tables = [np.arange(3, dtype=np.int32)[None],
+                  np.array([[0, 1, 2], [-2, -1, 0]], np.int32)]
+        self.check([10, 12], 3, 2500, 3, strides=[1, 2], tables=tables)
+
+    def test_odd_concat_sizes(self):
+        """ndim > 1 with coef totals that aren't 16-byte multiples (63 and
+        99 floats), so the table sub-range start needs rounding up to
+        minStorageBufferOffsetAlignment. The C kernel bound it unaligned —
+        a spec violation current NVIDIA / llvmpipe drivers tolerate."""
+        self.check([5, 2], 3, 800, 2)
+        self.check([7, 3, 1], 3, 800, 2)
+
+    def test_dense_adjoint_cluster_add(self):
+        """≥ 32 samples per cell turns CLUSTER_ADD on by default."""
+        self.check([4, 4], 4, 32 * 16 * 3, 4)
+
+    def test_sorted_adjoint(self):
+        """Sorted samples: warp-uniform addresses hit the CLUSTER_ADD fast path."""
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6], 4, 6000, 2)
+        x = np.sort(x, axis=0)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        out = self.dev.zeros(primal.shape)
+        gsvk.apply(tpb, self.dev.tensor(x), out, self.dev.tensor(dual), adjoint=True)
+        want = expected(coefs, strides, tables, x, primal, dual, True)
+        self.assertLess(rel_err(out.numpy(), want), TOL)
+
+
+class RecordingCache(unittest.TestCase):
+    """The resubmit-on-signature-match path."""
+
+    def setUp(self):
+        self.dev = test_device()
+        self.rng = np.random.default_rng(7)
+
+    def test_resubmit_matches(self):
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
+        for _ in range(3 * 4 + 1):  # cycle every ring slot several times
+            gsvk.apply(tpb, X, P, D)
+        want = expected(coefs, strides, tables, x, primal, dual, False)
+        self.assertLess(rel_err(D.numpy(), 13 * want), TOL)
+
+    def test_input_contents_are_reread(self):
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X, P = self.dev.tensor(x), self.dev.tensor(primal)
+        for scale in (1.0, 3.0):
+            for b, c in zip(tpb, coefs):
+                b.coefficients.write(c * scale)
+            D = self.dev.zeros(dual.shape)
+            for _ in range(4):  # warm every slot's recording, then reuse it
+                D.zero()
+                gsvk.apply(tpb, X, P, D)
+            want = expected([c * scale for c in coefs], strides, tables, x, primal, dual, False)
+            self.assertLess(rel_err(D.numpy(), want), TOL)
+
+    def test_swapped_basis_tensors_rerecord(self):
+        """ndim > 1: same shapes, different coefficient tensors. The C
+        kernel's signature missed the per-dim sources and replayed stale
+        copies; the port keys on them."""
+        a = random_problem(self.rng, [6, 5], 4, 900, 3)
+        coefs_b = [c * -2 for c in a[0]]
+        tpb_a = upload_tpb(self.dev, a[0], a[1], a[2])
+        tpb_b = upload_tpb(self.dev, coefs_b, a[1], a[2])
+        # Same x / primal / dual tensors throughout, so only the basis
+        # sources distinguish the two recordings.
+        X, P, D = self.dev.tensor(a[3]), self.dev.tensor(a[4]), self.dev.zeros(a[5].shape)
+        for tpb, coefs in ((tpb_a, a[0]), (tpb_b, coefs_b)) * 3:
+            for _ in range(4):
+                D.zero()
+                gsvk.apply(tpb, X, P, D)
+            want = expected(coefs, a[1], a[2], a[3], a[4], a[5], False)
+            self.assertLess(rel_err(D.numpy(), want), TOL)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,196 @@
+"""encode / histogram / permute and the sorted apply path."""
+
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+import gsvk
+from gsvk import reference as ref
+from common import expected, random_problem, rel_err, tent_coefficients, test_device, upload_tpb
+
+
+class Encode(unittest.TestCase):
+    def setUp(self):
+        self.dev = test_device()
+        self.rng = np.random.default_rng(3)
+
+    def check(self, kvs, x):
+        axes = [gsvk.upload_axis(self.dev, kv) for kv in kvs]
+        X = self.dev.tensor(x)
+        E = self.dev.zeros(x.shape)
+        gsvk.encode(axes, X, E)
+        got = E.numpy()
+        want = ref.encode(kvs, x)
+        np.testing.assert_allclose(got, want, rtol=0, atol=2e-5)
+        ipart = np.floor(got)
+        for d, kv in enumerate(kvs):
+            self.assertTrue(((ipart[:, d] >= 0) & (ipart[:, d] < len(kv) - 1)).all())
+
+    def test_periodic_wrap(self):
+        kv = np.array([0, 0.5, 1.25, 2, 3.5], np.float32)
+        x = self.rng.uniform(-10, 10, (5000, 1)).astype(np.float32)
+        self.check([kv], x)
+
+    def test_multidim_nonuniform(self):
+        kvs = [np.sort(self.rng.uniform(0, 10, n)).astype(np.float32) for n in (9, 5, 12)]
+        x = np.stack([self.rng.uniform(-5, 15, 4000) for _ in kvs], 1).astype(np.float32)
+        self.check(kvs, x)
+
+    def test_unbounded_ghosts(self):
+        kv = np.array([-np.inf, 0, 1, 2, np.inf], np.float32)
+        x = np.array([[-5], [0.25], [1.5], [7], [1e30]], np.float32)
+        self.check([kv], x)
+
+    def test_right_saturation(self):
+        kv = np.array([0, 1, 2, 3, np.inf], np.float32)
+        x = np.array([[-1], [0.5], [2.5], [4]], np.float32)
+        self.check([kv], x)
+
+
+class Histogram(unittest.TestCase):
+    def setUp(self):
+        self.dev = test_device()
+        self.rng = np.random.default_rng(5)
+
+    def run_histogram(self, kvs, x_encoded):
+        axes = [gsvk.upload_axis(self.dev, kv) for kv in kvs]
+        n = len(x_encoded)
+        B = gsvk.bucket_count(axes)
+        si = self.dev.zeros((n,), np.int32)
+        bo = self.dev.zeros((B + 1,), np.int32)
+        gsvk.histogram(axes, self.dev.tensor(x_encoded), si, bo)
+        return si.numpy(), bo.numpy()
+
+    def check(self, kvs, x_encoded):
+        si, bo = self.run_histogram(kvs, x_encoded)
+        keys = ref.bucket_keys(kvs, x_encoded)
+        counts = np.bincount(keys, minlength=len(bo) - 1)
+        np.testing.assert_array_equal(bo, np.concatenate(([0], np.cumsum(counts))))
+        np.testing.assert_array_equal(np.sort(si), np.arange(len(x_encoded)))
+        # Order within a bucket is unspecified; the keys must be sorted.
+        self.assertTrue((np.diff(keys[si]) >= 0).all())
+
+    def test_golden_1d(self):
+        """apply_cases.c encode_and_sort: [3.5, 0.5, 2.5, 1.5] → [1, 3, 2, 0]."""
+        kv = np.arange(5, dtype=np.float32)
+        si, bo = self.run_histogram([kv], np.array([[3.5], [0.5], [2.5], [1.5]], np.float32))
+        np.testing.assert_array_equal(bo, [0, 1, 2, 3, 4])
+        np.testing.assert_array_equal(si, [1, 3, 2, 0])
+
+    def test_random_1d(self):
+        kv = np.arange(101, dtype=np.float32)
+        self.check([kv], self.rng.uniform(0, 100, (20000, 1)).astype(np.float32))
+
+    def test_composite_key_multi_tile_scan(self):
+        """B > SCAN_TILE exercises all three scan passes across workgroups."""
+        kvs = [np.arange(n + 1, dtype=np.float32) for n in (40, 30, 11)]  # B = 13200
+        x = np.stack([self.rng.uniform(0, len(kv) - 1, 30000) for kv in kvs], 1)
+        self.check(kvs, x.astype(np.float32))
+
+    def test_nan_goes_to_bucket_zero(self):
+        kv = np.arange(9, dtype=np.float32)
+        x = self.rng.uniform(0, 8, (500, 1)).astype(np.float32)
+        x[::7] = np.nan
+        self.check([kv], x)
+
+    def test_oversized_sample_indices(self):
+        axes = [gsvk.upload_axis(self.dev, np.arange(5, dtype=np.float32))]
+        si = self.dev.zeros((10,), np.int32)
+        bo = self.dev.zeros((5,), np.int32)
+        gsvk.histogram(axes, self.dev.tensor(np.array([[3.5], [0.5]], np.float32)), si, bo)
+        np.testing.assert_array_equal(si.numpy()[:2], [1, 0])
+
+    def test_validation(self):
+        axes = [gsvk.upload_axis(self.dev, np.arange(5, dtype=np.float32))]
+        xe = self.dev.zeros((4, 1))
+        with self.assertRaises(gsvk.ShapeError):
+            gsvk.histogram(axes, xe, self.dev.zeros((4,), np.int32), self.dev.zeros((4,), np.int32))
+        with self.assertRaises(gsvk.ShapeError):
+            gsvk.histogram(axes, xe, self.dev.zeros((3,), np.int32), self.dev.zeros((5,), np.int32))
+
+
+class Permute(unittest.TestCase):
+    def setUp(self):
+        self.dev = test_device()
+        self.rng = np.random.default_rng(9)
+
+    def test_round_trip(self):
+        for lanes in (1, 3, 4, 17):
+            src = self.rng.standard_normal((3000, lanes)).astype(np.float32)
+            perm = self.rng.permutation(3000).astype(np.int32)
+            S, P = self.dev.tensor(src), self.dev.tensor(perm)
+            mid, back = self.dev.zeros(src.shape), self.dev.zeros(src.shape)
+            gsvk.permute(S, mid, P)
+            np.testing.assert_array_equal(mid.numpy(), src[perm])
+            gsvk.permute(mid, back, P, inverse=True)
+            np.testing.assert_array_equal(back.numpy(), src)
+
+    def test_alias_rejected(self):
+        t = self.dev.zeros((4, 1))
+        with self.assertRaises(gsvk.InvalidError):
+            gsvk.permute(t, t, self.dev.zeros((4,), np.int32))
+
+
+class SortedApply(unittest.TestCase):
+    """encode → histogram → permute → apply → unpermute equals raw apply."""
+
+    def setUp(self):
+        self.dev = test_device()
+        self.rng = np.random.default_rng(11)
+
+    def test_golden_encode_and_sort(self):
+        """apply_cases.c gs_test_encode_and_sort, end to end."""
+        dev = self.dev
+        axes = [gsvk.upload_axis(dev, np.arange(5, dtype=np.float32))]
+        tpb = [gsvk.upload_basis(dev, tent_coefficients(4))]
+        x = dev.tensor(np.array([[3.5], [0.5], [2.5], [1.5]], np.float32))
+        xe, xs = dev.zeros((4, 1)), dev.zeros((4, 1))
+        primal = dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
+        dual, dual_s = dev.zeros((4, 1)), dev.zeros((4, 1))
+        si, bo = dev.zeros((4,), np.int32), dev.zeros((5,), np.int32)
+        gsvk.encode(axes, x, xe)
+        np.testing.assert_allclose(xe.numpy()[:, 0], [3.5, 0.5, 2.5, 1.5], atol=1e-6)
+        gsvk.histogram(axes, xe, si, bo)
+        gsvk.permute(xe, xs, si)
+        gsvk.apply(tpb, xs, primal, dual_s)
+        gsvk.permute(dual_s, dual, si, inverse=True)
+        np.testing.assert_allclose(dual.numpy()[:, 0], [25, 15, 35, 25], rtol=1e-6)
+
+    def test_random_forward_and_adjoint(self):
+        dev = self.dev
+        extents = [12, 9, 6]
+        coefs, strides, tables, _, primal, dual = random_problem(self.rng, extents, 4, 20000, 4)
+        kvs = [np.sort(self.rng.uniform(-3, 3, e + 1)).astype(np.float32) for e in extents]
+        xw = np.stack([self.rng.uniform(kv[0], kv[-1], 20000) for kv in kvs], 1).astype(np.float32)
+        axes = [gsvk.upload_axis(dev, kv) for kv in kvs]
+        tpb = upload_tpb(dev, coefs, strides, tables)
+        n = len(xw)
+
+        xe = dev.zeros(xw.shape)
+        gsvk.encode(axes, dev.tensor(xw), xe)
+        si = dev.zeros((n,), np.int32)
+        bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
+        gsvk.histogram(axes, xe, si, bo)
+        xs = dev.zeros(xw.shape)
+        gsvk.permute(xe, xs, si)
+        x_enc = xe.numpy()
+
+        # forward
+        P, Ds, D = dev.tensor(primal), dev.zeros(dual.shape), dev.zeros(dual.shape)
+        gsvk.apply(tpb, xs, P, Ds)
+        gsvk.permute(Ds, D, si, inverse=True)
+        want = expected(coefs, strides, tables, x_enc, primal, dual, False)
+        self.assertLess(rel_err(D.numpy(), want), 2e-5)
+
+        # adjoint: permute dual into sort order, no inverse afterwards
+        Dd, Dds, Pa = dev.tensor(dual), dev.zeros(dual.shape), dev.zeros(primal.shape)
+        gsvk.permute(Dd, Dds, si)
+        gsvk.apply(tpb, xs, Pa, Dds, adjoint=True)
+        want = expected(coefs, strides, tables, x_enc, primal, dual, True)
+        self.assertLess(rel_err(Pa.numpy(), want), 2e-5)
+
+
+if __name__ == '__main__':
+    unittest.main()
