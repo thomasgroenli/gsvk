@@ -12,7 +12,7 @@ concat buffer) must invalidate on exactly these mutations, so this is the
 gate for any change to them.
 
 The unit test runs $GSVK_STRESS_SEEDS seeds (default 2) of
-$GSVK_STRESS_OPS ops (default 800). For long runs:
+$GSVK_STRESS_OPS ops (default 300; gates use 4 x 1500). For long runs:
 
     python -m tests.test_stress --seed 3 --ops 5000 [--keep-going]
 """
@@ -401,7 +401,7 @@ class StressDifferential(unittest.TestCase):
         dev = device_under_test()
         if not gsvk.kernel.kernel_for(dev).encode_slots:
             self.skipTest('encode family needs VK_KHR_push_descriptor')
-        n_ops = int(os.environ.get('GSVK_STRESS_OPS', '800'))
+        n_ops = int(os.environ.get('GSVK_STRESS_OPS', '300'))
         for seed in range(int(os.environ.get('GSVK_STRESS_SEEDS', '2'))):
             with self.subTest(seed=seed):
                 Stress(dev, seed).run(n_ops)

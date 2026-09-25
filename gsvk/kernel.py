@@ -71,6 +71,7 @@ _UBO = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 _COMPUTE = vk.VK_PIPELINE_BIND_POINT_COMPUTE
 _WHOLE = vk.VK_WHOLE_SIZE & UINT64_MAX
 _vkQueueSubmit = vk.vkQueueSubmit  # hot path; see device.py
+_VK_SUCCESS = vk.VK_SUCCESS
 
 
 def _load_spv(name: str) -> bytes:
@@ -318,11 +319,18 @@ class RingSlot:
 
     def submit(self, op: str, wait: bool) -> None:
         dev = self.dev
+        # Claim the value before the call, so an exception raised after an
+        # accepted submit (Ctrl-C) cannot leave it unrecorded; give it back
+        # only when the driver reports failure (the semaphore is untouched).
         w, s = dev.next_signal()
         self._wait_v.value = w
         self._signal_v.value = s
-        self.signal_value = s
-        check(_vkQueueSubmit(dev.queue, 1, self._si_ref, None), op)
+        prev, self.signal_value = self.signal_value, s
+        r = _vkQueueSubmit(dev.queue, 1, self._si_ref, None)
+        if r is not _VK_SUCCESS and r != 0:
+            dev.last_signal = w
+            self.signal_value = prev
+            check(r, op)
         if wait:
             dev.wait_value(s, op)
 
@@ -625,6 +633,7 @@ class Kernel:
                                     meta, pipe, group_x, lay)
 
         if sig != slot.sig:
+            slot.sig = None  # re-set only once the recording completes
             slot.write_meta(meta)
             self._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
             if self.push_descriptor is None:
@@ -1070,11 +1079,11 @@ class _PerfQuery:
             try:
                 # The profile dispatch reads the same meta/descriptors the
                 # normal path will; force the slot to re-record afterwards.
+                slot.sig = None
                 slot.write_meta(meta)
                 kernel._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
                 if kernel.push_descriptor is None:
                     vk.vkUpdateDescriptorSets(d, 6, slot.writes, 0, None)
-                slot.sig = None
                 _begin(cmd, one_time=True, op='perf')
                 vk.vkCmdResetQueryPool(cmd, pool, 0, 1)
                 vk.vkCmdBeginQuery(cmd, pool, 0, 0)

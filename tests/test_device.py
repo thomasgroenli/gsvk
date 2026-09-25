@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import numpy as np
+import volkano as vk
 
 import gsvk
 from gsvk import reference as ref
@@ -53,6 +55,43 @@ class Tensors(unittest.TestCase):
         listing = gsvk.devices()
         self.assertTrue(listing)
         self.assertEqual(listing[self.dev.index][1], self.dev.name)
+
+
+class FailurePaths(unittest.TestCase):
+    def setUp(self):
+        self.dev = device_under_test()
+
+    def test_failed_transfer_submit_gives_back_its_timeline_value(self):
+        t = self.dev.tensor(np.arange(8, dtype=np.float32))
+        before = self.dev.last_signal
+        oom = vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+        with mock.patch.object(vk, 'vkQueueSubmit', return_value=oom):
+            with self.assertRaises(gsvk.VulkanError):
+                t.zero()
+        self.assertEqual(self.dev.last_signal, before)
+        t.write(np.ones(8, np.float32))  # would wait forever on the lost value
+        np.testing.assert_array_equal(t.numpy(), 1)
+
+    def test_interrupted_transfer_wait(self):
+        """A transfer whose wait is interrupted still owns staging and the
+        transfer cmd buffer; the next transfer must wait for it first."""
+        dev = self.dev
+        a = dev.zeros((4096,))
+        real = type(dev).wait_value
+        state = {'armed': True}
+
+        def interrupt_once(self_, value, op):
+            if state.pop('armed', False):
+                raise KeyboardInterrupt
+            return real(self_, value, op)
+        with mock.patch.object(type(dev), 'wait_value', interrupt_once):
+            with self.assertRaises(KeyboardInterrupt):
+                a.write(np.full(4096, 1, np.float32))
+        self.assertTrue(dev._xfer_pending)
+        b = dev.tensor(np.full(4096, 2, np.float32))
+        self.assertEqual(dev._xfer_pending, 0)
+        np.testing.assert_array_equal(a.numpy(), 1)
+        np.testing.assert_array_equal(b.numpy(), 2)
 
 
 class Reference(unittest.TestCase):

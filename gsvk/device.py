@@ -241,6 +241,7 @@ class Device:
         check(vk.vkCreateCommandPool(self.device, cpci.ref, None, self._xfer_pool.ref),
               'vkCreateCommandPool(transfer)')
         self._xfer_cmd = self.allocate_command_buffer(self._xfer_pool)
+        self._xfer_pending = 0   # transfer whose wait was interrupted (e.g. Ctrl-C)
         self._staging = None  # (buffer, memory, capacity, np.uint8 view)
 
         self._tensors: weakref.WeakSet = weakref.WeakSet()
@@ -363,7 +364,12 @@ class Device:
             pWaitDstStageMask=self.all_commands_stage.ptr,
             commandBufferCount=1, pCommandBuffers=cmd.ptr,
             signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
-        check(vk.vkQueueSubmit(self.queue, 1, si.ref, None), op)
+        r = vk.vkQueueSubmit(self.queue, 1, si.ref, None)
+        if r is not _VK_SUCCESS and r != 0:
+            # Not submitted: give the value back, or every later wait on the
+            # timeline would block forever on a value nothing will signal.
+            self.last_signal = wait_v
+            check(r, op)
         if wait:
             self.wait_value(signal_v, op)
         return signal_v
@@ -431,6 +437,13 @@ class Device:
             st = self._staging = (buf, mem, cap, view)
         return st
 
+    def _xfer_ready(self, op: str) -> None:
+        """Before touching staging or the transfer cmd buffer: finish a
+        transfer whose wait was interrupted, which may still be using both."""
+        if self._xfer_pending:
+            self.wait_value(self._xfer_pending, op)
+            self._xfer_pending = 0
+
     def _record_and_submit(self, record, op: str) -> None:
         cmd = self._xfer_cmd
         check(vk.vkResetCommandBuffer(cmd, 0), f'{op}: reset')
@@ -439,7 +452,9 @@ class Device:
         check(vk.vkBeginCommandBuffer(cmd, cbi.ref), f'{op}: begin')
         record(cmd)
         check(vk.vkEndCommandBuffer(cmd), f'{op}: end')
-        self.submit(cmd, op, wait=True)
+        self._xfer_pending = self.submit(cmd, op, wait=False)
+        self.wait_value(self._xfer_pending, op)
+        self._xfer_pending = 0
 
     def write(self, tensor: 'Tensor', array: np.ndarray) -> None:
         data = np.ascontiguousarray(array, dtype=tensor.dtype)
@@ -448,6 +463,7 @@ class Device:
         if tensor.nbytes == 0:
             return
         with self.lock:
+            self._xfer_ready('Tensor.write')
             buf, _, _, view = self._staging_view(tensor.nbytes)
             view[:tensor.nbytes] = data.view(np.uint8).reshape(-1)
             region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
@@ -459,6 +475,7 @@ class Device:
         if tensor.nbytes == 0:
             return np.zeros(tensor.shape, tensor.dtype)
         with self.lock:
+            self._xfer_ready('Tensor.read')
             buf, _, _, view = self._staging_view(tensor.nbytes)
             region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
             self._record_and_submit(
@@ -470,6 +487,7 @@ class Device:
         if tensor.nbytes == 0:
             return
         with self.lock:
+            self._xfer_ready('Tensor.zero')
             self._record_and_submit(
                 lambda cmd: vk.vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0),
                 'Tensor.zero')
@@ -480,6 +498,7 @@ class Device:
         if src.nbytes == 0:
             return
         with self.lock:
+            self._xfer_ready('Tensor.copy')
             region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=src.nbytes)
             self._record_and_submit(
                 lambda cmd: vk.vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, 1, region.ref),

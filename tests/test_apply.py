@@ -227,6 +227,40 @@ class RecordingCache(unittest.TestCase):
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), 13 * want), TOL)
 
+    def test_failed_recording_is_not_replayed(self):
+        """An exception while re-recording a slot must drop the slot's old
+        signature; a later matching call would replay a half-recorded buffer."""
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X, P, A = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
+        n = gsvk.kernel.RING_SIZE
+        for _ in range(n):   # every slot records the call on A
+            gsvk.apply(tpb, X, P, A)
+        B = self.dev.zeros(dual.shape)
+        with mock.patch.object(gsvk.kernel.Kernel, '_record_apply_body',
+                               side_effect=RuntimeError('interrupted')):
+            with self.assertRaises(RuntimeError):
+                gsvk.apply(tpb, X, P, B)
+        A.zero()
+        for _ in range(n):
+            gsvk.apply(tpb, X, P, A)
+        want = expected(coefs, strides, tables, x, primal, dual, False)
+        self.assertLess(rel_err(A.numpy(), n * want), TOL)
+
+    def test_failed_submit_gives_back_its_timeline_value(self):
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6], 3, 200, 2)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
+        before = self.dev.last_signal
+        oom = gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+        with mock.patch.object(gsvk.kernel, '_vkQueueSubmit', return_value=oom):
+            with self.assertRaises(gsvk.VulkanError):
+                gsvk.apply(tpb, X, P, D)
+        self.assertEqual(self.dev.last_signal, before)
+        gsvk.apply(tpb, X, P, D)  # would wait forever on the lost value
+        want = expected(coefs, strides, tables, x, primal, dual, False)
+        self.assertLess(rel_err(D.numpy(), want), TOL)
+
     def test_input_contents_are_reread(self):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
