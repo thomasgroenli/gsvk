@@ -117,7 +117,7 @@ class Knobs(unittest.TestCase):
             dev = self.dev
             tpb, X, *_ , dual = self.probe()
             P = dev.tensor(np.ones((6, 5, 4), np.float32))
-            n = gsvk.kernel.RING_SIZE
+            n = gsvk.kernel.APPLY_RECORDINGS  # each call misses: up to n in flight
             for _ in range(10 * n):
                 d = dev.empty(dual.shape)
                 gsvk.apply(tpb, X, P, d)

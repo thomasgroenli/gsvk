@@ -66,6 +66,40 @@ class RecordingCacheHits(unittest.TestCase):
         self.assertLess(rel_err(D.numpy(), 2 * K.RING_SIZE * want), 2e-5)
 
 
+    def test_period_five_pattern_hits(self):
+        """A call pattern cycling through 5 signatures re-recorded every call
+        with a round-robin ring of 4; the key-indexed cache holds it."""
+        duals = [self.dev.zeros(self.D.shape) for _ in range(5)]
+        self.run_all(duals)   # one recording per signature
+        self.assertEqual(recordings(lambda: [self.run_all(duals) for _ in range(3)]), 0)
+
+    def run_all(self, duals):
+        for d in duals:
+            gsvk.apply(self.tpb, self.X, self.P, d)
+
+    def test_sort_iteration_replays(self):
+        """encode -> histogram -> permute -> apply -> unpermute, repeated with
+        the same tensors, records nothing after the first iteration."""
+        dev = self.dev
+        if not K.kernel_for(dev).encode_slots:
+            self.skipTest('encode family needs VK_KHR_push_descriptor')
+        axes = [gsvk.upload_axis(dev, np.linspace(0, 1, n + 1, dtype=np.float32)) for n in (6, 5)]
+        xw = dev.tensor(self.rng.uniform(0, 1, (500, 2)).astype(np.float32))
+        xe, xs = dev.zeros((500, 2)), dev.zeros((500, 2))
+        si = dev.zeros((500,), np.int32)
+        bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
+        ds, d = dev.zeros(self.D.shape), dev.zeros(self.D.shape)
+
+        def iteration():
+            gsvk.encode(axes, xw, xe)
+            gsvk.histogram(axes, xe, si, bo)
+            gsvk.permute(xe, xs, si)
+            gsvk.apply(self.tpb, xs, self.P, ds)
+            gsvk.permute(ds, d, si, inverse=True)
+        iteration()
+        self.assertEqual(recordings(lambda: [iteration() for _ in range(3)]), 0)
+
+
 class VariantCount(unittest.TestCase):
     """n_samples / n_channels ride the meta UBO (TUNING §1.8, §1.9): they
     must not add pipeline variants within one MAX_CACHED_CH tier."""

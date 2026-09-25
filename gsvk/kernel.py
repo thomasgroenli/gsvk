@@ -9,11 +9,11 @@ structure mirrors the C file section by section:
   - Per-shader :class:`PipelineSlot`: descriptor-set layout, pipeline
     layout and shader module built once; variant pipelines compiled
     lazily per spec-constant tuple and kept for the slot's lifetime.
-  - RING_SIZE :class:`RingSlot` per ring (apply, encode): each owns a
+  - Recording caches: APPLY_RECORDINGS :class:`RingSlot` for apply and
+    RING_SIZE per encode-family op, each a key-indexed LRU. A slot owns a
     cmd buffer, a persistently-mapped meta UBO, a concat buffer for
-    ndim > 1 and scratch for the histogram passes.
-  - Apply's cmd-buffer signature cache: when a call's inputs match the
-    slot's last recording, the cmd buffer is resubmitted as-is.
+    ndim > 1 and scratch for the histogram passes; a call whose key is
+    cached resubmits that slot's cmd buffer as-is (Kernel._claim).
 
 Tuning defaults, driver quirks, env knobs and the extension matrix are
 in docs/TUNING.md; comments below point at its section numbers.
@@ -44,7 +44,8 @@ from .validate import (MAX_NDIM, validate_apply_inputs, validate_encode_inputs,
 log = logging.getLogger('gsvk')
 
 LOCAL_SIZE_X = 256   # encode-family shaders' local_size_x
-RING_SIZE = 4        # per-ring in-flight slot count
+RING_SIZE = 4        # recordings kept per encode-family op (encode, histogram, permute)
+APPLY_RECORDINGS = 8  # apply recordings kept (key-indexed LRU)
 SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
@@ -331,10 +332,14 @@ class _Scratch:
 
 
 class RingSlot:
-    """Everything one in-flight submission owns. §1.6, §3.1."""
+    """One cached recording and everything it owns. §1.6."""
 
-    def __init__(self, dev: Device, pool, meta_ints: int, n_writes: int):
+    def __init__(self, dev: Device, pool, meta_ints: int, n_writes: int, index: int = 0):
         self.dev = dev
+        self.index = index                      # timestamp queries 2*index, 2*index+1
+        self.key = None                         # identity of the recording; None = empty
+        self.last_use = 0                       # LRU tick
+        self.simultaneous = False               # recorded with SIMULTANEOUS_USE
         self.cmd = dev.allocate_command_buffer(pool)
         self.cmd_handle = self.cmd.value   # raw handle for Device.enqueue
         self.ds = vk.VkDescriptorSet()          # non-push-descriptor apply path only
@@ -342,7 +347,6 @@ class RingSlot:
         self.concat = _Scratch(dev)             # ndim > 1: coefs|tables, or kv
         self.enc_counts = _Scratch(dev)         # histogram cursors
         self.scan_partials = _Scratch(dev)      # 3-pass scan tile sums
-        self.sig = None                         # apply recording signature
         self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
         self.meta_ubo, self.meta_mem, raw, _ = dev.create_host_visible(
             4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
@@ -399,6 +403,15 @@ class RingSlot:
         self.enc_counts.destroy()
         self.scan_partials.destroy()
         self.dev.destroy_buffer(self.meta_ubo, self.meta_mem)
+
+
+def _last_use(s) -> int:
+    return s.last_use
+
+
+def _record_flags() -> int:
+    """Recordings made under async may be resubmitted while still pending."""
+    return _SIMULTANEOUS if knobs.async_dispatch() else 0
 
 
 def _begin(cmd, op: str, flags: int = 0) -> None:
@@ -508,10 +521,10 @@ class Kernel:
         self.desc_pool = vk.VkDescriptorPool()
         if not use_push:
             sizes = (vk.VkDescriptorPoolSize * 2)()
-            sizes[0].type, sizes[0].descriptorCount = _SSBO, RING_SIZE * 5 + 4
-            sizes[1].type, sizes[1].descriptorCount = _UBO, RING_SIZE
+            sizes[0].type, sizes[0].descriptorCount = _SSBO, APPLY_RECORDINGS * 5 + 4
+            sizes[1].type, sizes[1].descriptorCount = _UBO, APPLY_RECORDINGS
             dpci = vk.VkDescriptorPoolCreateInfo(
-                sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=RING_SIZE,
+                sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=APPLY_RECORDINGS,
                 poolSizeCount=2, pPoolSizes=sizes)
             check(vk.vkCreateDescriptorPool(d, dpci.ref, None, self.desc_pool.ref),
                   'vkCreateDescriptorPool')
@@ -533,9 +546,10 @@ class Kernel:
                     dev, f'kernel_{name}_tuned', _ENCODE_BINDINGS, True, self.pipeline_cache,
                     stats_fns)
 
-        self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 6)
-                           for _ in range(RING_SIZE)]
-        self.apply_idx = 0
+        self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 6, i)
+                           for i in range(APPLY_RECORDINGS)]
+        self._apply_index: dict = {}   # recording key -> slot
+        self._tick = 0
         if not use_push:
             for s in self.apply_ring:
                 dsai = vk.VkDescriptorSetAllocateInfo(
@@ -546,11 +560,18 @@ class Kernel:
                       'vkAllocateDescriptorSets')
         for s in self.apply_ring:
             s.preset(_APPLY_BINDINGS, 5)
-        self.encode_ring = ([RingSlot(dev, self.cmd_pool, ENCODE_META_INTS, 5)
-                             for _ in range(RING_SIZE)] if self.encode_slots else [])
-        for s in self.encode_ring:
-            s.preset(_ENCODE_BINDINGS, 4)
-        self.encode_idx = 0
+        # One recording cache per encode-family op: a sort iteration runs 5
+        # ops, so a shared ring of 4 would evict on every call.
+        self.enc_rings: dict[str, list] = {}
+        self._enc_index: dict[str, dict] = {}
+        if self.encode_slots:
+            for name in ('encode', 'histogram', 'permute'):
+                ring = [RingSlot(dev, self.cmd_pool, ENCODE_META_INTS, 5, i)
+                        for i in range(RING_SIZE)]
+                for s in ring:
+                    s.preset(_ENCODE_BINDINGS, 4)
+                self.enc_rings[name] = ring
+                self._enc_index[name] = {}
 
         # Timestamp query pool: 2 per apply slot. §5 (GS_VK_TUNED_DEBUG).
         self.ts_period_ns = float(props.limits.timestampPeriod)
@@ -563,14 +584,14 @@ class Kernel:
         if int(qfp[dev.queue_family].timestampValidBits) > 0:
             qpci = vk.VkQueryPoolCreateInfo(sType=vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                             queryType=vk.VK_QUERY_TYPE_TIMESTAMP,
-                                            queryCount=2 * RING_SIZE)
+                                            queryCount=2 * APPLY_RECORDINGS)
             if vk.vkCreateQueryPool(d, qpci.ref, None, self.query_pool.ref) is vk.VK_SUCCESS:
                 self.ts_supported = True
         self._ts = (ctypes.c_uint64 * 2)()
         # Timestamps on/off (re-records on change: do_ts is in the signature);
         # stderr print stays tied to the env knob. Bench reads gpu_times.
         self.timestamps = self.ts_supported and knobs.debug_enabled()
-        self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, idx, gpu_ns)
+        self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, slot, gpu_ns)
         self.last_apply_spec: tuple = ()  # spec tuple of the latest apply (bench provenance)
 
         # Reusable scratch for apply metas and recorded copy regions.
@@ -613,22 +634,68 @@ class Kernel:
                                f'maxComputeWorkGroupCount[0]={self.max_group_x}')
         return groups
 
-    def _claim(self, ring, attr: str, op: str) -> RingSlot:
-        """Next slot of ``ring``; under async, wait for its prior submission."""
-        idx = getattr(self, attr)
-        setattr(self, attr, (idx + 1) % RING_SIZE)
-        slot = ring[idx]
-        if knobs.async_dispatch():
-            slot.wait(f'{op}: slot reuse')
-            if slot.ts_pending is not None:
+    def _claim(self, ring, index: dict, key, op: str):
+        """The recording for ``key`` in ``ring`` (a key-indexed LRU); returns
+        ``(slot, hit)``.
+
+        Hit: the slot already holds key's recording and is resubmitted as-is.
+        A hit writes no meta or descriptors, so a recording made with
+        SIMULTANEOUS_USE may be resubmitted while its previous run is still
+        pending; the timeline orders the GPU side. Otherwise (sync
+        recordings, or timestamps still to be read) it waits first.
+        Miss: the least-recently-used slot that has retired is cleared for
+        re-recording (known completed value first, then one counter read;
+        only if every slot is in flight does it wait for the LRU one).
+        """
+        self._tick += 1
+        dev = self.dev
+        slot = index.get(key)
+        if slot is not None:
+            if slot.signal_value > dev.completed and (
+                    not slot.simultaneous or slot.ts_pending is not None):
+                slot.wait(f'{op}: slot reuse')
+            if slot.ts_pending is not None and slot.signal_value <= dev.completed:
                 self._read_ts(slot)
-        return slot
+            slot.last_use = self._tick
+            return slot, True
+        victim = None
+        for done in (dev.completed, None):
+            if done is None:
+                done = dev.completed_value()
+            for s in ring:
+                if s.signal_value <= done and (victim is None or s.last_use < victim.last_use):
+                    victim = s
+            if victim is not None:
+                break
+        if victim is None:
+            victim = min(ring, key=_last_use)
+            victim.wait(f'{op}: slot reuse')
+        if victim.ts_pending is not None:
+            self._read_ts(victim)
+        self._forget(victim, index)
+        victim.last_use = self._tick
+        return victim, False
+
+    @staticmethod
+    def _forget(slot: RingSlot, index: dict) -> None:
+        """Drop ``slot``'s recording from the cache (before any slot mutation)."""
+        if slot.key is not None and index.get(slot.key) is slot:
+            del index[slot.key]
+        slot.key = None
+
+    @staticmethod
+    def _commit(slot: RingSlot, index: dict, key, flags: int) -> None:
+        """``slot`` now holds a complete recording for ``key``."""
+        slot.key = key
+        slot.simultaneous = flags == _SIMULTANEOUS
+        index[key] = slot
 
     def _read_ts(self, slot: RingSlot) -> None:
         """Read a retired apply submission's timestamps. Only valid once the
         slot's signal has been waited on: until the recorded vkCmdResetQueryPool
         executes, the queries still hold the previous submission's values."""
-        adjoint, ndim, n_samples, idx = slot.ts_pending
+        adjoint, ndim, n_samples = slot.ts_pending
+        idx = slot.index
         slot.ts_pending = None
         r = vk.vkGetQueryPoolResults(self.dev.device, self.query_pool, 2 * idx, 2,
                                      ctypes.sizeof(self._ts), self._ts, 8,
@@ -659,11 +726,6 @@ class Kernel:
 
         lay = _ApplyLayout(tpb, self.ssbo_align)
         op = 'apply'
-        slot_idx = self.apply_idx
-        slot = self._claim(self.apply_ring, 'apply_idx', op)
-        if ndim > 1:
-            slot.concat.ensure(lay.table_base + lay.table_bytes)
-
         meta = self._meta
         meta[:] = 0
         meta[0], meta[1], meta[3] = n_samples, n_channels, 1 if adjoint else 0
@@ -710,19 +772,16 @@ class Kernel:
         chunk = wg_size * tile_k
         group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
         do_ts = self.timestamps
-        ts_lo = 2 * slot_idx
 
-        # Recording signature. Tensors are identified by uid (VkBuffer
-        # handles can be recycled by the driver); the concat buffer by
-        # its regrow generation. For ndim > 1 the recorded copies read
-        # the per-dim source tensors, so their uids are part of the key.
-        if ndim == 1:
-            sources = (tpb[0].coefficients.uid, tpb[0].table.uid)
-        else:
-            sources = (slot.concat.generation,
-                       *[(b.coefficients.uid, b.table.uid) for b in tpb])
-        sig = (meta.tobytes(), handle_value(pipe), group_x, do_ts,
-               x_encoded.uid, primal.uid, dual.uid, sources)
+        # Recording key. Tensors are identified by uid (VkBuffer handles
+        # can be recycled by the driver). For ndim > 1 the recording copies
+        # the per-dim source tensors into the slot's concat buffer, so their
+        # uids are part of the key; the meta covers every shape and offset.
+        key = (meta.tobytes(), handle_value(pipe), group_x, do_ts,
+               x_encoded.uid, primal.uid, dual.uid,
+               tuple([(b.coefficients.uid, b.table.uid) for b in tpb]))
+        index = self._apply_index
+        slot, hit = self._claim(self.apply_ring, index, key, op)
 
         # The profiled dispatch is this call's apply (it accumulates);
         # dispatching again would add the contribution twice.
@@ -730,14 +789,17 @@ class Kernel:
                 self, slot, tpb, x_encoded, primal, dual, adjoint, meta, pipe, group_x, lay):
             return
 
-        if sig != slot.sig:
-            slot.sig = None  # re-set only once the recording completes
+        if not hit:
+            if ndim > 1:
+                slot.concat.ensure(lay.table_base + lay.table_bytes)
             slot.write_meta(meta)
             self._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
             if self.push_descriptor is None:
                 _vkUpdateDescriptorSets(dev.device, 6, slot.writes, 0, None)
             cmd = slot.cmd
-            _begin(cmd, op)  # re-submittable on cache hits
+            flags = _record_flags()
+            _begin(cmd, op, flags)  # re-submittable on cache hits
+            ts_lo = 2 * slot.index
             if do_ts:
                 _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
                 _vkCmdWriteTimestamp(cmd, _ST_TOP, self.query_pool, ts_lo)
@@ -745,12 +807,12 @@ class Kernel:
             if do_ts:
                 _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
             _end(cmd, op)
-            slot.sig = sig
+            self._commit(slot, index, key, flags)
 
         sync = not knobs.async_dispatch()
         slot.submit(op, wait=sync)
         if do_ts:
-            slot.ts_pending = (adjoint, ndim, n_samples, slot_idx)
+            slot.ts_pending = (adjoint, ndim, n_samples)
             if sync:
                 self._read_ts(slot)
 
@@ -812,9 +874,13 @@ class Kernel:
         em[0], em[1], em[3] = n_samples, B, stride
         return em
 
-    def _finish(self, slot: RingSlot, op: str) -> None:
+    def _claim_enc(self, name: str, key, op: str):
+        return self._claim(self.enc_rings[name], self._enc_index[name], key, op)
+
+    def _finish(self, slot: RingSlot, name: str, key, flags: int, op: str) -> None:
+        """End a new encode-family recording and cache it under ``key``."""
         _end(slot.cmd, op)
-        slot.submit(op, wait=not knobs.async_dispatch())
+        self._commit(slot, self._enc_index[name], key, flags)
 
     def encode(self, axes, x_world: Tensor, x_encoded: Tensor) -> None:
         """Per-sample world → encoded; no sort. One dispatch."""
@@ -829,7 +895,12 @@ class Kernel:
         kv_bytes = 4 * sum(kv_counts)
         groups = self._check_groups(-(-n_samples // LOCAL_SIZE_X), op)
 
-        slot = self._claim(self.encode_ring, 'encode_idx', op)
+        # The meta and every binding follow from these tensors' shapes.
+        key = (x_world.uid, x_encoded.uid, tuple([a.kv.uid for a in axes]))
+        slot, hit = self._claim_enc('encode', key, op)
+        if hit:
+            slot.submit(op, wait=not knobs.async_dispatch())
+            return
         if ndim > 1:
             slot.concat.ensure(kv_bytes)
         em = self._encode_meta(n_samples, B=axes[0].kv.shape[0] - 1)
@@ -840,7 +911,8 @@ class Kernel:
         pipe = pslot.get((ndim,))
 
         cmd = slot.cmd
-        _begin(cmd, op, _ONE_TIME)
+        flags = _record_flags()
+        _begin(cmd, op, flags)
         if ndim > 1:
             region = self._region
             rref = region.ref
@@ -856,7 +928,8 @@ class Kernel:
         self._push5(cmd, slot, pslot.pll, x_world.buffer, x_encoded.buffer, kv, x_world.buffer,
                     kv_range)
         _vkCmdDispatch(cmd, groups, 1, 1)
-        self._finish(slot, op)
+        self._finish(slot, 'encode', key, flags, op)
+        slot.submit(op, wait=not knobs.async_dispatch())
 
     def histogram(self, axes, x_encoded: Tensor, sample_indices: Tensor,
                   bucket_offsets: Tensor) -> None:
@@ -877,7 +950,12 @@ class Kernel:
         groups = self._check_groups(-(-n_samples // LOCAL_SIZE_X), op)
         self._check_groups(scan_tiles, op)
 
-        slot = self._claim(self.encode_ring, 'encode_idx', op)
+        key = (x_encoded.uid, sample_indices.uid, bucket_offsets.uid,
+               tuple([a.kv.uid for a in axes]))
+        slot, hit = self._claim_enc('histogram', key, op)
+        if hit:
+            slot.submit(op, wait=not knobs.async_dispatch())
+            return
         slot.scan_partials.ensure(4 * scan_tiles)
         slot.enc_counts.ensure(4 * B)
         em = self._encode_meta(n_samples, B=B)
@@ -889,7 +967,8 @@ class Kernel:
         pipe_idx = p_idx.get((ndim,))
 
         cmd = slot.cmd
-        _begin(cmd, op, _ONE_TIME)
+        flags = _record_flags()
+        _begin(cmd, op, flags)
         xe, bo, si = x_encoded.buffer, bucket_offsets.buffer, sample_indices.buffer
         dummy = xe
         partials = slot.scan_partials.buf
@@ -928,7 +1007,8 @@ class Kernel:
         _vkCmdBindPipeline(cmd, _COMPUTE, pipe_idx)
         self._push5(cmd, slot, p_idx.pll, xe, bo, slot.enc_counts.buf, si, 4 * B)
         _vkCmdDispatch(cmd, groups, 1, 1)
-        self._finish(slot, op)
+        self._finish(slot, 'histogram', key, flags, op)
+        slot.submit(op, wait=not knobs.async_dispatch())
 
     def permute(self, src: Tensor, dst: Tensor, sample_indices: Tensor, lanes: int,
                 inverse: bool) -> None:
@@ -943,16 +1023,20 @@ class Kernel:
             raise InvalidError(f'{op}: zero-width rows')
         groups = self._check_groups(-(-(n_samples * lanes) // LOCAL_SIZE_X), op)
 
-        slot = self._claim(self.encode_ring, 'encode_idx', op)
-        slot.write_meta(self._encode_meta(n_samples, stride=lanes))
-        pipe = pslot.get()
-        cmd = slot.cmd
-        _begin(cmd, op, _ONE_TIME)
-        _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
-        self._push5(cmd, slot, pslot.pll, src.buffer, sample_indices.buffer, dst.buffer,
-                    src.buffer)
-        _vkCmdDispatch(cmd, groups, 1, 1)
-        self._finish(slot, op)
+        key = (inverse, src.uid, dst.uid, sample_indices.uid)
+        slot, hit = self._claim_enc('permute', key, op)
+        if not hit:
+            slot.write_meta(self._encode_meta(n_samples, stride=lanes))
+            pipe = pslot.get()
+            cmd = slot.cmd
+            flags = _record_flags()
+            _begin(cmd, op, flags)
+            _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
+            self._push5(cmd, slot, pslot.pll, src.buffer, sample_indices.buffer, dst.buffer,
+                        src.buffer)
+            _vkCmdDispatch(cmd, groups, 1, 1)
+            self._finish(slot, 'permute', key, flags, op)
+        slot.submit(op, wait=not knobs.async_dispatch())
 
     # ---- lifecycle -------------------------------------------------------------
 
@@ -974,8 +1058,9 @@ class Kernel:
         d = self.dev.device
         self.dev.flush('release')
         vk.vkDeviceWaitIdle(d)
-        for s in self.apply_ring + self.encode_ring:
-            s.destroy()
+        for ring in (self.apply_ring, *self.enc_rings.values()):
+            for s in ring:
+                s.destroy()
         self.apply_slot.destroy()
         for p in self.encode_slots.values():
             p.destroy()
@@ -1173,9 +1258,9 @@ class _PerfQuery:
                 print('[vk_perf] vkAcquireProfilingLockKHR failed; skipping', file=sys.stderr)
                 return False
             try:
-                # The profile dispatch reads the same meta/descriptors the
-                # normal path will; force the slot to re-record afterwards.
-                slot.sig = None
+                # The profile writes this slot's meta and descriptors, so the
+                # slot's recording (if any) no longer matches them.
+                kernel._forget(slot, kernel._apply_index)
                 slot.write_meta(meta)
                 kernel._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
                 if kernel.push_descriptor is None:

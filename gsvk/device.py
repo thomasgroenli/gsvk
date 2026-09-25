@@ -40,6 +40,11 @@ _SLEEP_MARGIN_NS = 150_000
 #: Deferred submissions: up to this many go to the driver in one vkQueueSubmit.
 #: Each vkQueueSubmit boundary costs the GPU ~11-16 µs of idle on NVIDIA.
 BATCH_MAX = 4
+#: Async: submissions allowed ahead of the GPU before enqueue waits. Cached
+#: recordings are resubmitted without waiting for their previous run, so
+#: nothing else bounds the queue; without a cap a burst of tiny calls queued
+#: thousands of submissions and the next read waited 100 ms for them.
+MAX_INFLIGHT = 256
 
 # Hot-path bindings: each `vk.<name>` goes through volkano's module
 # facade (~µs), so the per-call submit / wait path uses these instead.
@@ -304,6 +309,7 @@ class Device:
         self._b_n = 0
         self._b_undo = [None] * n   # (ring slot, previous signal_value) to restore on failure
         self._flushed = 0           # highest timeline value handed to the driver
+        self.completed = 0          # highest timeline value known to have completed
         self._counter_ref = self._counter.ref
 
         # Transfer plumbing: one resettable cmd buffer + a growable staging buffer.
@@ -470,6 +476,9 @@ class Device:
             self.flush(op)
             n = 0
         w = self.last_signal
+        if w - self.completed >= MAX_INFLIGHT:
+            self._throttle(w, op)
+            n = self._b_n
         s = self.last_signal = w + 1
         self._b_cmds[n] = cmd_handle
         v = self._b_vals
@@ -481,9 +490,17 @@ class Device:
             self.flush(op)
         elif n == 0 and check_idle:
             _vkGetSemaphoreCounterValue(self.device, self.timeline, self._counter_ref)
-            if self._counter.value >= self._flushed:
+            done = self._counter.value
+            if done > self.completed:
+                self.completed = done
+            if done >= self._flushed:
                 self.flush(op)
         return s
+
+    def _throttle(self, w: int, op: str) -> None:
+        """Keep at most MAX_INFLIGHT submissions ahead of the GPU."""
+        if w - self.completed_value() >= MAX_INFLIGHT:
+            self.wait_value(w - MAX_INFLIGHT + 1, f'{op}: in-flight cap')
 
     def flush(self, op: str = 'flush') -> None:
         """Hand every deferred submission to the driver in one vkQueueSubmit.
@@ -531,9 +548,14 @@ class Device:
         return signal_v
 
     def completed_value(self) -> int:
-        check(vk.vkGetSemaphoreCounterValue(self.device, self.timeline, self._counter.ref),
-              'vkGetSemaphoreCounterValue')
-        return self._counter.value
+        """Read the timeline counter (also refreshes ``completed``)."""
+        r = _vkGetSemaphoreCounterValue(self.device, self.timeline, self._counter_ref)
+        if r is not _VK_SUCCESS and r != 0:
+            check(r, 'vkGetSemaphoreCounterValue')
+        done = self._counter.value
+        if done > self.completed:
+            self.completed = done
+        return done
 
     def _probe_timed_wait(self) -> bool:
         """Does a short timed wait return on time (the driver spins) or late
@@ -585,6 +607,8 @@ class Device:
             if r is not _VK_SUCCESS:
                 check(r, op)
             dt = _perf_ns() - t0
+            if value > self.completed:
+                self.completed = value
             if dt > 20_000:  # a real wait, not an already-signalled value
                 self._wait_ema = dt if ema == 0.0 else 0.75 * ema + 0.25 * dt
         else:
@@ -597,6 +621,8 @@ class Device:
                     check(r, op)
             else:
                 check(_vkWaitSemaphores(d, wi, UINT64_MAX), op)
+            if value > self.completed:
+                self.completed = value
         g = self._graveyard
         if g and g[0][0] <= value:
             self._reap(value)
