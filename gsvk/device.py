@@ -28,7 +28,7 @@ import volkano as vk
 from volkano.cbase import Pointer, char
 
 from . import _vk, knobs
-from ._vk import VOID_P, UINT64_MAX, check, cstr, void_ptr
+from ._vk import VOID_P, UINT64_MAX, check, cstr, ptr_to, void_ptr
 from .errors import InvalidError
 
 #: Default spin before a host wait blocks, by how the device is waited on
@@ -37,11 +37,15 @@ SPIN_TIMED_NS = 500_000   # one timed vkWaitSemaphores: the driver spins, GIL re
 SPIN_POLL_NS = 64_000     # Python poll loop (drivers that sleep in a timed wait)
 #: A wait expected to take this much longer than the spin sleeps first.
 _SLEEP_MARGIN_NS = 150_000
+#: Deferred submissions: up to this many go to the driver in one vkQueueSubmit.
+#: Each vkQueueSubmit boundary costs the GPU ~11-16 µs of idle on NVIDIA.
+BATCH_MAX = 4
 
 # Hot-path bindings: each `vk.<name>` goes through volkano's module
 # facade (~µs), so the per-call submit / wait path uses these instead.
 _vkWaitSemaphores = vk.vkWaitSemaphores
 _vkQueueSubmit = vk.vkQueueSubmit
+_vkGetSemaphoreCounterValue = vk.vkGetSemaphoreCounterValue
 _vkResetCommandBuffer = vk.vkResetCommandBuffer
 _vkBeginCommandBuffer = vk.vkBeginCommandBuffer
 _vkEndCommandBuffer = vk.vkEndCommandBuffer
@@ -273,7 +277,34 @@ class Device:
         else:
             self._spin_ns = SPIN_TIMED_NS if self._timed_wait else SPIN_POLL_NS
         self._wait_ema = 0.0  # recent wait duration (ns), for long waits
+
         self.all_commands_stage = vk.uint32(vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
+
+        # Deferred submissions (see enqueue): pre-built SubmitInfos, each with
+        # its own command-buffer handle and (wait, signal) timeline values.
+        n = BATCH_MAX
+        self._b_cmds = (ctypes.c_void_p * n)()      # raw VkCommandBuffer handles
+        self._b_vals = (ctypes.c_uint64 * (2 * n))()
+        self._b_tssi = (vk.VkTimelineSemaphoreSubmitInfo * n)()
+        self._b_si = (vk.VkSubmitInfo * n)()
+        for i in range(n):
+            t = self._b_tssi[i]
+            t.sType = vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO
+            t.waitSemaphoreValueCount = t.signalSemaphoreValueCount = 1
+            t.pWaitSemaphoreValues = ptr_to(self._b_vals, vk.uint64, 2 * i)
+            t.pSignalSemaphoreValues = ptr_to(self._b_vals, vk.uint64, 2 * i + 1)
+            # (ptr_to only uses the element type for size and pointer type)
+            si = self._b_si[i]
+            si.sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO
+            si.pNext = ptr_to(self._b_tssi, vk.VkTimelineSemaphoreSubmitInfo, i).cast(VOID_P)
+            si.waitSemaphoreCount = si.commandBufferCount = si.signalSemaphoreCount = 1
+            si.pWaitSemaphores = si.pSignalSemaphores = self.timeline.ptr
+            si.pWaitDstStageMask = self.all_commands_stage.ptr
+            si.pCommandBuffers = ptr_to(self._b_cmds, vk.VkCommandBuffer, i)
+        self._b_n = 0
+        self._b_undo = [None] * n   # (ring slot, previous signal_value) to restore on failure
+        self._flushed = 0           # highest timeline value handed to the driver
+        self._counter_ref = self._counter.ref
 
         # Transfer plumbing: one resettable cmd buffer + a growable staging buffer.
         cpci = vk.VkCommandPoolCreateInfo(
@@ -285,8 +316,9 @@ class Device:
         check(vk.vkCreateCommandPool(self.device, cpci.ref, None, self._xfer_pool.ref),
               'vkCreateCommandPool(transfer)')
         self._xfer_cmd = self.allocate_command_buffer(self._xfer_pool)
-        # Pre-built transfer structs: only the region, the two timeline
-        # values and the recorded buffers change per call.
+        self._xfer_cmd_handle = self._xfer_cmd.value
+        # Pre-built transfer structs: only the region and the recorded
+        # buffers change per call.
         self._x_cbi = vk.VkCommandBufferBeginInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             flags=vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
@@ -297,19 +329,6 @@ class Device:
             sType=vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             srcAccessMask=vk.VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask=vk.VK_ACCESS_HOST_READ_BIT)
         self._x_host_barrier_ref = self._x_host_barrier.ref
-        self._x_wait_v = vk.uint64(0)
-        self._x_signal_v = vk.uint64(0)
-        self._x_tssi = vk.VkTimelineSemaphoreSubmitInfo(
-            sType=vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            waitSemaphoreValueCount=1, pWaitSemaphoreValues=self._x_wait_v.ptr,
-            signalSemaphoreValueCount=1, pSignalSemaphoreValues=self._x_signal_v.ptr)
-        self._x_si = vk.VkSubmitInfo(
-            sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, pNext=void_ptr(self._x_tssi),
-            waitSemaphoreCount=1, pWaitSemaphores=self.timeline.ptr,
-            pWaitDstStageMask=self.all_commands_stage.ptr,
-            commandBufferCount=1, pCommandBuffers=self._xfer_cmd.ptr,
-            signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
-        self._x_si_ref = self._x_si.ref
         self._xfer_pending = 0   # transfer whose wait was interrupted (e.g. Ctrl-C)
         self._staging = None   # upload: (buffer, memory, capacity, np.uint8 view)
         self._readback = None  # (buffer, memory, capacity, np.uint8 view, memory flags)
@@ -437,12 +456,57 @@ class Device:
         self.last_signal += 1
         return wait, self.last_signal
 
-    def submit(self, cmd, op: str, wait: bool = True) -> int:
-        """Submit ``cmd`` behind every earlier submission; optionally wait.
+    def enqueue(self, cmd_handle: int, op: str, undo=None, check_idle: bool = True) -> int:
+        """Queue a command buffer (raw handle) behind every earlier submission;
+        returns the timeline value it will signal. The driver gets it at the
+        next flush: a wait on a value not yet flushed, a direct submit, a full
+        batch, or, when it starts a new batch, right away if the GPU has
+        finished everything flushed so far (batching only helps while the GPU
+        is busy; one counter read). ``check_idle=False`` skips that check for
+        callers about to wait anyway. ``undo`` = (slot, previous
+        signal_value), restored if the flush fails."""
+        n = self._b_n
+        if n == BATCH_MAX:
+            self.flush(op)
+            n = 0
+        w = self.last_signal
+        s = self.last_signal = w + 1
+        self._b_cmds[n] = cmd_handle
+        v = self._b_vals
+        v[2 * n] = w
+        v[2 * n + 1] = s
+        self._b_undo[n] = undo
+        self._b_n = n + 1
+        if n + 1 == BATCH_MAX:
+            self.flush(op)
+        elif n == 0 and check_idle:
+            _vkGetSemaphoreCounterValue(self.device, self.timeline, self._counter_ref)
+            if self._counter.value >= self._flushed:
+                self.flush(op)
+        return s
 
-        Returns the timeline value the submission signals. Not the hot
-        path — the kernel pre-builds its per-slot submit structs.
-        """
+    def flush(self, op: str = 'flush') -> None:
+        """Hand every deferred submission to the driver in one vkQueueSubmit.
+        If the driver refuses, their timeline values are given back."""
+        n = self._b_n
+        if not n:
+            return
+        self._b_n = 0
+        r = _vkQueueSubmit(self.queue, n, self._b_si, None)
+        if r is not _VK_SUCCESS and r != 0:
+            self.last_signal = self._b_vals[0]
+            for i in reversed(range(n)):
+                u = self._b_undo[i]
+                if u is not None:
+                    u[0].signal_value = u[1]
+            check(r, op)
+        self._flushed = self._b_vals[2 * n - 1]
+
+    def submit(self, cmd, op: str, wait: bool = True) -> int:
+        """Submit ``cmd`` directly behind every earlier submission (flushing
+        deferred ones first); optionally wait. Returns the signalled value.
+        Not the hot path: kernel calls and transfers use enqueue()."""
+        self.flush(op)
         wait_v, signal_v = self.next_signal()
         wv, sv = vk.uint64(wait_v), vk.uint64(signal_v)
         tssi = vk.VkTimelineSemaphoreSubmitInfo(
@@ -455,12 +519,13 @@ class Device:
             pWaitDstStageMask=self.all_commands_stage.ptr,
             commandBufferCount=1, pCommandBuffers=cmd.ptr,
             signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
-        r = vk.vkQueueSubmit(self.queue, 1, si.ref, None)
+        r = _vkQueueSubmit(self.queue, 1, si.ref, None)
         if r is not _VK_SUCCESS and r != 0:
             # Not submitted: give the value back, or every later wait on the
             # timeline would block forever on a value nothing will signal.
             self.last_signal = wait_v
             check(r, op)
+        self._flushed = signal_v
         if wait:
             self.wait_value(signal_v, op)
         return signal_v
@@ -501,6 +566,8 @@ class Device:
         """
         if value == 0:
             return
+        if value > self._flushed:
+            self.flush(op)
         self._wait_value.value = value
         wi = self._wait_info.ref
         d = self.device
@@ -632,13 +699,8 @@ class Device:
         r = _vkEndCommandBuffer(cmd)
         if r is not _VK_SUCCESS:
             check(r, f'{op}: end')
-        w, s = self.next_signal()
-        self._x_wait_v.value = w
-        self._x_signal_v.value = s
-        r = _vkQueueSubmit(self.queue, 1, self._x_si_ref, None)
-        if r is not _VK_SUCCESS and r != 0:
-            self.last_signal = w
-            check(r, op)
+        s = self.enqueue(self._xfer_cmd_handle, op, check_idle=False)
+        self.flush(op)  # joins any deferred kernel work; gives the value back on failure
         self._xfer_pending = s
         self.wait_value(s, op)
         self._xfer_pending = 0
@@ -763,6 +825,7 @@ class Device:
         with self.lock:
             if self.closed:
                 return
+            self.flush('Device.close')
             vk.vkDeviceWaitIdle(self.device)
             if self.kernel is not None:
                 self.kernel.release()

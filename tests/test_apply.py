@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 import unittest
 from unittest import mock
 
@@ -253,7 +255,8 @@ class RecordingCache(unittest.TestCase):
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         before = self.dev.last_signal
         oom = gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
-        with mock.patch.object(gsvk.kernel, '_vkQueueSubmit', return_value=oom):
+        with mock.patch.object(importlib.import_module('gsvk.device'), '_vkQueueSubmit',
+                               return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 gsvk.apply(tpb, X, P, D)
         self.assertEqual(self.dev.last_signal, before)
@@ -270,6 +273,51 @@ class RecordingCache(unittest.TestCase):
             gsvk.apply(tpb, X, P, D)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), 3 * gsvk.kernel.RING_SIZE * want), TOL)
+
+    @contextlib.contextmanager
+    def _busy_gpu(self):
+        """Async dispatch with a GPU that looks busy: enqueued work is
+        deferred instead of flushed at once."""
+        dev = self.dev
+
+        def nothing_done(device, timeline, ref):
+            dev._counter.value = 0
+        gdev = importlib.import_module('gsvk.device')
+        with mock.patch.object(gsvk.knobs, 'async_dispatch', return_value=True), \
+                mock.patch.object(gdev, '_vkGetSemaphoreCounterValue', nothing_done), \
+                mock.patch.object(type(dev), 'completed_value', return_value=0):
+            yield
+
+    def test_deferred_submissions_flush(self):
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
+        with self._busy_gpu():
+            gsvk.apply(tpb, X, P, D)
+            gsvk.apply(tpb, X, P, D)
+            self.assertEqual(self.dev._b_n, 2)
+            gsvk.flush(self.dev)
+            self.assertEqual(self.dev._b_n, 0)
+            gsvk.apply(tpb, X, P, D)   # deferred, then flushed by the read's wait
+        want = expected(coefs, strides, tables, x, primal, dual, False)
+        self.assertLess(rel_err(D.numpy(), 3 * want), TOL)
+
+    def test_refused_batch_gives_back_every_value(self):
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6], 3, 200, 2)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
+        gdev = importlib.import_module('gsvk.device')
+        before = self.dev.last_signal
+        oom = gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
+        with self._busy_gpu(), mock.patch.object(gdev, '_vkQueueSubmit', return_value=oom):
+            with self.assertRaises(gsvk.VulkanError):
+                for _ in range(gdev.BATCH_MAX):
+                    gsvk.apply(tpb, X, P, D)
+        self.assertEqual(self.dev.last_signal, before)
+        self.assertEqual(self.dev._b_n, 0)
+        gsvk.apply(tpb, X, P, D)
+        want = expected(coefs, strides, tables, x, primal, dual, False)
+        self.assertLess(rel_err(D.numpy(), want), TOL)
 
     def test_input_contents_are_reread(self):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)

@@ -40,6 +40,9 @@ Zero the output first for a plain evaluation.
 Kernel calls return as soon as their work is queued. Reading a result
 (`numpy()`) waits for exactly the work queued before it, so no explicit
 synchronization is needed; `gsvk.wait_idle()` is for timing and teardown.
+While the GPU is busy, up to four calls are handed to the driver in one
+submission; `gsvk.flush()` submits queued work early (before long host-side
+work, say) without waiting for it.
 
 The sort-layout fast path composes the same way as the C ABI:
 
@@ -61,6 +64,7 @@ gsvk.permute(dual_sorted, dual, si, inverse=True)      # scatter back (forward o
 | `ntm_tensor` on the Vulkan platform| `gsvk.Tensor` (device-local, float32 or int32)        |
 | `apply`, `encode`, `histogram`, `permute` | same names, module-level functions             |
 | `wait_idle`, `release`             | `gsvk.wait_idle()`, `gsvk.release()`                  |
+| (none)                             | `gsvk.flush()`: submit queued work without waiting    |
 | `gs_encode_host`, cpu_naive        | `gsvk.reference.encode`, `gsvk.reference.apply` (numpy oracle) |
 | `NTM_ERR_NDIM` / `_SHAPE` / `_INVALID` / `_DEVICE_MISMATCH` | `NdimError` / `ShapeError` / `InvalidError` / `DeviceMismatchError` |
 

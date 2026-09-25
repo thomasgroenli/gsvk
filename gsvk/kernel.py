@@ -70,8 +70,6 @@ _SSBO = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 _UBO = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 _COMPUTE = vk.VK_PIPELINE_BIND_POINT_COMPUTE
 _WHOLE = vk.VK_WHOLE_SIZE & UINT64_MAX
-_vkQueueSubmit = vk.vkQueueSubmit  # hot path; see device.py
-_VK_SUCCESS = vk.VK_SUCCESS
 
 
 def _load_spv(name: str) -> bytes:
@@ -286,6 +284,7 @@ class RingSlot:
     def __init__(self, dev: Device, pool, meta_ints: int, n_writes: int):
         self.dev = dev
         self.cmd = dev.allocate_command_buffer(pool)
+        self.cmd_handle = self.cmd.value   # raw handle for Device.enqueue
         self.ds = vk.VkDescriptorSet()          # non-push-descriptor apply path only
         self.signal_value = 0                   # 0 = never submitted
         self.concat = _Scratch(dev)             # ndim > 1: coefs|tables, or kv
@@ -310,21 +309,6 @@ class RingSlot:
             w.pBufferInfo = ctypes.cast(base + i * ctypes.sizeof(vk.VkDescriptorBufferInfo),
                                         Pointer[vk.VkDescriptorBufferInfo])
 
-        # Pre-built timeline submit: waits on the device's previous signal,
-        # signals the next value. Only the two values change per call.
-        self._wait_v = vk.uint64(0)
-        self._signal_v = vk.uint64(0)
-        self._tssi = vk.VkTimelineSemaphoreSubmitInfo(
-            sType=vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            waitSemaphoreValueCount=1, pWaitSemaphoreValues=self._wait_v.ptr,
-            signalSemaphoreValueCount=1, pSignalSemaphoreValues=self._signal_v.ptr)
-        self._si = vk.VkSubmitInfo(
-            sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, pNext=void_ptr(self._tssi),
-            waitSemaphoreCount=1, pWaitSemaphores=dev.timeline.ptr,
-            pWaitDstStageMask=dev.all_commands_stage.ptr,
-            commandBufferCount=1, pCommandBuffers=self.cmd.ptr,
-            signalSemaphoreCount=1, pSignalSemaphores=dev.timeline.ptr)
-        self._si_ref = self._si.ref
 
     def set_write(self, i: int, dtype, buf, offset: int = 0, rng: int = _WHOLE) -> None:
         d = self.dbi[i]
@@ -339,19 +323,12 @@ class RingSlot:
         self.meta_view[:len(meta)] = meta
 
     def submit(self, op: str, wait: bool) -> None:
+        """Queue this slot's cmd buffer on the device (Device.enqueue);
+        with ``wait``, block until it completes. If the batch it joins is
+        refused, the device restores this slot's previous signal value."""
         dev = self.dev
-        # Claim the value before the call, so an exception raised after an
-        # accepted submit (Ctrl-C) cannot leave it unrecorded; give it back
-        # only when the driver reports failure (the semaphore is untouched).
-        w, s = dev.next_signal()
-        self._wait_v.value = w
-        self._signal_v.value = s
-        prev, self.signal_value = self.signal_value, s
-        r = _vkQueueSubmit(dev.queue, 1, self._si_ref, None)
-        if r is not _VK_SUCCESS and r != 0:
-            dev.last_signal = w
-            self.signal_value = prev
-            check(r, op)
+        s = dev.enqueue(self.cmd_handle, op, undo=(self, self.signal_value), check_idle=not wait)
+        self.signal_value = s
         if wait:
             dev.wait_value(s, op)
 
@@ -926,6 +903,7 @@ class Kernel:
 
     def release(self) -> None:
         d = self.dev.device
+        self.dev.flush('release')
         vk.vkDeviceWaitIdle(d)
         for s in self.apply_ring + self.encode_ring:
             s.destroy()
@@ -1236,6 +1214,18 @@ def permute(src: Tensor, dst: Tensor, sample_indices: Tensor, inverse: bool = Fa
     with _lock_of(src, 'permute: src'):
         dev, lanes = validate_permute_inputs(src, dst, sample_indices)
         kernel_for(dev).permute(src, dst, sample_indices, lanes, inverse)
+
+
+def flush(dev: Device | None = None) -> None:
+    """Hand deferred submissions to the driver now (every device, or just
+    ``dev``). Never needed for correctness: any wait flushes what it waits
+    on. Useful before long host-side work, so the GPU is not left idle."""
+    from .device import _devices
+    for d in ([dev] if dev is not None else list(_devices.values())):
+        if d.closed:
+            continue
+        with d.lock:
+            d.flush()
 
 
 def wait_idle(dev: Device | None = None) -> None:

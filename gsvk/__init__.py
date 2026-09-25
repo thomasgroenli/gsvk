@@ -15,14 +15,14 @@ from .basis import Axis, Basis1D, bucket_count, identity_table, upload_axis, upl
 from .device import Device, Tensor, device, devices, shutdown
 from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, ShapeError,
                      VulkanError)
-from .kernel import apply, encode, histogram, permute, release, wait_idle
+from .kernel import apply, encode, flush, histogram, permute, release, wait_idle
 from .validate import MAX_NDIM
 
 __version__ = '0.1.0'
 
 __all__ = [
     'Axis', 'Basis1D', 'Device', 'Tensor',
-    'apply', 'bucket_count', 'device', 'devices', 'encode', 'histogram',
+    'apply', 'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
     'identity_table', 'permute', 'release', 'shutdown', 'upload_axis',
     'upload_basis', 'wait_idle',
     'DeviceMismatchError', 'GsError', 'InvalidError', 'NdimError', 'ShapeError',
