@@ -99,6 +99,27 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GS_VK_TUNED_PERF': '1'}), contextlib.redirect_stderr(io.StringIO()):
             self.probe()
 
+    def test_profiled_dispatch_is_the_call(self):
+        """GS_VK_TUNED_PERF: when the profiler reports it dispatched the call,
+        apply must not dispatch again (it used to accumulate twice). The
+        extension is rare, so the profiler is faked."""
+        dev = self.dev
+        rng = np.random.default_rng(0)
+        coefs, strides, tables, x, primal, dual = random_problem(rng, [6], 3, 200, 2)
+        tpb = upload_tpb(dev, coefs, strides, tables)
+        X, P = dev.tensor(x), dev.tensor(primal)
+        k = gsvk.kernel.kernel_for(dev)
+        for handled, factor in ((True, 0), (False, 1)):
+            with self.subTest(handled=handled):
+                D = dev.zeros(dual.shape)
+                k.perf = mock.Mock(maybe_profile=mock.Mock(return_value=handled))
+                try:
+                    gsvk.apply(tpb, X, P, D)
+                finally:
+                    k.perf = None
+                want = factor * expected(coefs, strides, tables, x, primal, dual, False)
+                np.testing.assert_allclose(D.numpy(), want, rtol=2e-5, atol=1e-6)
+
     def test_pipeline_disk_cache(self):
         with tempfile.TemporaryDirectory() as d:
             with self.knob_env({'GS_VK_TUNED_CACHE_DIR': d}):

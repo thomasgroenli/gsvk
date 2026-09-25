@@ -628,9 +628,11 @@ class Kernel:
         sig = (meta.tobytes(), handle_value(pipe), group_x, do_ts,
                x_encoded.uid, primal.uid, dual.uid, sources)
 
-        if self.perf is not None:
-            self.perf.maybe_profile(self, slot, tpb, x_encoded, primal, dual, adjoint,
-                                    meta, pipe, group_x, lay)
+        # The profiled dispatch is this call's apply (it accumulates);
+        # dispatching again would add the contribution twice.
+        if self.perf is not None and self.perf.maybe_profile(
+                self, slot, tpb, x_encoded, primal, dual, adjoint, meta, pipe, group_x, lay):
+            return
 
         if sig != slot.sig:
             slot.sig = None  # re-set only once the recording completes
@@ -995,8 +997,9 @@ class _PerfQuery:
     """Vendor-agnostic HW counters around the first apply per (ndim, direction).
 
     Single pass only: the counter subset is the maximal one with
-    ``passes == 1``, so the profiled dispatch runs exactly once and
-    primal/dual stay correct.
+    ``passes == 1``, so the profiled dispatch runs exactly once. It stands
+    in for the call's normal dispatch (see Kernel.apply), so primal/dual
+    receive exactly one contribution.
     """
 
     @classmethod
@@ -1050,10 +1053,13 @@ class _PerfQuery:
               f'{k} in maximal single-pass subset', file=sys.stderr)
 
     def maybe_profile(self, kernel: 'Kernel', slot: RingSlot, tpb, x_encoded, primal, dual,
-                      adjoint: bool, meta, pipe, group_x, lay) -> None:
+                      adjoint: bool, meta, pipe, group_x, lay) -> bool:
+        """Profile this apply on first use per (ndim, direction). Returns True
+        once the profiled dispatch was submitted: it performed the call's
+        accumulation, so the caller must not dispatch again."""
         key = (len(tpb), bool(adjoint))
         if key in self.profiled or self.n_subset == 0:
-            return
+            return False
         self.profiled.add(key)
         dev = kernel.dev
         d = dev.device
@@ -1068,14 +1074,15 @@ class _PerfQuery:
         if vk.vkCreateQueryPool(d, qpci.ref, None, pool.ref) is not vk.VK_SUCCESS:
             print('[vk_perf] vkCreateQueryPool(PERFORMANCE_QUERY) failed; skipping',
                   file=sys.stderr)
-            return
+            return False
         cmd = dev.allocate_command_buffer(kernel.cmd_pool)
+        submitted = False
         try:
             ali = vk.VkAcquireProfilingLockInfoKHR(
                 sType=vk.VK_STRUCTURE_TYPE_ACQUIRE_PROFILING_LOCK_INFO_KHR, timeout=UINT64_MAX)
             if self.acquire(d, ali.ref) is not vk.VK_SUCCESS:
                 print('[vk_perf] vkAcquireProfilingLockKHR failed; skipping', file=sys.stderr)
-                return
+                return False
             try:
                 # The profile dispatch reads the same meta/descriptors the
                 # normal path will; force the slot to re-record afterwards.
@@ -1084,13 +1091,19 @@ class _PerfQuery:
                 kernel._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
                 if kernel.push_descriptor is None:
                     vk.vkUpdateDescriptorSets(d, 6, slot.writes, 0, None)
-                _begin(cmd, one_time=True, op='perf')
+                # A performance query must not be reset in the command buffer
+                # that begins it (VUID-vkCmdBeginQuery-None-02863).
+                _begin(cmd, one_time=True, op='perf: reset')
                 vk.vkCmdResetQueryPool(cmd, pool, 0, 1)
+                check(vk.vkEndCommandBuffer(cmd), 'perf: reset end')
+                dev.submit(cmd, 'perf: reset', wait=True)
+                _begin(cmd, one_time=True, op='perf')
                 vk.vkCmdBeginQuery(cmd, pool, 0, 0)
                 kernel._record_apply_body(cmd, slot, tpb, pipe, group_x, lay)
                 vk.vkCmdEndQuery(cmd, pool, 0)
                 check(vk.vkEndCommandBuffer(cmd), 'perf: end')
                 dev.submit(cmd, 'perf: submit/wait', wait=True)
+                submitted = True
                 results = (vk.VkPerformanceCounterResultKHR * self.n_subset)()
                 size = ctypes.sizeof(results)
                 vk.vkGetQueryPoolResults(d, pool, 0, 1, size, results, size,
@@ -1115,6 +1128,7 @@ class _PerfQuery:
         finally:
             vk.vkFreeCommandBuffers(d, kernel.cmd_pool, 1, cmd.ptr)
             vk.vkDestroyQueryPool(d, pool, None)
+        return submitted
 
 
 # ---------------------------------------------------------------------------
