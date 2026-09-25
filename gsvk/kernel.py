@@ -21,6 +21,7 @@ in docs/TUNING.md; comments below point at its section numbers.
 
 from __future__ import annotations
 
+import collections
 import ctypes
 import logging
 import os
@@ -47,6 +48,10 @@ RING_SIZE = 4        # per-ring in-flight slot count
 SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
+
+#: kernel_apply_tuned spec-constant ids 0..8, in the order of Kernel.last_apply_spec.
+APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
+                     'max_register_ch', 'cluster_add', 'table_period', 'stride')
 
 # Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
@@ -216,6 +221,7 @@ class RingSlot:
         self.enc_counts = _Scratch(dev)         # histogram cursors
         self.scan_partials = _Scratch(dev)      # 3-pass scan tile sums
         self.sig = None                         # apply recording signature
+        self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
         self.meta_ubo, self.meta_mem, raw = dev.create_host_visible(
             4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
         self.meta_view = raw[:4 * meta_ints].view(np.int32)
@@ -426,6 +432,11 @@ class Kernel:
             if vk.vkCreateQueryPool(d, qpci.ref, None, self.query_pool.ref) is vk.VK_SUCCESS:
                 self.ts_supported = True
         self._ts = (ctypes.c_uint64 * 2)()
+        # Timestamps on/off (re-records on change: do_ts is in the signature);
+        # stderr print stays tied to the env knob. Bench reads gpu_times.
+        self.timestamps = self.ts_supported and knobs.debug_enabled()
+        self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, idx, gpu_ns)
+        self.last_apply_spec: tuple = ()  # spec tuple of the latest apply (bench provenance)
 
         # Reusable scratch for apply metas.
         self._meta = np.zeros(APPLY_META_INTS, np.int32)
@@ -456,7 +467,26 @@ class Kernel:
         slot = ring[idx]
         if knobs.async_dispatch():
             slot.wait(f'{op}: slot reuse')
+            if slot.ts_pending is not None:
+                self._read_ts(slot)
         return slot
+
+    def _read_ts(self, slot: RingSlot) -> None:
+        """Read a retired apply submission's timestamps. Only valid once the
+        slot's signal has been waited on: until the recorded vkCmdResetQueryPool
+        executes, the queries still hold the previous submission's values."""
+        adjoint, ndim, n_samples, idx = slot.ts_pending
+        slot.ts_pending = None
+        r = vk.vkGetQueryPoolResults(self.dev.device, self.query_pool, 2 * idx, 2,
+                                     ctypes.sizeof(self._ts), self._ts, 8,
+                                     vk.VK_QUERY_RESULT_64_BIT)
+        if r is not vk.VK_SUCCESS:
+            return
+        gpu_ns = (self._ts[1] - self._ts[0]) * self.ts_period_ns
+        self.gpu_times.append((adjoint, ndim, n_samples, idx, gpu_ns))
+        if knobs.debug_enabled():
+            print(f'[vk_tuned] apply  GPU={gpu_ns / 1000.0:7.2f} us  (adjoint={int(adjoint)} '
+                  f'ndim={ndim} n={n_samples} slot={idx})', file=sys.stderr)
 
     def _bind_descriptors(self, cmd, slot: RingSlot, pll, count: int) -> None:
         if self.push_descriptor is not None:
@@ -518,12 +548,13 @@ class Kernel:
         spec_table_period = periods.pop() if len(periods) == 1 else 0
         spec_stride = strides.pop() if len(strides) == 1 else INT32_MAX
 
-        pipe = self.apply_slot.get((ndim, max_cached_ch, tile_k, wg_size, smem_floats,
-                                    max_register_ch, cluster_add, spec_table_period,
-                                    spec_stride))
+        spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
+                cluster_add, spec_table_period, spec_stride)
+        self.last_apply_spec = spec
+        pipe = self.apply_slot.get(spec)
         chunk = wg_size * tile_k
         group_x = min(-(-n_samples // chunk), knobs.max_workgroups())
-        do_ts = self.ts_supported and knobs.debug_enabled()
+        do_ts = self.timestamps
         ts_lo = 2 * slot_idx
 
         # Recording signature. Tensors are identified by uid (VkBuffer
@@ -560,16 +591,12 @@ class Kernel:
             check(vk.vkEndCommandBuffer(cmd), f'{op}: end')
             slot.sig = sig
 
-        slot.submit(op, wait=not knobs.async_dispatch())
-
+        sync = not knobs.async_dispatch()
+        slot.submit(op, wait=sync)
         if do_ts:
-            r = vk.vkGetQueryPoolResults(dev.device, self.query_pool, ts_lo, 2,
-                                         ctypes.sizeof(self._ts), self._ts, 8,
-                                         vk.VK_QUERY_RESULT_64_BIT)
-            if r is vk.VK_SUCCESS:
-                gpu_us = (self._ts[1] - self._ts[0]) * self.ts_period_ns / 1000.0
-                print(f'[vk_tuned] apply  GPU={gpu_us:7.2f} us  (adjoint={int(adjoint)} '
-                      f'ndim={ndim} slot={slot_idx})', file=sys.stderr)
+            slot.ts_pending = (adjoint, ndim, n_samples, slot_idx)
+            if sync:
+                self._read_ts(slot)
 
     def _fill_apply_writes(self, slot, tpb, x_encoded, primal, dual, lay) -> None:
         slot.set_write(0, _SSBO, x_encoded.buffer)
@@ -784,6 +811,9 @@ class Kernel:
         tensors the caller is about to free)."""
         for s in self.apply_ring + self.encode_ring:
             s.wait('wait_idle')
+        for s in sorted(self.apply_ring, key=lambda s: s.signal_value):
+            if s.ts_pending is not None:
+                self._read_ts(s)
         vk.vkDeviceWaitIdle(self.dev.device)
         for s in self.apply_ring + self.encode_ring:
             vk.vkResetCommandBuffer(s.cmd, 0)

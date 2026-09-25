@@ -239,6 +239,16 @@ class Device:
     def __repr__(self):
         return f'<gsvk.Device {self.index}: {self.name} ({self.type})>'
 
+    @property
+    def driver_info(self) -> str:
+        """``'<driverName> <driverInfo>'``, e.g. ``'NVIDIA 595.91.07'``."""
+        dp = vk.VkPhysicalDeviceDriverProperties(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES)
+        p2 = vk.VkPhysicalDeviceProperties2(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, pNext=void_ptr(dp))
+        vk.vkGetPhysicalDeviceProperties2(self.phys, p2.ref)
+        return f'{cstr(dp.driverName)} {cstr(dp.driverInfo)}'
+
     def _probe_feature(self, have_ext: bool, feat, field: str) -> bool:
         if not have_ext:
             return False

@@ -103,7 +103,8 @@ gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
 gsvk/_vk.py        volkano glue (result checks, pNext, extension entry points)
 gsvk/shaders/      GLSL sources + committed .spv
 scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator from $GLSLANG or PATH)
-bench/bench_apply.py       steady-state `apply fwd/adj sorted` throughput
+bench/bench_apply.py       steady-state `apply fwd/adj sorted`: wall, GPU time, overhead
+bench/bench_host.py        per-call host cost with the GPU stubbed out
 ```
 
 ## Development
@@ -112,7 +113,8 @@ bench/bench_apply.py       steady-state `apply fwd/adj sorted` throughput
 python -m unittest discover tests                      # device $GSVK_TEST_DEVICE (default 0)
 GSVK_TEST_DEVICE=3 python -m unittest discover tests   # e.g. llvmpipe
 GLSLANG=/path/to/glslangValidator python scripts/build_shaders.py   # after editing GLSL
-python bench/bench_apply.py --device 0 --ndim 4
+python bench/bench_apply.py --device 0 --ndim 4 --mode sync async   # wall + GPU columns
+python bench/bench_host.py --device 0                              # host cost only
 ```
 
 Shaders compile with `-V --target-env vulkan1.2`, plus `-DUSE_ATOMIC_FLOAT`
