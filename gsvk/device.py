@@ -42,6 +42,13 @@ _perf_ns = time.perf_counter_ns
 
 _DTYPES = (np.dtype(np.float32), np.dtype(np.int32))
 
+_HV = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+_HC = vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+_HCACHED = vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+#: Readback staging, preferred first: cached reads run ~70x faster than
+#: write-combined ones; a non-coherent cached type needs an invalidate.
+_READBACK_FLAGS = (_HV | _HC | _HCACHED, _HV | _HCACHED, _HV | _HC)
+
 _instance_lock = threading.Lock()
 _instance: vk.VkInstance | None = None
 _physical: list = []
@@ -254,7 +261,8 @@ class Device:
               'vkCreateCommandPool(transfer)')
         self._xfer_cmd = self.allocate_command_buffer(self._xfer_pool)
         self._xfer_pending = 0   # transfer whose wait was interrupted (e.g. Ctrl-C)
-        self._staging = None  # (buffer, memory, capacity, np.uint8 view)
+        self._staging = None   # upload: (buffer, memory, capacity, np.uint8 view)
+        self._readback = None  # (buffer, memory, capacity, np.uint8 view, memory flags)
 
         self._tensors: weakref.WeakSet = weakref.WeakSet()
         self._graveyard: list = []
@@ -284,15 +292,24 @@ class Device:
 
     # ---- memory ---------------------------------------------------------
 
-    def find_memory_type(self, type_bits: int, want: int) -> int:
+    def find_memory_type(self, type_bits: int, *wants: int) -> int:
+        """First memory type in ``type_bits`` having every flag of ``wants[0]``,
+        else of ``wants[1]``, and so on (preferred choices first)."""
         mp = self.mem_props
-        for i in range(mp.memoryTypeCount):
-            if type_bits & (1 << i) and (int(mp.memoryTypes[i].propertyFlags) & want) == want:
-                return i
-        raise InvalidError(f'no memory type with flags {want:#x} in mask {type_bits:#x}')
+        for want in wants:
+            for i in range(mp.memoryTypeCount):
+                if type_bits & (1 << i) and (int(mp.memoryTypes[i].propertyFlags) & want) == want:
+                    return i
+        raise InvalidError(f'no memory type with flags {wants[-1]:#x} in mask {type_bits:#x}')
 
-    def create_buffer(self, size: int, usage: int, flags: int):
-        """Create and bind a buffer; returns ``(VkBuffer, VkDeviceMemory)``."""
+    def create_buffer(self, size: int, usage: int, *flags: int):
+        """Create and bind a buffer on the first memory type matching ``flags``
+        (see find_memory_type); returns ``(VkBuffer, VkDeviceMemory)``."""
+        buf, mem, _ = self._create_buffer(size, usage, *flags)
+        return buf, mem
+
+    def _create_buffer(self, size: int, usage: int, *flags: int):
+        """create_buffer, also returning the chosen memory type's property flags."""
         bci = vk.VkBufferCreateInfo(sType=vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                     size=max(int(size), 4), usage=usage,
                                     sharingMode=vk.VK_SHARING_MODE_EXCLUSIVE)
@@ -301,9 +318,10 @@ class Device:
         mr = vk.VkMemoryRequirements()
         vk.vkGetBufferMemoryRequirements(self.device, buf, mr.ref)
         try:
+            type_index = self.find_memory_type(int(mr.memoryTypeBits), *flags)
             mai = vk.VkMemoryAllocateInfo(
                 sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize=mr.size,
-                memoryTypeIndex=self.find_memory_type(int(mr.memoryTypeBits), flags))
+                memoryTypeIndex=type_index)
             mem = vk.VkDeviceMemory()
             check(vk.vkAllocateMemory(self.device, mai.ref, None, mem.ref), 'vkAllocateMemory')
         except Exception:
@@ -314,26 +332,28 @@ class Device:
             vk.vkFreeMemory(self.device, mem, None)
             vk.vkDestroyBuffer(self.device, buf, None)
             check(r, 'vkBindBufferMemory')
-        return buf, mem
+        return buf, mem, int(self.mem_props.memoryTypes[type_index].propertyFlags)
 
     def create_device_local(self, size: int, usage: int):
         return self.create_buffer(size, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 
-    def create_host_visible(self, size: int, usage: int):
-        """Persistently-mapped HOST_VISIBLE|HOST_COHERENT buffer.
+    def create_host_visible(self, size: int, usage: int, *flags: int):
+        """Persistently-mapped host-visible buffer, HOST_COHERENT unless
+        ``flags`` says otherwise (see find_memory_type). Returns
+        ``(VkBuffer, VkDeviceMemory, np.uint8 view of the mapping, flags)``.
 
-        Returns ``(VkBuffer, VkDeviceMemory, np.uint8 view of the mapping)``.
+        The default suits host writes: on discrete GPUs the first coherent
+        type is uncached write-combined memory, fast to write and very
+        slow to read (~0.25 GB/s); host reads want _READBACK_FLAGS.
         """
-        buf, mem = self.create_buffer(
-            size, usage,
-            vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        buf, mem, got = self._create_buffer(size, usage, *(flags or (_HV | _HC,)))
         p = VOID_P()
         r = vk.vkMapMemory(self.device, mem, 0, vk.VK_WHOLE_SIZE, 0, p.ref)
         if r != vk.VK_SUCCESS:
             self.destroy_buffer(buf, mem)
             check(r, 'vkMapMemory')
         view = np.ctypeslib.as_array((ctypes.c_uint8 * max(int(size), 4)).from_address(p.value))
-        return buf, mem, view
+        return buf, mem, view, got
 
     def destroy_buffer(self, buf, mem) -> None:
         if buf:
@@ -439,14 +459,27 @@ class Device:
     # ---- transfers ---------------------------------------------------------
 
     def _staging_view(self, nbytes: int) -> tuple:
+        """Upload staging (write-combined): ``(buffer, memory, capacity, view)``."""
         st = self._staging
         if st is None or st[2] < nbytes:
             if st is not None:
                 self.destroy_buffer(st[0], st[1])
             cap = 1 << max(12, (nbytes - 1).bit_length())
-            buf, mem, view = self.create_host_visible(
-                cap, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+            buf, mem, view, _ = self.create_host_visible(cap, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
             st = self._staging = (buf, mem, cap, view)
+        return st
+
+    def _readback_view(self, nbytes: int) -> tuple:
+        """Readback staging (host-cached where available):
+        ``(buffer, memory, capacity, view, memory flags)``."""
+        st = self._readback
+        if st is None or st[2] < nbytes:
+            if st is not None:
+                self.destroy_buffer(st[0], st[1])
+            cap = 1 << max(12, (nbytes - 1).bit_length())
+            buf, mem, view, flags = self.create_host_visible(
+                cap, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, *_READBACK_FLAGS)
+            st = self._readback = (buf, mem, cap, view, flags)
         return st
 
     def _xfer_ready(self, op: str) -> None:
@@ -501,10 +534,15 @@ class Device:
             if tensor.nbytes == 0:
                 return np.zeros(tensor.shape, tensor.dtype)
             self._xfer_ready('Tensor.read')
-            buf, _, _, view = self._staging_view(tensor.nbytes)
+            buf, mem, _, view, flags = self._readback_view(tensor.nbytes)
             region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
             self._record_and_submit(lambda cmd: self._copy_to_host(cmd, tensor.buffer, buf, region),
                                     'Tensor.read')
+            if not flags & _HC:
+                rng = vk.VkMappedMemoryRange(sType=vk.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                             memory=mem, offset=0, size=vk.VK_WHOLE_SIZE)
+                check(vk.vkInvalidateMappedMemoryRanges(self.device, 1, rng.ref),
+                      'Tensor.read: invalidate')
             return view[:tensor.nbytes].copy().view(tensor.dtype).reshape(tensor.shape)
 
     def fill_zero(self, tensor: 'Tensor') -> None:
@@ -569,9 +607,10 @@ class Device:
             for t in list(self._tensors):
                 t.free()
             self._reap()
-            if self._staging is not None:
-                self.destroy_buffer(self._staging[0], self._staging[1])
-                self._staging = None
+            for st in (self._staging, self._readback):
+                if st is not None:
+                    self.destroy_buffer(st[0], st[1])
+            self._staging = self._readback = None
             vk.vkDestroyCommandPool(self.device, self._xfer_pool, None)
             vk.vkDestroySemaphore(self.device, self.timeline, None)
             vk.vkDestroyDevice(self.device, None)

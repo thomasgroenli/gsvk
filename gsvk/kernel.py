@@ -293,7 +293,7 @@ class RingSlot:
         self.scan_partials = _Scratch(dev)      # 3-pass scan tile sums
         self.sig = None                         # apply recording signature
         self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
-        self.meta_ubo, self.meta_mem, raw = dev.create_host_visible(
+        self.meta_ubo, self.meta_mem, raw, _ = dev.create_host_visible(
             4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
         self.meta_view = raw[:4 * meta_ints].view(np.int32)
         self.meta_bytes = 4 * meta_ints

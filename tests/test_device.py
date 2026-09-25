@@ -25,6 +25,17 @@ class Tensors(unittest.TestCase):
             self.assertEqual(t.strides, (35, 7, 1))
             np.testing.assert_array_equal(t.numpy(), a)
 
+    def test_readback_uses_cached_memory(self):
+        """Reading back from write-combined memory runs at ~0.25 GB/s; the
+        readback staging must use a host-cached type whenever one exists."""
+        a = np.arange(1000, dtype=np.float32)
+        np.testing.assert_array_equal(self.dev.tensor(a).numpy(), a)
+        mp = self.dev.mem_props
+        cached = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+        if any(int(mp.memoryTypes[i].propertyFlags) & cached == cached
+               for i in range(mp.memoryTypeCount)):
+            self.assertTrue(self.dev._readback[4] & vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+
     def test_zero_and_copy(self):
         a = np.random.default_rng(0).standard_normal((100, 3)).astype(np.float32)
         t = self.dev.tensor(a)
