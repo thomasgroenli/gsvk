@@ -48,6 +48,15 @@ layout(set = 0, binding = 4, std430) uniform Meta {
 layout(set = 0, binding = 1, std430) readonly buffer XEncoded { float x_encoded[]; };
 layout(set = 0, binding = 3, std430)          buffer Counts   { int   counts   []; };
 
+/* Non-negative remainder for signed `a`, positive `b`. `%` on a negative
+ * operand is undefined in SPIR-V; see positive_modulo in
+ * kernel_apply_tuned.comp.glsl. */
+int positive_modulo(int a, int b) {
+    uint t = uint(a ^ (a >> 31));
+    uint r = t % uint(b);
+    return int((a < 0) ? (uint(b) - 1u - r) : r);
+}
+
 /* Flattened multi-dim interval id, row-major over the NDIM axes:
  *   b = (((i_0)·n_1 + i_1)·n_2 + i_2)… ,  i_d ∈ [0, n_intervals[d])
  * where n_intervals[d] = meta.n_knots[d] - 1 and i_d is the floor of the
@@ -65,8 +74,7 @@ int composite_bucket(uint sn) {
         if (isnan(xv)) return 0;
         int nint_d = meta.n_knots[d] - 1;
         if (nint_d <= 0) nint_d = 1;          /* degenerate axis guard */
-        int i_d = int(floor(xv)) % nint_d;
-        if (i_d < 0) i_d += nint_d;           /* positive_modulo */
+        int i_d = positive_modulo(int(floor(xv)), nint_d);
         b = b * nint_d + i_d;
     }
     if (!(b >= 0 && b < meta.B)) b = 0;

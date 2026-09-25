@@ -29,14 +29,18 @@ def tent_coefficients(coef_period: int) -> np.ndarray:
 
 
 def random_problem(rng, extents, order, n_samples, n_channels, degp1=None,
-                   strides=None, tables=None):
-    """Random coefficients / x / primal / dual for a given primal grid."""
+                   strides=None, tables=None, x_lo=0.0):
+    """Random coefficients / x / primal / dual for a given primal grid.
+
+    x is uniform in [x_lo * e, e) per dim; x_lo < 0 exercises the periodic
+    wrap of negative coordinates.
+    """
     degp1 = degp1 or order
     ndim = len(extents)
     coefs = [rng.standard_normal((e, order, degp1)).astype(np.float32) for e in extents]
     tables = tables or [np.arange(order, dtype=np.int32)[None] for _ in extents]
     strides = strides or [1] * ndim
-    x = np.stack([rng.uniform(0, e, n_samples) for e in extents], 1).astype(np.float32)
+    x = np.stack([rng.uniform(x_lo * e, e, n_samples) for e in extents], 1).astype(np.float32)
     primal = rng.standard_normal((*extents, n_channels)).astype(np.float32)
     dual = rng.standard_normal((n_samples, n_channels)).astype(np.float32)
     return coefs, strides, tables, x, primal, dual

@@ -90,6 +90,13 @@ class Histogram(unittest.TestCase):
         x = np.stack([self.rng.uniform(0, len(kv) - 1, 30000) for kv in kvs], 1)
         self.check(kvs, x.astype(np.float32))
 
+    def test_negative_coordinates_non_pow2(self):
+        """floor(x) < 0 wraps into [0, n) (count and indices used GLSL `%`,
+        undefined for negative operands)."""
+        kvs = [np.arange(n + 1, dtype=np.float32) for n in (5, 13)]
+        x = np.stack([self.rng.uniform(-3 * (len(kv) - 1), len(kv) - 1, 5000) for kv in kvs], 1)
+        self.check(kvs, x.astype(np.float32))
+
     def test_nan_goes_to_bucket_zero(self):
         kv = np.arange(9, dtype=np.float32)
         x = self.rng.uniform(0, 8, (500, 1)).astype(np.float32)

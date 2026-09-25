@@ -175,6 +175,22 @@ class Randomized(unittest.TestCase):
         self.check([5, 2], 3, 800, 2)
         self.check([7, 3, 1], 3, 800, 2)
 
+    def test_negative_addressing_non_pow2(self):
+        """Negative table entries and strides on extents that are not powers
+        of two. GLSL `%` on a negative operand is undefined in SPIR-V, and
+        NVIDIA used to land these samples in the wrong cells."""
+        for extent in (5, 13):
+            for table in ([[-1, 0]], [[-3, -2, -1, 0]], [[-2, 0, 1], [1, -1, 0]]):
+                t = np.array(table, np.int32)
+                self.check([extent], t.shape[1], 300, 2, tables=[t])
+            for stride in (-1, -2, 3):
+                self.check([extent, 3], 3, 300, 2, strides=[stride, 1])
+
+    def test_negative_x(self):
+        """x_encoded < 0 wraps periodically: interval floor(x), frac x - floor(x)."""
+        for extents in ([5], [13, 3], [4, 5, 3]):
+            self.check(extents, 3, 400, 2, x_lo=-2.0)
+
     def test_dense_adjoint_cluster_add(self):
         """≥ 32 samples per cell turns CLUSTER_ADD on by default."""
         self.check([4, 4], 4, 32 * 16 * 3, 4)

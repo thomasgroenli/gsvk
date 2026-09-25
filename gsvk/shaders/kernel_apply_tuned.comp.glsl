@@ -243,12 +243,15 @@ float horner(int p_off, int degree, float xv) {
 }
 
 /* Non-negative remainder for signed `a`, positive `b`. Matches
- * gs_positive_modulo in kernel_math.h. GLSL `%` is dividend-signed
- * (same as C), so negative `a` (e.g. textbook table = [-(order-1)..0]
- * at low ix_int) needs the `r + b` correction. */
+ * gs_positive_modulo in kernel_math.h. GLSL `%` on a negative operand is
+ * undefined in SPIR-V (OpSMod/OpSRem), and NVIDIA returns uint(a) % b, so
+ * negative `a` (textbook table = [-(order-1)..0], negative strides,
+ * x < 0) landed in wrong cells whenever b was not a power of two. Fold
+ * a < 0 to ~a = -a-1 >= 0, take an unsigned remainder, mirror back. */
 int positive_modulo(int a, int b) {
-    int r = a % b;
-    return (r < 0) ? (r + b) : r;
+    uint t = uint(a ^ (a >> 31));
+    uint r = t % uint(b);
+    return int((a < 0) ? (uint(b) - 1u - r) : r);
 }
 
 #ifndef USE_ATOMIC_FLOAT

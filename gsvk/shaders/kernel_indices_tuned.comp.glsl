@@ -49,6 +49,15 @@ layout(set = 0, binding = 1, std430) readonly buffer Offsets     { int   offsets
 layout(set = 0, binding = 2, std430)          buffer Cursors     { int   cursors      []; };
 layout(set = 0, binding = 3, std430)          buffer SampleIndices { int sample_indices[]; };
 
+/* Non-negative remainder for signed `a`, positive `b`. `%` on a negative
+ * operand is undefined in SPIR-V; see positive_modulo in
+ * kernel_apply_tuned.comp.glsl. */
+int positive_modulo(int a, int b) {
+    uint t = uint(a ^ (a >> 31));
+    uint r = t % uint(b);
+    return int((a < 0) ? (uint(b) - 1u - r) : r);
+}
+
 /* Flattened multi-dim interval id — MUST be bit-identical to
  * composite_bucket() in kernel_count_tuned.comp.glsl (pass 1). If the two
  * keys disagree, samples are scattered into bucket regions that pass 1
@@ -60,8 +69,7 @@ int composite_bucket(uint sn) {
         if (isnan(xv)) return 0;
         int nint_d = meta.n_knots[d] - 1;
         if (nint_d <= 0) nint_d = 1;          /* degenerate axis guard */
-        int i_d = int(floor(xv)) % nint_d;
-        if (i_d < 0) i_d += nint_d;           /* positive_modulo */
+        int i_d = positive_modulo(int(floor(xv)), nint_d);
         b = b * nint_d + i_d;
     }
     if (!(b >= 0 && b < meta.B)) b = 0;

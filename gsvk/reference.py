@@ -30,7 +30,13 @@ def _horner(poly, x):
 
 def apply(coefficients, strides, tables, x_encoded, primal, dual, adjoint=False):
     """Accumulate ``dual += A(x) primal`` (forward) or ``primal += Aᵀ(x) dual``
-    (adjoint) in place, exactly as cpu_naive does. NaN samples are skipped."""
+    (adjoint) in place, as cpu_naive does. NaN samples are skipped.
+
+    Interval ``floor(x)`` and fraction ``x - floor(x)``, as the GPU shaders
+    compute them. cpu_naive uses modf (truncation), which differs for x < 0;
+    encode() never produces negative coordinates, so the difference only
+    shows for hand-made x_encoded.
+    """
     x = np.asarray(x_encoded, _f32)
     n_samples, ndim = x.shape
     n_channels = dual.shape[1]
@@ -41,7 +47,7 @@ def apply(coefficients, strides, tables, x_encoded, primal, dual, adjoint=False)
     keep = ~np.isnan(x).any(axis=1)
     x = x[keep]
     rows = np.nonzero(keep)[0]
-    ipart = np.trunc(x)
+    ipart = np.floor(x)  # the shaders' floor; C's cpu_naive truncates (differs for x < 0)
     frac = (x - ipart).astype(_f32)
     ix = ipart.astype(np.int64)
 
