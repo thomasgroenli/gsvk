@@ -48,6 +48,24 @@ def async_dispatch() -> bool:
 
 
 @cache
+def spin_us() -> int | None:
+    """GS_VK_TUNED_SPIN_US: how long a host wait spins before blocking (µs).
+    Unset: 500 where the driver spins inside a timed vkWaitSemaphores, 64
+    where gsvk polls from Python (holding the GIL between polls; set 0 when
+    several threads share the process). §1.5."""
+    v = _int_env('GS_VK_TUNED_SPIN_US')
+    return None if v is None else max(0, v)
+
+
+@cache
+def wait_mode() -> str:
+    """GS_VK_TUNED_WAIT_MODE=timed|poll overrides the per-device probe of
+    whether a short timed vkWaitSemaphores spins in the driver. §1.5."""
+    v = os.environ.get('GS_VK_TUNED_WAIT_MODE', 'auto').strip().lower()
+    return v if v in ('timed', 'poll') else 'auto'
+
+
+@cache
 def _tile_k_env() -> int | None:
     v = _int_env('GS_VK_TUNED_TILE_K')
     return None if v is None else _clamp(v, 1, 16)

@@ -134,6 +134,26 @@ class Knobs(unittest.TestCase):
             gsvk.apply(tpb, X, self.dev.tensor(primal), D)
             self.assertEqual(self.dev.completed_value(), self.dev.last_signal)
 
+    def test_wait_modes(self):
+        """Every host-wait strategy (timed or polled, any spin budget, with
+        and without a long-wait estimate) returns correct results."""
+        dev = self.dev
+        saved = dev._timed_wait, dev._spin_ns, dev._wait_ema
+        with mock.patch.dict(os.environ, {'GS_VK_TUNED_WAIT_MODE': 'poll'}):
+            _reset_knobs()
+            self.assertFalse(dev._probe_timed_wait())
+        _reset_knobs()
+        try:
+            with self.knob_env({'GS_VK_TUNED_ASYNC': '0'}):
+                for timed in (True, False):
+                    for spin in (0, 64_000, 500_000):
+                        for ema in (0.0, 5e6):
+                            dev._timed_wait, dev._spin_ns, dev._wait_ema = timed, spin, ema
+                            with self.subTest(timed=timed, spin=spin, ema=ema):
+                                self.probe()
+        finally:
+            dev._timed_wait, dev._spin_ns, dev._wait_ema = saved
+
     def test_debug_timestamps(self):
         err = io.StringIO()
         with self.knob_env({'GS_VK_TUNED_DEBUG': '1'}), contextlib.redirect_stderr(err):

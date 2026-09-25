@@ -27,12 +27,16 @@ import numpy as np
 import volkano as vk
 from volkano.cbase import Pointer, char
 
-from . import _vk
+from . import _vk, knobs
 from ._vk import VOID_P, UINT64_MAX, check, cstr, void_ptr
 from .errors import InvalidError
 
-#: Spin-poll budget before a timeline wait blocks in the driver. TUNING.md §1.5.
-TIMELINE_SPIN_BUDGET_NS = 64_000
+#: Default spin before a host wait blocks, by how the device is waited on
+#: (overridden by GS_VK_TUNED_SPIN_US). TUNING.md §1.5.
+SPIN_TIMED_NS = 500_000   # one timed vkWaitSemaphores: the driver spins, GIL released
+SPIN_POLL_NS = 64_000     # Python poll loop (drivers that sleep in a timed wait)
+#: A wait expected to take this much longer than the spin sleeps first.
+_SLEEP_MARGIN_NS = 150_000
 
 # Hot-path bindings: each `vk.<name>` goes through volkano's module
 # facade (~µs), so the per-call submit / wait path uses these instead.
@@ -259,6 +263,16 @@ class Device:
             sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, semaphoreCount=1,
             pSemaphores=self.timeline.ptr, pValues=self._wait_value.ptr)
         self._counter = vk.uint64(0)
+        # How to wait: one timed vkWaitSemaphores where the driver spins inside
+        # it (NVIDIA: timeouts up to ~500 µs busy-wait in C with the GIL
+        # released), else a Python poll loop.
+        self._timed_wait = self._probe_timed_wait()
+        spin_us = knobs.spin_us()
+        if spin_us is not None:
+            self._spin_ns = spin_us * 1000
+        else:
+            self._spin_ns = SPIN_TIMED_NS if self._timed_wait else SPIN_POLL_NS
+        self._wait_ema = 0.0  # recent wait duration (ns), for long waits
         self.all_commands_stage = vk.uint32(vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
 
         # Transfer plumbing: one resettable cmd buffer + a growable staging buffer.
@@ -456,25 +470,66 @@ class Device:
               'vkGetSemaphoreCounterValue')
         return self._counter.value
 
-    def wait_value(self, value: int, op: str) -> None:
-        """Spin-poll the timeline up to the budget, then block. §1.5.
+    def _probe_timed_wait(self) -> bool:
+        """Does a short timed wait return on time (the driver spins) or late
+        (it sleeps)? Waits 20 µs on value 1, which nothing has signalled yet;
+        best of three to ride out a preemption. GS_VK_TUNED_WAIT_MODE overrides."""
+        mode = knobs.wait_mode()
+        if mode != 'auto':
+            return mode == 'timed'
+        if self.type == 'cpu':
+            return False
+        self._wait_value.value = 1
+        best = None
+        for _ in range(3):
+            t0 = _perf_ns()
+            r = _vkWaitSemaphores(self.device, self._wait_info.ref, 20_000)
+            dt = _perf_ns() - t0
+            if r is not _VK_TIMEOUT:
+                return False
+            best = dt if best is None else min(best, dt)
+        return best < 30_000
 
-        ``value == 0`` is the "never submitted" sentinel.
+    def wait_value(self, value: int, op: str) -> None:
+        """Wait for the timeline to reach ``value``: spin up to the budget,
+        then block. §1.5. ``value == 0`` is the "never submitted" sentinel.
+
+        Timed mode spins inside one vkWaitSemaphores call (GIL released). A
+        wait expected to outlast the spin by more than _SLEEP_MARGIN_NS (from
+        recent waits) first sleeps until shortly before the expected end, so
+        long kernels are neither spun through nor woken late.
         """
         if value == 0:
             return
         self._wait_value.value = value
         wi = self._wait_info.ref
         d = self.device
-        spin_end = _perf_ns() + TIMELINE_SPIN_BUDGET_NS
-        while _perf_ns() < spin_end:
-            r = _vkWaitSemaphores(d, wi, 0)
-            if r is _VK_SUCCESS:
-                break
-            if r is not _VK_TIMEOUT:
+        spin = self._spin_ns
+        if self._timed_wait:
+            t0 = _perf_ns()
+            ema = self._wait_ema
+            r = _VK_TIMEOUT
+            if ema > spin + _SLEEP_MARGIN_NS:
+                r = _vkWaitSemaphores(d, wi, int(ema) - _SLEEP_MARGIN_NS)
+            if r is _VK_TIMEOUT and spin:
+                r = _vkWaitSemaphores(d, wi, spin)
+            if r is _VK_TIMEOUT:
+                r = _vkWaitSemaphores(d, wi, UINT64_MAX)
+            if r is not _VK_SUCCESS:
                 check(r, op)
+            dt = _perf_ns() - t0
+            if dt > 20_000:  # a real wait, not an already-signalled value
+                self._wait_ema = dt if ema == 0.0 else 0.75 * ema + 0.25 * dt
         else:
-            check(_vkWaitSemaphores(d, wi, UINT64_MAX), op)
+            spin_end = _perf_ns() + spin
+            while _perf_ns() < spin_end:
+                r = _vkWaitSemaphores(d, wi, 0)
+                if r is _VK_SUCCESS:
+                    break
+                if r is not _VK_TIMEOUT:
+                    check(r, op)
+            else:
+                check(_vkWaitSemaphores(d, wi, UINT64_MAX), op)
         g = self._graveyard
         if g and g[0][0] <= value:
             self._reap(value)
