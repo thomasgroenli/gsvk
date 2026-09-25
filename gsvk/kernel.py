@@ -445,6 +445,17 @@ def _compute_to_compute(cmd) -> None:
     _barrier(cmd, _ST_COMPUTE, _ST_COMPUTE, _MB_C2C)
 
 
+class _ApplyPrep:
+    """An apply call's derived state (Kernel.prepare). No tensor references:
+    run() takes the call's tensors, which the cache key identifies."""
+    __slots__ = ('meta', 'lay', 'pipe', 'spec', 'group_x', 'ndim', 'n_samples', 'adjoint',
+                 'rbase', 'concat_key', 'concat_offsets', 'concat_bytes', 'epoch')
+
+
+#: Validated-call cache size per kernel (cleared when full).
+PREP_CACHE_MAX = 256
+
+
 class _Concat:
     """Per-dim source tensors concatenated into one device buffer (the
     shaders take one coefficient, one table and one knot binding).
@@ -564,6 +575,7 @@ class Kernel:
         self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 6, i)
                            for i in range(APPLY_RECORDINGS)]
         self._apply_index: dict = {}   # recording key -> slot
+        self.preps: dict = {}          # call identity -> _ApplyPrep (validated-call cache)
         self._tick = 0
         if not use_push:
             for s in self.apply_ring:
@@ -782,18 +794,19 @@ class Kernel:
 
     # ---- apply ---------------------------------------------------------------
 
-    def apply(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool) -> None:
-        dev = self.dev
+    def prepare(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor,
+                adjoint: bool) -> _ApplyPrep | None:
+        """Everything an apply derives from its (validated) inputs' immutable
+        properties: meta, variant, dispatch size, recording-key base. None
+        for an empty call. Cached per call identity by the module-level apply."""
         ndim = len(tpb)
         n_samples = x_encoded.shape[0]
         n_channels = dual.shape[1]
         if n_samples == 0:
-            return
+            return None
 
         lay = _ApplyLayout(tpb, self.ssbo_align)
-        op = 'apply'
-        meta = self._meta
-        meta[:] = 0
+        meta = np.zeros(APPLY_META_INTS, np.int32)
         meta[0], meta[1], meta[3] = n_samples, n_channels, 1 if adjoint else 0
         num_combos = 1
         for d, b in enumerate(tpb):
@@ -831,40 +844,63 @@ class Kernel:
 
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
                 cluster_add, spec_table_period, spec_stride)
-        self.last_apply_spec = spec
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)
         chunk = wg_size * tile_k
-        group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
-        do_ts = self.timestamps
 
-        # Recording key. Tensors are identified by uid (VkBuffer handles
+        prep = _ApplyPrep()
+        prep.meta, prep.lay, prep.pipe, prep.spec = meta, lay, pipe, spec
+        prep.group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
+        prep.ndim, prep.n_samples, prep.adjoint = ndim, n_samples, bool(adjoint)
+        # Recording-key base. Tensors are identified by uid (VkBuffer handles
         # can be recycled by the driver); the meta covers every shape and
-        # offset. ndim > 1 binds a concat buffer, identified by its entry.
-        if ndim == 1:
-            sources = (tpb[0].coefficients.uid, tpb[0].table.uid)
+        # offset. For ndim > 1, run() adds the concat entry holding the bases.
+        prep.rbase = (meta.tobytes(), handle_value(pipe), prep.group_x,
+                      x_encoded.uid, primal.uid, dual.uid,
+                      (tpb[0].coefficients.uid, tpb[0].table.uid) if ndim == 1 else None)
+        if ndim > 1:
+            prep.concat_key = ('apply', tuple([(b.coefficients.uid, b.table.uid) for b in tpb]))
+            prep.concat_offsets = ([4 * o for o in lay.coef_offsets]
+                                   + [lay.table_base + 4 * o for o in lay.table_offsets])
+            prep.concat_bytes = lay.table_base + lay.table_bytes
+        prep.epoch = 0
+        return prep
+
+    def apply(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool) -> None:
+        """Validated inputs, no cached preparation (see the module-level apply)."""
+        prep = self.prepare(tpb, x_encoded, primal, dual, adjoint)
+        if prep is not None:
+            self.run(prep, tpb, x_encoded, primal, dual)
+
+    def run(self, prep: _ApplyPrep, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor) -> None:
+        """Submit a prepared apply: refresh the concat buffer (ndim > 1),
+        replay or record the recording, submit."""
+        op = 'apply'
+        dev = self.dev
+        lay = prep.lay
+        do_ts = self.timestamps
+        if prep.ndim > 1:
+            srcs = [b.coefficients for b in tpb] + [b.table for b in tpb]
+            lay.concat = self._concat_for(prep.concat_key, list(zip(srcs, prep.concat_offsets)),
+                                          prep.concat_bytes, op)
+            key = (prep.rbase, lay.concat.id, do_ts)
         else:
-            parts = ([(b.coefficients, 4 * lay.coef_offsets[d]) for d, b in enumerate(tpb)]
-                     + [(b.table, lay.table_base + 4 * lay.table_offsets[d])
-                        for d, b in enumerate(tpb)])
-            lay.concat = self._concat_for(
-                ('apply', tuple([(b.coefficients.uid, b.table.uid) for b in tpb])),
-                parts, lay.table_base + lay.table_bytes, op)
-            sources = lay.concat.id
-        key = (meta.tobytes(), handle_value(pipe), group_x, do_ts,
-               x_encoded.uid, primal.uid, dual.uid, sources)
+            key = (prep.rbase, do_ts)
+        self.last_apply_spec = prep.spec
         index = self._apply_index
         slot, hit = self._claim(self.apply_ring, index, key, op)
+        adjoint = prep.adjoint
 
         # The profiled dispatch is this call's apply (it accumulates);
         # dispatching again would add the contribution twice.
         if self.perf is not None and self.perf.maybe_profile(
-                self, slot, tpb, x_encoded, primal, dual, adjoint, meta, pipe, group_x, lay):
+                self, slot, tpb, x_encoded, primal, dual, adjoint, prep.meta, prep.pipe,
+                prep.group_x, lay):
             return
 
         if not hit:
-            slot.write_meta(meta)
+            slot.write_meta(prep.meta)
             self._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
             if self.push_descriptor is None:
                 _vkUpdateDescriptorSets(dev.device, 6, slot.writes, 0, None)
@@ -875,7 +911,7 @@ class Kernel:
             if do_ts:
                 _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
                 _vkCmdWriteTimestamp(cmd, _ST_TOP, self.query_pool, ts_lo)
-            self._record_apply_body(cmd, slot, tpb, pipe, group_x, lay)
+            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.group_x, lay)
             if do_ts:
                 _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
             _end(cmd, op)
@@ -885,7 +921,7 @@ class Kernel:
         (primal if adjoint else dual).version += 1
         slot.submit(op, wait=sync)
         if do_ts:
-            slot.ts_pending = (adjoint, ndim, n_samples)
+            slot.ts_pending = (adjoint, prep.ndim, prep.n_samples)
             if sync:
                 self._read_ts(slot)
 
@@ -1403,9 +1439,48 @@ def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = 
     reading an output (``Tensor.numpy``) waits for everything before it.
     With ``GS_VK_TUNED_ASYNC=0`` it returns once the GPU is done.
     """
+    adjoint = bool(adjoint)
     with _lock_of(x_encoded, 'x_encoded'):
+        dev = x_encoded.device
+        # Validated-call cache: an identical call (same tensors, strides and
+        # direction) reuses what the last one derived. Tensor shapes are
+        # immutable per uid; liveness is rechecked after any free on the
+        # device. Everything happens under the device lock (see _lock_of).
+        try:
+            key = (adjoint, x_encoded.uid, primal.uid, dual.uid,
+                   tuple([(b.coefficients.uid, b.table.uid, b.stride) for b in tpb]))
+        except (AttributeError, TypeError):
+            key = None  # not tensors / bases: let validation report it
+        k = dev.kernel
+        prep = k.preps.get(key) if (k is not None and key is not None) else None
+        if prep is not None:
+            epoch = dev.free_epoch
+            if prep.epoch != epoch and _all_alive(tpb, x_encoded, primal, dual):
+                prep.epoch = epoch
+            if prep.epoch == epoch:
+                k.run(prep, tpb, x_encoded, primal, dual)
+                return
+        epoch = dev.free_epoch  # snapshot before the liveness checks
         dev = validate_apply_inputs(tpb, x_encoded, primal, dual)
-        kernel_for(dev).apply(tpb, x_encoded, primal, dual, adjoint)
+        k = kernel_for(dev)
+        prep = k.prepare(tpb, x_encoded, primal, dual, adjoint)
+        if prep is None:
+            return
+        if key is not None:
+            if len(k.preps) >= PREP_CACHE_MAX:
+                k.preps.clear()
+            prep.epoch = epoch
+            k.preps[key] = prep
+        k.run(prep, tpb, x_encoded, primal, dual)
+
+
+def _all_alive(tpb, x_encoded, primal, dual) -> bool:
+    if not (x_encoded._finalizer.alive and primal._finalizer.alive and dual._finalizer.alive):
+        return False
+    for b in tpb:
+        if not (b.coefficients._finalizer.alive and b.table._finalizer.alive):
+            return False
+    return True
 
 
 def encode(axes, x_world: Tensor, x_encoded: Tensor) -> None:

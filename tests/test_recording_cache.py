@@ -97,6 +97,30 @@ class RecordingCacheHits(unittest.TestCase):
         want = expected([new] + coefs[1:], strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(self.D.numpy(), want), 2e-5)
 
+    def test_mutable_inputs_are_seen(self):
+        """Cached calls (validated preparation, recording, concat) must follow
+        every mutable input with the same tensors: Basis1D.stride and
+        in-place writes to a table."""
+        dev = self.dev
+        rng = np.random.default_rng(5)
+        for ndim in (1, 2):
+            coefs, strides, tables, x, primal, dual = random_problem(
+                rng, [5, 4][:ndim], 3, 300, 2,
+                tables=[np.array([[0, 1, 2], [2, 0, 1]], np.int32) for _ in range(ndim)])
+            tpb = upload_tpb(dev, coefs, strides, tables)
+            X, P, D = dev.tensor(x), dev.tensor(primal), dev.zeros(dual.shape)
+            for step, change in enumerate(('stride', 'table', 'stride', 'none')):
+                if change == 'stride':
+                    tpb[0].stride = strides[0] = (2, -1)[step // 2]
+                elif change == 'table':
+                    tables[0] = tables[0][::-1].copy()
+                    tpb[0].table.write(tables[0])
+                D.zero()
+                gsvk.apply(tpb, X, P, D)
+                want = expected(coefs, strides, tables, x, primal, dual, False)
+                with self.subTest(ndim=ndim, step=step, change=change):
+                    self.assertLess(rel_err(D.numpy(), want), 2e-5)
+
     def run_all(self, duals):
         for d in duals:
             gsvk.apply(self.tpb, self.X, self.P, d)

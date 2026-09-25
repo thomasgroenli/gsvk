@@ -350,6 +350,9 @@ class Device:
         self._owned: dict[int, tuple] = {}
         self._graveyard: collections.deque = collections.deque()
         self._gy_lock = threading.RLock()
+        #: Bumped (under _gy_lock) whenever a tensor on this device is freed;
+        #: cached validations recheck liveness only after it changes.
+        self.free_epoch = 0
         self.kernel = None  # set lazily by gsvk.kernel
 
     def __repr__(self):
@@ -662,6 +665,7 @@ class Device:
             pair = self._owned.pop(uid, None)
             if pair is None:  # already destroyed by close()
                 return
+            self.free_epoch += 1
             self._graveyard.append((stamp, *pair))
             if stamp <= self.last_signal:  # possibly done already: one counter read
                 self._reap(self.completed_value())
