@@ -71,6 +71,27 @@ class Knobs(unittest.TestCase):
             with self.subTest(env=env), self.knob_env(env):
                 self.probe()
 
+    def test_no_subgroup_fallback_module(self):
+        """SPIR-V capabilities are module-wide: CLUSTER_ADD=0 alone would still
+        load a module declaring GroupNonUniform* on a device without them."""
+        with self.knob_env({'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'}):
+            self.probe()
+            k = gsvk.kernel.kernel_for(self.dev)
+            self.assertTrue(k.apply_slot.name.endswith('_nosg'), k.apply_slot.name)
+            self.assertEqual(gsvk.kernel.required_subgroup_ops(
+                gsvk.kernel._load_spv(k.apply_slot.name)), 0)
+            self.assertTrue(all(spec[6] == 0 for spec in k.apply_slot.variants))
+
+    def test_shared_memory_budget(self):
+        """Overrides that need more shared memory than the device has are
+        refused before a pipeline is built (MCC=64, WG=256 hung the 3090)."""
+        k = gsvk.kernel.kernel_for(self.dev)
+        with self.assertRaises(gsvk.InvalidError):
+            k._check_apply_resources((1, 64, 2, 256, 1, 4, 0, 1, 1))
+        with self.knob_env({'GS_VK_TUNED_MAX_CACHED_CH': '64', 'GS_VK_TUNED_WG_SIZE': '256'}):
+            with self.assertRaises(gsvk.InvalidError):
+                self.probe()
+
     def test_no_push_descriptor_disables_encode(self):
         with self.knob_env({'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
             self.probe()

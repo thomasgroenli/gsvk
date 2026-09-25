@@ -94,7 +94,8 @@ def _kinds(types) -> dict:
     return {i: 'UBO' if t == K._UBO else 'SSBO' for i, t in enumerate(types)}
 
 
-APPLY_SPVS = ('kernel_apply_tuned', 'kernel_apply_tuned_af')
+APPLY_SPVS = ('kernel_apply_tuned', 'kernel_apply_tuned_af', 'kernel_apply_tuned_nosg',
+              'kernel_apply_tuned_af_nosg')
 ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
                'kernel_scan_reduce_tuned', 'kernel_scan_add_tuned', 'kernel_indices_tuned',
                'kernel_permute_tuned', 'kernel_unpermute_tuned')
@@ -163,6 +164,14 @@ class ShaderAbi(unittest.TestCase):
         for spv in LOCAL_SIZE_SPVS:
             with self.subTest(spv=spv):
                 self.assertEqual(reflect(spv)['local_size'], K.LOCAL_SIZE_X)
+
+    def test_subgroup_capabilities(self):
+        """The default apply modules declare exactly the subgroup ops the
+        probe checks; the _nosg builds declare none (C11)."""
+        for spv in APPLY_SPVS:
+            with self.subTest(spv=spv):
+                need = K.required_subgroup_ops(K._load_spv(spv))
+                self.assertEqual(need, 0 if spv.endswith('_nosg') else 0x7)  # basic|vote|arith
 
     def test_scan_tile(self):
         # A #define folded into literals: only visible in the GLSL.

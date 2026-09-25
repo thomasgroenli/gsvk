@@ -12,7 +12,9 @@ tests/test_shaders.py checks that the committed .spv match their GLSL.
 
 Variants mirror the CMake `gs_add_shader_variant` calls in the original
 C build: every shader once with no defines, plus the apply shader again
-with -DUSE_ATOMIC_FLOAT as `kernel_apply_tuned_af.spv`.
+with -DUSE_ATOMIC_FLOAT as `kernel_apply_tuned_af.spv`. The `_nosg`
+apply builds (-DNO_SUBGROUP) declare no GroupNonUniform capability, for
+devices without the subgroup operations CLUSTER_ADD needs.
 """
 
 from __future__ import annotations
@@ -29,6 +31,9 @@ SHADER_DIR = Path(__file__).resolve().parent.parent / 'gsvk' / 'shaders'
 VARIANTS = [
     ('kernel_apply_tuned',       'kernel_apply_tuned',       []),
     ('kernel_apply_tuned',       'kernel_apply_tuned_af',    ['-DUSE_ATOMIC_FLOAT']),
+    ('kernel_apply_tuned',       'kernel_apply_tuned_nosg',  ['-DNO_SUBGROUP']),
+    ('kernel_apply_tuned',       'kernel_apply_tuned_af_nosg', ['-DUSE_ATOMIC_FLOAT',
+                                                             '-DNO_SUBGROUP']),
     ('kernel_encode_tuned',      'kernel_encode_tuned',      []),
     ('kernel_count_tuned',       'kernel_count_tuned',       []),
     ('kernel_scan_tuned',        'kernel_scan_tuned',        []),

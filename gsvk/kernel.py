@@ -78,6 +78,27 @@ def _load_spv(name: str) -> bytes:
     return (files('gsvk') / 'shaders' / f'{name}.spv').read_bytes()
 
 
+# OpCapability GroupNonUniform* (61..68) -> VkSubgroupFeatureFlagBits (bit i-61).
+_SUBGROUP_CAPS = range(61, 69)
+
+
+def required_subgroup_ops(spv: bytes) -> int:
+    """VkSubgroupFeatureFlags a SPIR-V module needs: its GroupNonUniform*
+    OpCapability words. Capabilities are module-wide, so a spec constant
+    that dead-strips the subgroup code does not remove them."""
+    words = memoryview(spv).cast('I')
+    need, i = 0, 5
+    while i < len(words):
+        n, op = words[i] >> 16, words[i] & 0xFFFF
+        if op == 17:                       # OpCapability
+            if words[i + 1] in _SUBGROUP_CAPS:
+                need |= 1 << (words[i + 1] - 61)
+        elif op not in (10, 11, 14):       # only extensions / imports / memory model precede
+            break
+        i += n
+    return need
+
+
 def _align_up(n: int, a: int) -> int:
     return (n + a - 1) // a * a
 
@@ -413,11 +434,20 @@ class Kernel:
 
         self.use_atomic_float = dev.has_atomic_float and not knobs.force_cas()
         self.apply_spv_name = 'kernel_apply_tuned_af' if self.use_atomic_float else 'kernel_apply_tuned'
-        self.subgroup_caps_ok = self._probe_subgroup_caps() and not knobs.force_no_subgroup()
+        self.subgroup_ops_needed = required_subgroup_ops(_load_spv(self.apply_spv_name))
+        self.subgroup_caps_ok = (self._probe_subgroup_caps(self.subgroup_ops_needed)
+                                 and not knobs.force_no_subgroup())
         if not self.subgroup_caps_ok:
-            log.warning('[vk_tuned] device %d: subgroup features (basic/vote/ballot/arithmetic '
-                        'on compute) not all present — CLUSTER_ADD disabled; adjoint apply '
-                        'falls back to plain per-lane atomicAdd.', dev.index)
+            # Loading a module whose capabilities the device lacks is invalid
+            # even if CLUSTER_ADD=0 strips the code, so switch modules.
+            self.apply_spv_name += '_nosg'
+            log.warning('[vk_tuned] device %d: subgroup ops %#x not all supported on compute; '
+                        'CLUSTER_ADD disabled, adjoint apply uses plain per-lane atomics.',
+                        dev.index, self.subgroup_ops_needed)
+        limits = props.limits
+        self.max_wg_invocations = int(limits.maxComputeWorkGroupInvocations)
+        self.max_wg_size_x = int(limits.maxComputeWorkGroupSize[0])
+        self.max_smem_bytes = int(limits.maxComputeSharedMemorySize)
         self.push_descriptor = None
         if dev.has_push_descriptor and not knobs.force_no_push_descriptor():
             self.push_descriptor = device_command(d, 'vkCmdPushDescriptorSetKHR')
@@ -501,17 +531,34 @@ class Kernel:
         self._meta = np.zeros(APPLY_META_INTS, np.int32)
         self._emeta = np.zeros(ENCODE_META_INTS, np.int32)
 
-    def _probe_subgroup_caps(self) -> bool:
-        """basic + vote + arithmetic + ballot on compute. §1.11."""
+    def _probe_subgroup_caps(self, need: int) -> bool:
+        """Every subgroup op the apply module declares, on compute. §1.11."""
         sg = vk.VkPhysicalDeviceSubgroupProperties(
             sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)
         p2 = vk.VkPhysicalDeviceProperties2(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                             pNext=void_ptr(sg))
         vk.vkGetPhysicalDeviceProperties2(self.dev.phys, p2.ref)
-        need = (vk.VK_SUBGROUP_FEATURE_BASIC_BIT | vk.VK_SUBGROUP_FEATURE_VOTE_BIT
-                | vk.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | vk.VK_SUBGROUP_FEATURE_BALLOT_BIT)
-        return ((int(sg.supportedOperations) & need) == need
-                and bool(int(sg.supportedStages) & vk.VK_SHADER_STAGE_COMPUTE_BIT))
+        return need == 0 or ((int(sg.supportedOperations) & need) == need
+                             and bool(int(sg.supportedStages) & vk.VK_SHADER_STAGE_COMPUTE_BIT))
+
+    def _check_apply_resources(self, spec: tuple) -> None:
+        """A variant must fit the device's workgroup and shared-memory limits.
+        Knob overrides can exceed them (MAX_CACHED_CH=64 with WG_SIZE=256
+        needs 120 KiB), and the driver then fails or hangs instead of
+        refusing the pipeline."""
+        _, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch = spec[:6]
+        if wg_size > min(self.max_wg_invocations, self.max_wg_size_x):
+            raise InvalidError(f'apply: WG_SIZE={wg_size} exceeds the device limit '
+                               f'{min(self.max_wg_invocations, self.max_wg_size_x)}')
+        smem_ch = max_cached_ch - max_register_ch
+        acc_floats = tile_k * smem_ch * wg_size if smem_ch > 0 else 1
+        need = 4 * (smem_floats + acc_floats)
+        if need > self.max_smem_bytes:
+            raise InvalidError(
+                f'apply: variant needs {need} bytes of shared memory, device has '
+                f'{self.max_smem_bytes} (TILE_K={tile_k}, WG_SIZE={wg_size}, '
+                f'MAX_CACHED_CH={max_cached_ch}, MAX_REGISTER_CH={max_register_ch}, '
+                f'SMEM_FLOATS={smem_floats}); lower the GS_VK_TUNED_* overrides')
 
     def _check_groups(self, groups: int, op: str) -> int:
         if groups > self.max_group_x:
@@ -610,6 +657,8 @@ class Kernel:
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
                 cluster_add, spec_table_period, spec_stride)
         self.last_apply_spec = spec
+        if spec not in self.apply_slot.variants:
+            self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)
         chunk = wg_size * tile_k
         group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)

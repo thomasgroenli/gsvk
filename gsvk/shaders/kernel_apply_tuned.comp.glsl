@@ -53,10 +53,12 @@
 /* Subgroup intrinsics for the CLUSTER_ADD aggregator. Universally
  * available on Vulkan 1.1+; basic+arithmetic+ballot+vote are all part
  * of the device-required KHR_shader_subgroup feature set. */
+#ifndef NO_SUBGROUP  /* the *_nosg.spv build declares no GroupNonUniform capability */
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
+#endif
 
 #define MAX_NDIM 16   /* per-call ndim cap; sizes the per-dim arrays in the meta UBO below */
 
@@ -304,6 +306,7 @@ float read_primal(uint idx) { return primal[idx]; }
  * inputs are subgroup reductions), so the whole warp takes one side
  * together and the inner subgroupAdd / subgroupElect stay convergent. */
 void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
+#ifndef NO_SUBGROUP
     if (CLUSTER_ADD != 0) {
         uint  amin       = subgroupMin(lane_active ? idx : 0xffffffffu);
         uint  amax       = subgroupMax(lane_active ? idx : 0u);
@@ -318,7 +321,9 @@ void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
             /* Mixed addresses (or partial warp) — per-active-lane atomic. */
             if (lane_active) atomic_add_primal(idx, val);
         }
-    } else {
+    } else
+#endif
+    {
         if (lane_active) atomic_add_primal(idx, val);
     }
 }

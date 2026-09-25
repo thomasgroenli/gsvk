@@ -468,6 +468,17 @@ class Device:
         self.wait_value(self._xfer_pending, op)
         self._xfer_pending = 0
 
+    @staticmethod
+    def _copy_to_host(cmd, src, staging, region) -> None:
+        """Copy into staging, then make the transfer write visible to host
+        reads (a memory domain operation the timeline wait alone lacks)."""
+        vk.vkCmdCopyBuffer(cmd, src, staging, 1, region.ref)
+        mb = vk.VkMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                srcAccessMask=vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                                dstAccessMask=vk.VK_ACCESS_HOST_READ_BIT)
+        vk.vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1, mb.ref, 0, None, 0, None)
+
     def write(self, tensor: 'Tensor', array: np.ndarray) -> None:
         data = np.ascontiguousarray(array, dtype=tensor.dtype)
         if data.shape != tensor.shape:
@@ -492,9 +503,8 @@ class Device:
             self._xfer_ready('Tensor.read')
             buf, _, _, view = self._staging_view(tensor.nbytes)
             region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
-            self._record_and_submit(
-                lambda cmd: vk.vkCmdCopyBuffer(cmd, tensor.buffer, buf, 1, region.ref),
-                'Tensor.read')
+            self._record_and_submit(lambda cmd: self._copy_to_host(cmd, tensor.buffer, buf, region),
+                                    'Tensor.read')
             return view[:tensor.nbytes].copy().view(tensor.dtype).reshape(tensor.shape)
 
     def fill_zero(self, tensor: 'Tensor') -> None:
