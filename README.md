@@ -103,6 +103,7 @@ gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
 gsvk/_vk.py        volkano glue (result checks, pNext, extension entry points)
 gsvk/shaders/      GLSL sources + committed .spv
 scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator from $GLSLANG or PATH)
+scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
 bench/bench_apply.py       steady-state `apply fwd/adj sorted`: wall, GPU time, overhead
 bench/bench_host.py        per-call host cost with the GPU stubbed out
 ```

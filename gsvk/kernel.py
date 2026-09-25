@@ -116,13 +116,17 @@ class PipelineSlot:
     """Spec-const-independent resources plus a variant cache. §1.6."""
 
     def __init__(self, dev: Device, spv_name: str, bindings, push_descriptor: bool,
-                 pipeline_cache):
+                 pipeline_cache, stats_fns=None, spv: bytes | None = None):
         self.dev = dev
         self.name = spv_name
         self.pipeline_cache = pipeline_cache
+        # (vkGetPipelineExecutableProperties, ...Statistics) → capture and log
+        # compile-time stats for every variant; see pipeline_stats_fns().
+        self.stats_fns = stats_fns
         self.variants: dict[tuple, vk.VkPipeline] = {}
         self.dsl = _create_dsl(dev, bindings, push_descriptor)
-        spv = _load_spv(spv_name)
+        if spv is None:
+            spv = _load_spv(spv_name)
         code = (ctypes.c_uint32 * (len(spv) // 4)).from_buffer_copy(spv)
         smci = vk.VkShaderModuleCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize=len(spv),
@@ -159,13 +163,49 @@ class PipelineSlot:
             pSpecializationInfo=si.ptr if si is not None else None)
         cpci = vk.VkComputePipelineCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, stage=stage,
-            layout=self.pll)
+            layout=self.pll,
+            flags=vk.VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR if self.stats_fns else 0)
         pipe = vk.VkPipeline()
         check(vk.vkCreateComputePipelines(self.dev.device, self.pipeline_cache, 1,
                                           cpci.ref, None, pipe.ref),
               f'vkCreateComputePipelines({self.name}, spec={spec})')
         self.variants[spec] = pipe
+        if self.stats_fns and knobs.debug_enabled():
+            for i, st in enumerate(self.stats(spec)):
+                print(f'[vk_tuned] pipeline {self.name} spec={spec} exe={i}: '
+                      + ', '.join(f'{k}={v}' for k, v in st.items()), file=sys.stderr)
         return pipe
+
+    def stats(self, spec: tuple = ()) -> list[dict]:
+        """Compile-time statistics of variant ``spec``, one dict per executable
+        (NVIDIA: Register Count, Shared Memory Size incl. spill, Local Memory
+        Size, Binary Size). Needs ``stats_fns``; no dispatch, no GPU time."""
+        props, statistics = self.stats_fns
+        pipe, d = self.get(spec), self.dev.device
+        n = vk.uint32()
+        pinfo = vk.VkPipelineInfoKHR(sType=vk.VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, pipeline=pipe)
+        props(d, pinfo.ref, n.ref, None)
+        out = []
+        for e in range(n.value):
+            ei = vk.VkPipelineExecutableInfoKHR(
+                sType=vk.VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, pipeline=pipe,
+                executableIndex=e)
+            m = vk.uint32()
+            statistics(d, ei.ref, m.ref, None)
+            arr = (vk.VkPipelineExecutableStatisticKHR * m.value)()
+            for i in range(m.value):
+                arr[i].sType = vk.VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR
+            statistics(d, ei.ref, m.ref, arr)
+            st = {}
+            for a in arr:
+                v = a.value
+                val = (bool(v.b32), int(v.i64), int(v.u64), float(v.f64))[int(a.format)]
+                name = cstr(a.name)
+                if name == 'Local Memory Size':
+                    val &= 0xFFFFFFFF  # NVIDIA 595 puts a constant 16 in the high dword
+                st[name] = val
+            out.append(st)
+        return out
 
     def destroy(self) -> None:
         d = self.dev.device
@@ -175,6 +215,15 @@ class PipelineSlot:
         vk.vkDestroyPipelineLayout(d, self.pll, None)
         vk.vkDestroyShaderModule(d, self.sm, None)
         vk.vkDestroyDescriptorSetLayout(d, self.dsl, None)
+
+
+def pipeline_stats_fns(dev: Device):
+    """The VK_KHR_pipeline_executable_properties entry points, or None."""
+    if not dev.has_pipeline_stats:
+        return None
+    fns = (device_command(dev.device, 'vkGetPipelineExecutablePropertiesKHR'),
+           device_command(dev.device, 'vkGetPipelineExecutableStatisticsKHR'))
+    return fns if all(fns) else None
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +404,7 @@ class Kernel:
                  int(props.limits.maxComputeSharedMemorySize), self.max_smem_floats_per_wg)
 
         self.use_atomic_float = dev.has_atomic_float and not knobs.force_cas()
+        self.apply_spv_name = 'kernel_apply_tuned_af' if self.use_atomic_float else 'kernel_apply_tuned'
         self.subgroup_caps_ok = self._probe_subgroup_caps() and not knobs.force_no_subgroup()
         if not self.subgroup_caps_ok:
             log.warning('[vk_tuned] device %d: subgroup features (basic/vote/ballot/arithmetic '
@@ -387,10 +437,10 @@ class Kernel:
                   'vkCreateDescriptorPool')
 
         self.pipeline_cache = _load_pipeline_cache(dev)
+        stats_fns = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
 
         self.apply_slot = PipelineSlot(
-            dev, 'kernel_apply_tuned_af' if self.use_atomic_float else 'kernel_apply_tuned',
-            _APPLY_BINDINGS, use_push, self.pipeline_cache)
+            dev, self.apply_spv_name, _APPLY_BINDINGS, use_push, self.pipeline_cache, stats_fns)
 
         # Encode/histogram/permute pipelines use push descriptors exclusively;
         # without the extension they stay unavailable (host fallback:
@@ -400,7 +450,8 @@ class Kernel:
             for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',
                          'indices', 'permute', 'unpermute'):
                 self.encode_slots[name] = PipelineSlot(
-                    dev, f'kernel_{name}_tuned', _ENCODE_BINDINGS, True, self.pipeline_cache)
+                    dev, f'kernel_{name}_tuned', _ENCODE_BINDINGS, True, self.pipeline_cache,
+                    stats_fns)
 
         self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 6)
                            for _ in range(RING_SIZE)]

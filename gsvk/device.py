@@ -169,10 +169,19 @@ class Device:
         self.has_push_descriptor = 'VK_KHR_push_descriptor' in exts
         self.has_performance_query = self._probe_feature(
             'VK_KHR_performance_query' in exts, pq, 'performanceCounterQueryPools')
+        # Compile-time register / shared-memory / spill counts per pipeline
+        # (GS_VK_TUNED_DEBUG, scripts/pipeline_stats.py). Costs nothing unless
+        # a pipeline is created with CAPTURE_STATISTICS.
+        pe = vk.VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR)
+        self.has_pipeline_stats = self._probe_feature(
+            'VK_KHR_pipeline_executable_properties' in exts, pe, 'pipelineExecutableInfo')
 
-        # Feature chain: timeline → std430 UBO → (atomic float) → (perf query).
+        # Feature chain: timeline → std430 UBO → (atomic float) → (perf query)
+        # → (pipeline executable properties).
         tail = None
-        for enabled, feat in ((self.has_performance_query, pq), (self.has_atomic_float, af)):
+        for enabled, feat in ((self.has_pipeline_stats, pe), (self.has_performance_query, pq),
+                              (self.has_atomic_float, af)):
             if enabled:
                 feat.pNext = tail
                 tail = void_ptr(feat)
@@ -185,7 +194,9 @@ class Device:
 
         names = [n for n, on in ((b'VK_EXT_shader_atomic_float', self.has_atomic_float),
                                  (b'VK_KHR_push_descriptor', self.has_push_descriptor),
-                                 (b'VK_KHR_performance_query', self.has_performance_query)) if on]
+                                 (b'VK_KHR_performance_query', self.has_performance_query),
+                                 (b'VK_KHR_pipeline_executable_properties',
+                                  self.has_pipeline_stats)) if on]
         name_arr, _keep = _vk.string_array(names)
         prio = vk.float32(1.0)
         qci = vk.VkDeviceQueueCreateInfo(
