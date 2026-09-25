@@ -323,8 +323,12 @@ class Device:
         self._xfer_pool = vk.VkCommandPool()
         check(vk.vkCreateCommandPool(self.device, cpci.ref, None, self._xfer_pool.ref),
               'vkCreateCommandPool(transfer)')
-        self._xfer_cmd = self.allocate_command_buffer(self._xfer_pool)
-        self._xfer_cmd_handle = self._xfer_cmd.value
+        # Two transfer cmd buffers used in turn, so a zero() / copy_() that
+        # does not wait (async) never blocks the next transfer's recording.
+        self._xfer_cmds = [self.allocate_command_buffer(self._xfer_pool) for _ in range(2)]
+        self._xfer_handles = [c.value for c in self._xfer_cmds]
+        self._xfer_sig = [0, 0]   # last timeline value each one signals
+        self._xfer_i = 0
         # Pre-built transfer structs: only the region and the recorded
         # buffers change per call.
         self._x_cbi = vk.VkCommandBufferBeginInfo(
@@ -722,7 +726,10 @@ class Device:
             self._xfer_pending = 0
 
     def _xfer_begin(self, op: str):
-        cmd = self._xfer_cmd
+        i = self._xfer_i
+        if self._xfer_sig[i] > self.completed:  # still pending: may not be reset yet
+            self.wait_value(self._xfer_sig[i], f'{op}: transfer reuse')
+        cmd = self._xfer_cmds[i]
         r = _vkResetCommandBuffer(cmd, 0)
         if r is not _VK_SUCCESS:
             check(r, f'{op}: reset')
@@ -731,21 +738,27 @@ class Device:
             check(r, f'{op}: begin')
         return cmd
 
-    def _xfer_finish(self, cmd, op: str) -> None:
-        """End, submit behind every earlier submission, and wait. The value
-        is claimed before the call and given back only if the driver
-        refuses the submit; it is recorded as pending before the wait."""
+    def _xfer_finish(self, cmd, op: str, wait: bool = True) -> None:
+        """End and queue behind every earlier submission; with ``wait``, flush
+        and block until done. The value is claimed before the call and given
+        back if the driver refuses the submit; a waited transfer records it
+        as pending before the wait (see _xfer_ready)."""
         r = _vkEndCommandBuffer(cmd)
         if r is not _VK_SUCCESS:
             check(r, f'{op}: end')
-        s = self.enqueue(self._xfer_cmd_handle, op, check_idle=False)
+        i = self._xfer_i
+        s = self.enqueue(self._xfer_handles[i], op, check_idle=not wait)
+        self._xfer_sig[i] = s
+        self._xfer_i = i ^ 1
+        if not wait:
+            return
         self.flush(op)  # joins any deferred kernel work; gives the value back on failure
         self._xfer_pending = s
         self.wait_value(s, op)
         self._xfer_pending = 0
 
     def _copy(self, src, dst, size: int, op: str, src_off: int = 0, dst_off: int = 0,
-              to_host: bool = False) -> None:
+              to_host: bool = False, wait: bool = True) -> None:
         cmd = self._xfer_begin(op)
         rg = self._x_region
         rg.srcOffset, rg.dstOffset, rg.size = src_off, dst_off, size
@@ -754,7 +767,7 @@ class Device:
             _vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                                   vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                                   self._x_host_barrier_ref, 0, None, 0, None)
-        self._xfer_finish(cmd, op)
+        self._xfer_finish(cmd, op, wait)
 
     def write(self, tensor: 'Tensor', array) -> None:
         a = array if isinstance(array, np.ndarray) else np.asarray(array, dtype=tensor.dtype)
@@ -822,7 +835,9 @@ class Device:
             tensor.version += 1
             cmd = self._xfer_begin(op)
             _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0)
-            self._xfer_finish(cmd, op)
+            # No host-visible result: under async it just queues (the timeline
+            # orders it before everything submitted later).
+            self._xfer_finish(cmd, op, wait=not knobs.async_dispatch())
 
     def copy(self, src: 'Tensor', dst: 'Tensor') -> None:
         if src.nbytes != dst.nbytes:
@@ -835,7 +850,7 @@ class Device:
                 return
             self._xfer_ready(op)
             dst.version += 1
-            self._copy(src.buffer, dst.buffer, src.nbytes, op)
+            self._copy(src.buffer, dst.buffer, src.nbytes, op, wait=not knobs.async_dispatch())
 
     # ---- tensor constructors ------------------------------------------------
 
