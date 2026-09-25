@@ -57,6 +57,52 @@ class Tensors(unittest.TestCase):
         self.assertEqual(listing[self.dev.index][1], self.dev.name)
 
 
+class FreedTensors(unittest.TestCase):
+    """The driver recycles VkBuffer handles: a freed tensor must never reach one."""
+
+    def setUp(self):
+        self.dev = device_under_test()
+
+    def test_transfers_refuse_freed(self):
+        live = self.dev.zeros((16,))
+        for op in ('write', 'numpy', 'zero', 'copy_ src', 'copy_ dst'):
+            t = self.dev.zeros((16,))
+            t.free()
+            with self.subTest(op), self.assertRaises(gsvk.InvalidError):
+                if op == 'write':
+                    t.write(np.ones(16, np.float32))
+                elif op == 'numpy':
+                    t.numpy()
+                elif op == 'zero':
+                    t.zero()
+                elif op == 'copy_ src':
+                    live.copy_(t)
+                else:
+                    t.copy_(live)
+
+    def test_handles_dropped(self):
+        t = self.dev.zeros((16,))
+        t.free()
+        with self.assertRaises(gsvk.InvalidError):
+            t.buffer
+        self.assertIn('freed', repr(t))
+
+    def test_storage_range(self):
+        """Tensors larger than maxStorageBufferRange are refused, not truncated."""
+        dev = self.dev
+        b = gsvk.upload_basis(dev, tent_coefficients(4))
+        x = dev.tensor(np.full((256, 1), 0.5, np.float32))
+        p, d = dev.zeros((4, 1)), dev.zeros((256, 1))
+        limit = dev.max_ssbo_bytes
+        dev.max_ssbo_bytes = 512  # dual is 1024 bytes
+        try:
+            with self.assertRaises(gsvk.InvalidError):
+                gsvk.apply([b], x, p, d)
+        finally:
+            dev.max_ssbo_bytes = limit
+        gsvk.apply([b], x, p, d)
+
+
 class FailurePaths(unittest.TestCase):
     def setUp(self):
         self.dev = device_under_test()

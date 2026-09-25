@@ -141,6 +141,37 @@ class Permute(unittest.TestCase):
             gsvk.permute(t, t, self.dev.zeros((4,), np.int32))
 
 
+    def test_rejects(self):
+        d = self.dev
+        si = d.tensor(np.arange(4, dtype=np.int32))
+        freed = d.zeros((4, 2))
+        freed.free()
+        cases = {
+            'float sample_indices': (d.zeros((4, 2)), d.zeros((4, 2)), d.zeros((4,))),
+            'narrow dst': (d.zeros((4, 4)), d.zeros((4, 1)), si),
+            'dst dtype': (d.zeros((4, 2)), d.zeros((4, 2), np.int32), si),
+            'rank-2 sample_indices': (d.zeros((4, 2)), d.zeros((4, 2)),
+                                      d.zeros((4, 1), np.int32)),
+            'short sample_indices': (d.zeros((4, 2)), d.zeros((4, 2)), d.zeros((3,), np.int32)),
+            'freed src': (freed, d.zeros((4, 2)), si),
+            'dst is sample_indices': (d.zeros((4,), np.int32), si, si),
+        }
+        for name, args in cases.items():
+            with self.subTest(name), self.assertRaises(gsvk.InvalidError):
+                gsvk.permute(*args)
+
+    def test_trailing_dims(self):
+        """Rows are everything after axis 0 (the width used to be shape[1])."""
+        src = self.rng.standard_normal((500, 2, 3)).astype(np.float32)
+        perm = self.rng.permutation(500).astype(np.int32)
+        S, P, D = self.dev.tensor(src), self.dev.tensor(perm), self.dev.zeros(src.shape)
+        gsvk.permute(S, D, P)
+        np.testing.assert_array_equal(D.numpy(), src[perm])
+        B = self.dev.zeros(src.shape)
+        gsvk.permute(D, B, P, inverse=True)
+        np.testing.assert_array_equal(B.numpy(), src)
+
+
 class SortedApply(unittest.TestCase):
     """encode → histogram → permute → apply → unpermute equals raw apply."""
 

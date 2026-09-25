@@ -38,6 +38,22 @@ def _on(t: Tensor, device, what: str) -> None:
                                   f'expected {device.index}')
 
 
+def _fits(t: Tensor, device, what: str) -> None:
+    """Bound buffers must fit maxStorageBufferRange (< 4 GiB), which also
+    keeps every uint32 element index and int32 meta field in range."""
+    if t.nbytes > device.max_ssbo_bytes:
+        raise InvalidError(f'{what}: {t.nbytes} bytes exceeds the device '
+                           f'maxStorageBufferRange ({device.max_ssbo_bytes} bytes)')
+
+
+def _fits_total(tensors, device, what: str) -> None:
+    """ndim > 1 concatenates the per-dim tensors into one binding."""
+    total = sum(t.nbytes for t in tensors)
+    if total > device.max_ssbo_bytes:
+        raise InvalidError(f'{what}: {total} bytes concatenated exceeds the device '
+                           f'maxStorageBufferRange ({device.max_ssbo_bytes} bytes)')
+
+
 def validate_axes(axes):
     if not axes:
         raise NdimError('axes: empty')
@@ -53,6 +69,7 @@ def validate_axes(axes):
         _dtype(kv, _F32, f'axes[{d}].kv')
         device = device or kv.device
         _on(kv, device, f'axes[{d}].kv')
+    _fits_total([a.kv for a in axes], device, 'axes[*].kv')
     return device
 
 
@@ -83,6 +100,8 @@ def validate_tpb(tpb):
             raise DeviceMismatchError(f'tpb[{d}]: table and coefficients on different devices')
         device = device or c.device
         _on(c, device, f'tpb[{d}].coefficients')
+    _fits_total([b.coefficients for b in tpb], device, 'tpb[*].coefficients')
+    _fits_total([b.table for b in tpb], device, 'tpb[*].table')
     return device
 
 
@@ -105,6 +124,7 @@ def validate_apply_inputs(tpb, x_encoded, primal, dual):
     for t, what in ((x_encoded, 'x_encoded'), (primal, 'primal'), (dual, 'dual')):
         _on(t, device, what)
         _dtype(t, _F32, what)
+        _fits(t, device, what)
     return device
 
 
@@ -123,6 +143,7 @@ def validate_encode_inputs(axes, x_world, x_encoded):
     for t, what in ((x_world, 'x_world'), (x_encoded, 'x_encoded')):
         _on(t, device, what)
         _dtype(t, _F32, what)
+        _fits(t, device, what)
     return device
 
 
@@ -155,4 +176,40 @@ def validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets):
     _dtype(x_encoded, _F32, 'x_encoded')
     _dtype(sample_indices, _I32, 'sample_indices')
     _dtype(bucket_offsets, _I32, 'bucket_offsets')
+    for t, what in ((x_encoded, 'x_encoded'), (sample_indices, 'sample_indices'),
+                    (bucket_offsets, 'bucket_offsets')):
+        _fits(t, device, what)
     return device
+
+
+def validate_permute_inputs(src, dst, sample_indices):
+    """Returns ``(device, lanes)``, ``lanes`` = 4-byte elements per row.
+
+    Every failure is InvalidError, as the C permute returns NTM_ERR_INVALID.
+    """
+    for t, what in ((src, 'src'), (dst, 'dst'), (sample_indices, 'sample_indices')):
+        _tensor(t, f'permute: {what}')
+    device = src.device
+    if dst.device is not device or sample_indices.device is not device:
+        raise DeviceMismatchError('permute: tensors on different devices')
+    if src.ndim < 1:
+        raise InvalidError('permute: src needs ndim >= 1')
+    if dst.shape != src.shape:
+        raise InvalidError(f'permute: dst {dst.shape} != src {src.shape}')
+    if dst.dtype != src.dtype:
+        raise InvalidError(f'permute: dst dtype {dst.dtype} != src dtype {src.dtype}')
+    if sample_indices.ndim != 1:
+        raise InvalidError(f'permute: sample_indices ndim {sample_indices.ndim} != 1')
+    if sample_indices.dtype != _I32:
+        raise InvalidError(f'permute: sample_indices dtype {sample_indices.dtype}, expected int32')
+    if sample_indices.shape[0] < src.shape[0]:
+        raise InvalidError(f'permute: sample_indices length {sample_indices.shape[0]} < '
+                           f'n_samples {src.shape[0]}')
+    if src is dst or src.buffer.value == dst.buffer.value:
+        raise InvalidError('permute: src and dst alias')
+    if dst is sample_indices or dst.buffer.value == sample_indices.buffer.value:
+        raise InvalidError('permute: dst and sample_indices alias')
+    for t, what in ((src, 'src'), (dst, 'dst'), (sample_indices, 'sample_indices')):
+        _fits(t, device, f'permute: {what}')
+    lanes = src.nbytes // (4 * src.shape[0]) if src.shape[0] else 0
+    return device, lanes

@@ -48,6 +48,15 @@ _physical: list = []
 _devices: dict[int, 'Device'] = {}
 
 
+def _live(t: 'Tensor', op: str) -> None:
+    """Refuse a freed tensor. The driver recycles VkBuffer handles, so a
+    stale Tensor would otherwise hit whichever live tensor now owns its
+    handle. Call under ``dev.lock``: _retire takes it, so a concurrent free()
+    cannot destroy the buffer between this check and its use."""
+    if not t._finalizer.alive:
+        raise InvalidError(f'{op}: tensor has been freed')
+
+
 def _ensure_instance():
     global _instance
     with _instance_lock:
@@ -152,6 +161,9 @@ class Device:
         self.props = vk.VkPhysicalDeviceProperties()
         vk.vkGetPhysicalDeviceProperties(phys, self.props.ref)
         self.name = cstr(self.props.deviceName)
+        #: Largest buffer (bytes) a shader may bind as one SSBO; < 4 GiB, so it
+        #: also bounds every uint32 element index. See validate._fits.
+        self.max_ssbo_bytes = int(self.props.limits.maxStorageBufferRange)
         self.type = _DEVICE_TYPES.get(self.props.deviceType, '?')
         self.mem_props = vk.VkPhysicalDeviceMemoryProperties()
         vk.vkGetPhysicalDeviceMemoryProperties(phys, self.mem_props.ref)
@@ -460,9 +472,10 @@ class Device:
         data = np.ascontiguousarray(array, dtype=tensor.dtype)
         if data.shape != tensor.shape:
             raise InvalidError(f'write: array shape {data.shape} != tensor shape {tensor.shape}')
-        if tensor.nbytes == 0:
-            return
         with self.lock:
+            _live(tensor, 'Tensor.write')
+            if tensor.nbytes == 0:
+                return
             self._xfer_ready('Tensor.write')
             buf, _, _, view = self._staging_view(tensor.nbytes)
             view[:tensor.nbytes] = data.view(np.uint8).reshape(-1)
@@ -472,9 +485,10 @@ class Device:
                 'Tensor.write')
 
     def read(self, tensor: 'Tensor') -> np.ndarray:
-        if tensor.nbytes == 0:
-            return np.zeros(tensor.shape, tensor.dtype)
         with self.lock:
+            _live(tensor, 'Tensor.numpy')
+            if tensor.nbytes == 0:
+                return np.zeros(tensor.shape, tensor.dtype)
             self._xfer_ready('Tensor.read')
             buf, _, _, view = self._staging_view(tensor.nbytes)
             region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
@@ -484,9 +498,10 @@ class Device:
             return view[:tensor.nbytes].copy().view(tensor.dtype).reshape(tensor.shape)
 
     def fill_zero(self, tensor: 'Tensor') -> None:
-        if tensor.nbytes == 0:
-            return
         with self.lock:
+            _live(tensor, 'Tensor.zero')
+            if tensor.nbytes == 0:
+                return
             self._xfer_ready('Tensor.zero')
             self._record_and_submit(
                 lambda cmd: vk.vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0),
@@ -495,9 +510,11 @@ class Device:
     def copy(self, src: 'Tensor', dst: 'Tensor') -> None:
         if src.nbytes != dst.nbytes:
             raise InvalidError(f'copy: {src.nbytes} bytes into {dst.nbytes}')
-        if src.nbytes == 0:
-            return
         with self.lock:
+            _live(src, 'Tensor.copy_ src')
+            _live(dst, 'Tensor.copy_ dst')
+            if src.nbytes == 0:
+                return
             self._xfer_ready('Tensor.copy')
             region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=src.nbytes)
             self._record_and_submit(
@@ -607,8 +624,20 @@ class Tensor:
         return self
 
     def free(self) -> None:
-        """Release the buffer now (deferred until the GPU drains if busy)."""
+        """Release the buffer now (deferred until the GPU drains if busy).
+
+        Drops the handle attributes too: the driver recycles VkBuffer
+        handles, so a stale handle would address the next tensor allocated.
+        """
         self._finalizer()
+        self.__dict__.pop('buffer', None)
+        self.__dict__.pop('memory', None)
+
+    def __getattr__(self, name):
+        # Reached only for attributes missing from __dict__: after free().
+        if name in ('buffer', 'memory'):
+            raise InvalidError('tensor has been freed')
+        raise AttributeError(name)
 
 
 @atexit.register

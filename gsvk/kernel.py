@@ -37,9 +37,9 @@ from ._vk import (UINT64_MAX, check, cstr, device_command, handle_value,
                   instance_command, void_ptr)
 from .basis import bucket_count
 from .device import Device, Tensor
-from .errors import DeviceMismatchError, InvalidError
+from .errors import InvalidError
 from .validate import (MAX_NDIM, validate_apply_inputs, validate_encode_inputs,
-                       validate_histogram_inputs)
+                       validate_histogram_inputs, validate_permute_inputs)
 
 log = logging.getLogger('gsvk')
 
@@ -612,7 +612,7 @@ class Kernel:
         self.last_apply_spec = spec
         pipe = self.apply_slot.get(spec)
         chunk = wg_size * tile_k
-        group_x = min(-(-n_samples // chunk), knobs.max_workgroups())
+        group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
         do_ts = self.timestamps
         ts_lo = 2 * slot_idx
 
@@ -835,22 +835,15 @@ class Kernel:
         vk.vkCmdDispatch(cmd, groups, 1, 1)
         self._finish(slot, op)
 
-    def permute(self, src: Tensor, dst: Tensor, sample_indices: Tensor, inverse: bool) -> None:
-        """inverse=False: dst[i] = src[si[i]] (gather); True: dst[si[i]] = src[i]."""
+    def permute(self, src: Tensor, dst: Tensor, sample_indices: Tensor, lanes: int,
+                inverse: bool) -> None:
+        """inverse=False: dst[i] = src[si[i]] (gather); True: dst[si[i]] = src[i].
+        ``lanes`` = 4-byte elements per row (validate_permute_inputs)."""
         op = 'unpermute' if inverse else 'permute'
         pslot = self._require(op)
-        if src.ndim < 1 or dst.ndim < 1:
-            raise InvalidError(f'{op}: src/dst need ndim >= 1')
-        if sample_indices.ndim != 1:
-            raise InvalidError(f'{op}: sample_indices must be 1-D')
         n_samples = src.shape[0]
-        if dst.shape[0] != n_samples:
-            raise InvalidError(f'{op}: dst rows {dst.shape[0]} != src rows {n_samples}')
-        if sample_indices.shape[0] < n_samples:
-            raise InvalidError(f'{op}: sample_indices shorter than n_samples')
         if n_samples == 0:
             return
-        lanes = src.shape[1] if src.ndim > 1 else 1
         if lanes <= 0:
             raise InvalidError(f'{op}: zero-width rows')
         groups = self._check_groups(-(-(n_samples * lanes) // LOCAL_SIZE_X), op)
@@ -1135,6 +1128,15 @@ class _PerfQuery:
 # Public entry points
 # ---------------------------------------------------------------------------
 
+def _lock_of(t, what: str):
+    """The device lock to validate and dispatch under, taken from one input
+    tensor. Validating under it keeps another thread's free() from
+    destroying a buffer between the liveness check and the recording."""
+    if not isinstance(t, Tensor):
+        raise InvalidError(f'{what}: expected gsvk.Tensor, got {type(t).__name__}')
+    return t.device.lock
+
+
 def kernel_for(dev: Device) -> Kernel:
     """The device's kernel cache, built on first use."""
     k = dev.kernel
@@ -1154,15 +1156,15 @@ def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = 
     for the sort-layout fast path. Returns once the GPU is done unless
     ``GS_VK_TUNED_ASYNC`` is set.
     """
-    dev = validate_apply_inputs(tpb, x_encoded, primal, dual)
-    with dev.lock:
+    with _lock_of(x_encoded, 'x_encoded'):
+        dev = validate_apply_inputs(tpb, x_encoded, primal, dual)
         kernel_for(dev).apply(tpb, x_encoded, primal, dual, adjoint)
 
 
 def encode(axes, x_world: Tensor, x_encoded: Tensor) -> None:
     """World coordinates → ``interval + frac`` per sample and dim (caller order)."""
-    dev = validate_encode_inputs(axes, x_world, x_encoded)
-    with dev.lock:
+    with _lock_of(x_world, 'x_world'):
+        dev = validate_encode_inputs(axes, x_world, x_encoded)
         kernel_for(dev).encode(axes, x_world, x_encoded)
 
 
@@ -1173,24 +1175,17 @@ def histogram(axes, x_encoded: Tensor, sample_indices: Tensor, bucket_offsets: T
     ``bucket_offsets`` (length ``bucket_count(axes) + 1``) is the exclusive
     prefix sum of bucket counts. Order within a bucket is unspecified.
     """
-    dev = validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets)
-    with dev.lock:
+    with _lock_of(x_encoded, 'x_encoded'):
+        dev = validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets)
         kernel_for(dev).histogram(axes, x_encoded, sample_indices, bucket_offsets)
 
 
 def permute(src: Tensor, dst: Tensor, sample_indices: Tensor, inverse: bool = False) -> None:
     """Gather (``dst[i] = src[si[i]]``) or, with ``inverse``, scatter
     (``dst[si[i]] = src[i]``) whole rows. ``src`` and ``dst`` must not alias."""
-    for t, what in ((src, 'src'), (dst, 'dst'), (sample_indices, 'sample_indices')):
-        if not isinstance(t, Tensor):
-            raise InvalidError(f'permute: {what} must be a gsvk.Tensor')
-    if src.device is not dst.device or src.device is not sample_indices.device:
-        raise DeviceMismatchError('permute: tensors on different devices')
-    if src is dst or src.buffer.value == dst.buffer.value:
-        raise InvalidError('permute: src and dst alias')
-    dev = src.device
-    with dev.lock:
-        kernel_for(dev).permute(src, dst, sample_indices, inverse)
+    with _lock_of(src, 'permute: src'):
+        dev, lanes = validate_permute_inputs(src, dst, sample_indices)
+        kernel_for(dev).permute(src, dst, sample_indices, lanes, inverse)
 
 
 def wait_idle(dev: Device | None = None) -> None:
