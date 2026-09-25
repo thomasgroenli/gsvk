@@ -3,8 +3,12 @@
 The .spv outputs are committed and shipped as package data, so the
 wheel needs no shader compiler. Re-run this after editing any GLSL:
 
-    python scripts/build_shaders.py            # glslangValidator from $GLSLANG or PATH
+    python scripts/build_shaders.py            # glslangValidator from $GLSLANG, PATH,
+                                               # or next to the running interpreter
     GLSLANG=/path/to/glslangValidator python scripts/build_shaders.py
+
+glslang >= 15.1 reproduces the committed bytes exactly (14.0 does not);
+tests/test_shaders.py checks that the committed .spv match their GLSL.
 
 Variants mirror the CMake `gs_add_shader_variant` calls in the original
 C build: every shader once with no defines, plus the apply shader again
@@ -37,22 +41,33 @@ VARIANTS = [
 
 
 def find_glslang() -> str:
-    exe = os.environ.get('GLSLANG') or shutil.which('glslangValidator')
+    """$GLSLANG, else PATH, else the interpreter's own bin dir (conda/micromamba envs)."""
+    exe = (os.environ.get('GLSLANG') or shutil.which('glslangValidator')
+           or shutil.which('glslangValidator', path=str(Path(sys.executable).parent)))
     if not exe:
         sys.exit('glslangValidator not found: set $GLSLANG or put it on PATH')
     return exe
 
 
+def compile_variant(exe: str, src: str, out: str, defines, dest: Path = SHADER_DIR) -> Path:
+    """Compile one variant to ``dest/out.spv``; raises RuntimeError with glslang's output."""
+    glsl = SHADER_DIR / f'{src}.comp.glsl'
+    spv = dest / f'{out}.spv'
+    cmd = [exe, '-V', '--target-env', 'vulkan1.2', *defines, '-o', str(spv), str(glsl)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stdout + r.stderr)
+    return spv
+
+
 def main() -> int:
     exe = find_glslang()
     for src, out, defines in VARIANTS:
-        glsl = SHADER_DIR / f'{src}.comp.glsl'
-        spv = SHADER_DIR / f'{out}.spv'
-        cmd = [exe, '-V', '--target-env', 'vulkan1.2', *defines, '-o', str(spv), str(glsl)]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.stderr.write(r.stdout + r.stderr)
-            return r.returncode
+        try:
+            spv = compile_variant(exe, src, out, defines)
+        except RuntimeError as e:
+            sys.stderr.write(str(e))
+            return 1
         print(f'{spv.name:34s} {spv.stat().st_size:7d} bytes')
     return 0
 

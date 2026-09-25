@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -200,8 +201,13 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        for _ in range(3 * 4 + 1):  # cycle every ring slot several times
-            gsvk.apply(tpb, X, P, D)
+        record = mock.patch.object(gsvk.kernel.Kernel, '_record_apply_body', autospec=True,
+                                   side_effect=gsvk.kernel.Kernel._record_apply_body)
+        with record as rec:
+            for _ in range(3 * 4 + 1):  # cycle every ring slot several times
+                gsvk.apply(tpb, X, P, D)
+        # Identical calls replay recordings: at most one recording per slot.
+        self.assertLessEqual(rec.call_count, gsvk.kernel.RING_SIZE)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), 13 * want), TOL)
 
