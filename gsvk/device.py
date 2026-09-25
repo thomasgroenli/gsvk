@@ -36,6 +36,13 @@ TIMELINE_SPIN_BUDGET_NS = 64_000
 # Hot-path bindings: each `vk.<name>` goes through volkano's module
 # facade (~µs), so the per-call submit / wait path uses these instead.
 _vkWaitSemaphores = vk.vkWaitSemaphores
+_vkQueueSubmit = vk.vkQueueSubmit
+_vkResetCommandBuffer = vk.vkResetCommandBuffer
+_vkBeginCommandBuffer = vk.vkBeginCommandBuffer
+_vkEndCommandBuffer = vk.vkEndCommandBuffer
+_vkCmdCopyBuffer = vk.vkCmdCopyBuffer
+_vkCmdFillBuffer = vk.vkCmdFillBuffer
+_vkCmdPipelineBarrier = vk.vkCmdPipelineBarrier
 _VK_SUCCESS = vk.VK_SUCCESS
 _VK_TIMEOUT = vk.VK_TIMEOUT
 _perf_ns = time.perf_counter_ns
@@ -48,6 +55,8 @@ _HCACHED = vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT
 #: Readback staging, preferred first: cached reads run ~70x faster than
 #: write-combined ones; a non-coherent cached type needs an invalidate.
 _READBACK_FLAGS = (_HV | _HC | _HCACHED, _HV | _HCACHED, _HV | _HC)
+#: Staging buffers grow to at most this; larger tensors move in chunks of it.
+STAGING_CAP = 64 << 20
 
 _instance_lock = threading.Lock()
 _instance: vk.VkInstance | None = None
@@ -260,6 +269,31 @@ class Device:
         check(vk.vkCreateCommandPool(self.device, cpci.ref, None, self._xfer_pool.ref),
               'vkCreateCommandPool(transfer)')
         self._xfer_cmd = self.allocate_command_buffer(self._xfer_pool)
+        # Pre-built transfer structs: only the region, the two timeline
+        # values and the recorded buffers change per call.
+        self._x_cbi = vk.VkCommandBufferBeginInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            flags=vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+        self._x_cbi_ref = self._x_cbi.ref
+        self._x_region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=0)
+        self._x_region_ref = self._x_region.ref
+        self._x_host_barrier = vk.VkMemoryBarrier(
+            sType=vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            srcAccessMask=vk.VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask=vk.VK_ACCESS_HOST_READ_BIT)
+        self._x_host_barrier_ref = self._x_host_barrier.ref
+        self._x_wait_v = vk.uint64(0)
+        self._x_signal_v = vk.uint64(0)
+        self._x_tssi = vk.VkTimelineSemaphoreSubmitInfo(
+            sType=vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            waitSemaphoreValueCount=1, pWaitSemaphoreValues=self._x_wait_v.ptr,
+            signalSemaphoreValueCount=1, pSignalSemaphoreValues=self._x_signal_v.ptr)
+        self._x_si = vk.VkSubmitInfo(
+            sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, pNext=void_ptr(self._x_tssi),
+            waitSemaphoreCount=1, pWaitSemaphores=self.timeline.ptr,
+            pWaitDstStageMask=self.all_commands_stage.ptr,
+            commandBufferCount=1, pCommandBuffers=self._xfer_cmd.ptr,
+            signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
+        self._x_si_ref = self._x_si.ref
         self._xfer_pending = 0   # transfer whose wait was interrupted (e.g. Ctrl-C)
         self._staging = None   # upload: (buffer, memory, capacity, np.uint8 view)
         self._readback = None  # (buffer, memory, capacity, np.uint8 view, memory flags)
@@ -459,24 +493,25 @@ class Device:
     # ---- transfers ---------------------------------------------------------
 
     def _staging_view(self, nbytes: int) -> tuple:
-        """Upload staging (write-combined): ``(buffer, memory, capacity, view)``."""
+        """Upload staging (write-combined): ``(buffer, memory, capacity, view)``.
+        Sized to min(nbytes, STAGING_CAP) rounded up to a power of two."""
         st = self._staging
-        if st is None or st[2] < nbytes:
+        if st is None or st[2] < min(nbytes, STAGING_CAP):
             if st is not None:
                 self.destroy_buffer(st[0], st[1])
-            cap = 1 << max(12, (nbytes - 1).bit_length())
+            cap = min(1 << max(12, (nbytes - 1).bit_length()), STAGING_CAP)
             buf, mem, view, _ = self.create_host_visible(cap, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
             st = self._staging = (buf, mem, cap, view)
         return st
 
     def _readback_view(self, nbytes: int) -> tuple:
         """Readback staging (host-cached where available):
-        ``(buffer, memory, capacity, view, memory flags)``."""
+        ``(buffer, memory, capacity, view, memory flags)``, sized like uploads."""
         st = self._readback
-        if st is None or st[2] < nbytes:
+        if st is None or st[2] < min(nbytes, STAGING_CAP):
             if st is not None:
                 self.destroy_buffer(st[0], st[1])
-            cap = 1 << max(12, (nbytes - 1).bit_length())
+            cap = min(1 << max(12, (nbytes - 1).bit_length()), STAGING_CAP)
             buf, mem, view, flags = self.create_host_visible(
                 cap, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, *_READBACK_FLAGS)
             st = self._readback = (buf, mem, cap, view, flags)
@@ -489,85 +524,118 @@ class Device:
             self.wait_value(self._xfer_pending, op)
             self._xfer_pending = 0
 
-    def _record_and_submit(self, record, op: str) -> None:
+    def _xfer_begin(self, op: str):
         cmd = self._xfer_cmd
-        check(vk.vkResetCommandBuffer(cmd, 0), f'{op}: reset')
-        cbi = vk.VkCommandBufferBeginInfo(sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                          flags=vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
-        check(vk.vkBeginCommandBuffer(cmd, cbi.ref), f'{op}: begin')
-        record(cmd)
-        check(vk.vkEndCommandBuffer(cmd), f'{op}: end')
-        self._xfer_pending = self.submit(cmd, op, wait=False)
-        self.wait_value(self._xfer_pending, op)
+        r = _vkResetCommandBuffer(cmd, 0)
+        if r is not _VK_SUCCESS:
+            check(r, f'{op}: reset')
+        r = _vkBeginCommandBuffer(cmd, self._x_cbi_ref)
+        if r is not _VK_SUCCESS:
+            check(r, f'{op}: begin')
+        return cmd
+
+    def _xfer_finish(self, cmd, op: str) -> None:
+        """End, submit behind every earlier submission, and wait. The value
+        is claimed before the call and given back only if the driver
+        refuses the submit; it is recorded as pending before the wait."""
+        r = _vkEndCommandBuffer(cmd)
+        if r is not _VK_SUCCESS:
+            check(r, f'{op}: end')
+        w, s = self.next_signal()
+        self._x_wait_v.value = w
+        self._x_signal_v.value = s
+        r = _vkQueueSubmit(self.queue, 1, self._x_si_ref, None)
+        if r is not _VK_SUCCESS and r != 0:
+            self.last_signal = w
+            check(r, op)
+        self._xfer_pending = s
+        self.wait_value(s, op)
         self._xfer_pending = 0
 
-    @staticmethod
-    def _copy_to_host(cmd, src, staging, region) -> None:
-        """Copy into staging, then make the transfer write visible to host
-        reads (a memory domain operation the timeline wait alone lacks)."""
-        vk.vkCmdCopyBuffer(cmd, src, staging, 1, region.ref)
-        mb = vk.VkMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                srcAccessMask=vk.VK_ACCESS_TRANSFER_WRITE_BIT,
-                                dstAccessMask=vk.VK_ACCESS_HOST_READ_BIT)
-        vk.vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1, mb.ref, 0, None, 0, None)
+    def _copy(self, src, dst, size: int, op: str, src_off: int = 0, dst_off: int = 0,
+              to_host: bool = False) -> None:
+        cmd = self._xfer_begin(op)
+        rg = self._x_region
+        rg.srcOffset, rg.dstOffset, rg.size = src_off, dst_off, size
+        _vkCmdCopyBuffer(cmd, src, dst, 1, self._x_region_ref)
+        if to_host:  # make the write visible to host reads (memory domain operation)
+            _vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                                  self._x_host_barrier_ref, 0, None, 0, None)
+        self._xfer_finish(cmd, op)
 
-    def write(self, tensor: 'Tensor', array: np.ndarray) -> None:
-        data = np.ascontiguousarray(array, dtype=tensor.dtype)
-        if data.shape != tensor.shape:
-            raise InvalidError(f'write: array shape {data.shape} != tensor shape {tensor.shape}')
+    def write(self, tensor: 'Tensor', array) -> None:
+        a = array if isinstance(array, np.ndarray) else np.asarray(array, dtype=tensor.dtype)
+        if a.ndim == 0:
+            a = a.reshape(1)  # np.ascontiguousarray promoted 0-d to (1,); keep that
+        if a.shape != tensor.shape:
+            raise InvalidError(f'write: array shape {a.shape} != tensor shape {tensor.shape}')
+        op = 'Tensor.write'
         with self.lock:
-            _live(tensor, 'Tensor.write')
-            if tensor.nbytes == 0:
+            _live(tensor, op)
+            n = tensor.nbytes
+            if n == 0:
                 return
-            self._xfer_ready('Tensor.write')
-            buf, _, _, view = self._staging_view(tensor.nbytes)
-            view[:tensor.nbytes] = data.view(np.uint8).reshape(-1)
-            region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
-            self._record_and_submit(
-                lambda cmd: vk.vkCmdCopyBuffer(cmd, buf, tensor.buffer, 1, region.ref),
-                'Tensor.write')
+            self._xfer_ready(op)
+            buf, _, cap, view = self._staging_view(n)
+            cap = min(cap, STAGING_CAP)  # chunk size
+            if a.dtype == tensor.dtype and a.flags.c_contiguous:
+                src = a.reshape(-1).view(np.uint8)
+            elif n <= cap:  # cast / reorder straight into staging: one pass, no temporary
+                np.copyto(view[:n].view(tensor.dtype).reshape(tensor.shape), a, casting='unsafe')
+                self._copy(buf, tensor.buffer, n, op)
+                return
+            else:
+                src = np.ascontiguousarray(a, dtype=tensor.dtype).reshape(-1).view(np.uint8)
+            for off in range(0, n, cap):
+                k = min(cap, n - off)
+                view[:k] = src[off:off + k]
+                self._copy(buf, tensor.buffer, k, op, dst_off=off)
 
     def read(self, tensor: 'Tensor') -> np.ndarray:
+        op = 'Tensor.numpy'
         with self.lock:
-            _live(tensor, 'Tensor.numpy')
-            if tensor.nbytes == 0:
+            _live(tensor, op)
+            n = tensor.nbytes
+            if n == 0:
                 return np.zeros(tensor.shape, tensor.dtype)
-            self._xfer_ready('Tensor.read')
-            buf, mem, _, view, flags = self._readback_view(tensor.nbytes)
-            region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=tensor.nbytes)
-            self._record_and_submit(lambda cmd: self._copy_to_host(cmd, tensor.buffer, buf, region),
-                                    'Tensor.read')
-            if not flags & _HC:
-                rng = vk.VkMappedMemoryRange(sType=vk.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                                             memory=mem, offset=0, size=vk.VK_WHOLE_SIZE)
-                check(vk.vkInvalidateMappedMemoryRanges(self.device, 1, rng.ref),
-                      'Tensor.read: invalidate')
-            return view[:tensor.nbytes].copy().view(tensor.dtype).reshape(tensor.shape)
+            self._xfer_ready(op)
+            buf, mem, cap, view, flags = self._readback_view(n)
+            cap = min(cap, STAGING_CAP)  # chunk size
+            out = np.empty(n, np.uint8)
+            for off in range(0, n, cap):
+                k = min(cap, n - off)
+                self._copy(tensor.buffer, buf, k, op, src_off=off, to_host=True)
+                if not flags & _HC:
+                    rng = vk.VkMappedMemoryRange(sType=vk.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                                 memory=mem, offset=0, size=vk.VK_WHOLE_SIZE)
+                    check(vk.vkInvalidateMappedMemoryRanges(self.device, 1, rng.ref),
+                          f'{op}: invalidate')
+                out[off:off + k] = view[:k]
+            return out.view(tensor.dtype).reshape(tensor.shape)
 
     def fill_zero(self, tensor: 'Tensor') -> None:
+        op = 'Tensor.zero'
         with self.lock:
-            _live(tensor, 'Tensor.zero')
+            _live(tensor, op)
             if tensor.nbytes == 0:
                 return
-            self._xfer_ready('Tensor.zero')
-            self._record_and_submit(
-                lambda cmd: vk.vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0),
-                'Tensor.zero')
+            self._xfer_ready(op)
+            cmd = self._xfer_begin(op)
+            _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0)
+            self._xfer_finish(cmd, op)
 
     def copy(self, src: 'Tensor', dst: 'Tensor') -> None:
         if src.nbytes != dst.nbytes:
             raise InvalidError(f'copy: {src.nbytes} bytes into {dst.nbytes}')
+        op = 'Tensor.copy_'
         with self.lock:
-            _live(src, 'Tensor.copy_ src')
-            _live(dst, 'Tensor.copy_ dst')
+            _live(src, f'{op} src')
+            _live(dst, f'{op} dst')
             if src.nbytes == 0:
                 return
-            self._xfer_ready('Tensor.copy')
-            region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=src.nbytes)
-            self._record_and_submit(
-                lambda cmd: vk.vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, 1, region.ref),
-                'Tensor.copy')
+            self._xfer_ready(op)
+            self._copy(src.buffer, dst.buffer, src.nbytes, op)
 
     # ---- tensor constructors ------------------------------------------------
 

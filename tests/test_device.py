@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import unittest
 from unittest import mock
 
@@ -43,6 +44,30 @@ class Tensors(unittest.TestCase):
         np.testing.assert_array_equal(u.numpy(), a)
         t.zero()
         self.assertEqual(float(np.abs(t.numpy()).sum()), 0.0)
+
+    def test_write_casts_and_reorders(self):
+        """Non-float32 or non-contiguous input is cast straight into staging."""
+        a = np.arange(60, dtype=np.float64).reshape(3, 4, 5)
+        for src in (a, np.asfortranarray(a), a[::-1], a.astype(np.int64)):
+            t = self.dev.empty(a.shape)
+            t.write(src)
+            np.testing.assert_array_equal(t.numpy(), src.astype(np.float32))
+        t = self.dev.empty((1,))
+        t.write(np.float32(7))  # 0-d promotes to (1,)
+        np.testing.assert_array_equal(t.numpy(), [7])
+
+    def test_chunked_transfers(self):
+        """Tensors larger than the staging cap move in chunks."""
+        gdev = importlib.import_module('gsvk.device')
+        rng = np.random.default_rng(0)
+        a = rng.standard_normal((1000, 7)).astype(np.float32)   # 28000 bytes
+        with mock.patch.object(gdev, 'STAGING_CAP', 4096):
+            t = self.dev.tensor(a)
+            np.testing.assert_array_equal(t.numpy(), a)
+            t.write(a.T.T[::-1])                                 # non-contiguous path
+            np.testing.assert_array_equal(t.numpy(), a[::-1])
+            t.write(a.astype(np.float64))                        # cast path, chunked
+            np.testing.assert_array_equal(t.numpy(), a)
 
     def test_empty_tensor(self):
         t = self.dev.zeros((0, 4))
@@ -122,7 +147,8 @@ class FailurePaths(unittest.TestCase):
         t = self.dev.tensor(np.arange(8, dtype=np.float32))
         before = self.dev.last_signal
         oom = vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
-        with mock.patch.object(vk, 'vkQueueSubmit', return_value=oom):
+        with mock.patch.object(importlib.import_module('gsvk.device'), '_vkQueueSubmit',
+                               return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 t.zero()
         self.assertEqual(self.dev.last_signal, before)
