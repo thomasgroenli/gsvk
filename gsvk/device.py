@@ -666,6 +666,12 @@ class Device:
             if stamp <= self.last_signal:  # possibly done already: one counter read
                 self._reap(self.completed_value())
 
+    def retire_buffer(self, buf, mem) -> None:
+        """Destroy an internal buffer once every submission made so far has
+        completed. Call under ``dev.lock`` (no submission is being prepared)."""
+        with self._gy_lock:
+            self._graveyard.append((self.last_signal, buf, mem))
+
     def _reap(self, upto: int) -> None:
         """Destroy graveyard entries, in order, while their stamp <= upto."""
         with self._gy_lock:
@@ -762,10 +768,12 @@ class Device:
                 src = a.reshape(-1).view(np.uint8)
             elif n <= cap:  # cast / reorder straight into staging: one pass, no temporary
                 np.copyto(view[:n].view(tensor.dtype).reshape(tensor.shape), a, casting='unsafe')
+                tensor.version += 1
                 self._copy(buf, tensor.buffer, n, op)
                 return
             else:
                 src = np.ascontiguousarray(a, dtype=tensor.dtype).reshape(-1).view(np.uint8)
+            tensor.version += 1
             for off in range(0, n, cap):
                 if off:
                     _live(tensor, op)  # freed by another thread mid-transfer
@@ -804,6 +812,7 @@ class Device:
             if tensor.nbytes == 0:
                 return
             self._xfer_ready(op)
+            tensor.version += 1
             cmd = self._xfer_begin(op)
             _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0)
             self._xfer_finish(cmd, op)
@@ -818,6 +827,7 @@ class Device:
             if src.nbytes == 0:
                 return
             self._xfer_ready(op)
+            dst.version += 1
             self._copy(src.buffer, dst.buffer, src.nbytes, op)
 
     # ---- tensor constructors ------------------------------------------------
@@ -899,6 +909,9 @@ class Tensor:
         #: Unique per allocation — the kernel's recording cache keys on this
         #: rather than on the VkBuffer handle, which the driver may recycle.
         self.uid = next(_uids)
+        #: Bumped by every gsvk operation that writes this tensor; caches of
+        #: derived contents (the concat buffers) key on (uid, version).
+        self.version = 0
         usage = (vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                  | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         if device.closed:

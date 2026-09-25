@@ -73,6 +73,30 @@ class RecordingCacheHits(unittest.TestCase):
         self.run_all(duals)   # one recording per signature
         self.assertEqual(recordings(lambda: [self.run_all(duals) for _ in range(3)]), 0)
 
+    def test_concat_refilled_only_on_change(self):
+        """ndim > 1 concatenates the per-dim bases once; the fill is resubmitted
+        only when a source tensor is written (used to run on every call)."""
+        dev = self.dev
+        fills = []
+        real = type(dev).enqueue
+
+        def spy(self_, cmd, op, *a, **kw):
+            if op.endswith('concat fill'):
+                fills.append(op)
+            return real(self_, cmd, op, *a, **kw)
+        coefs, strides, tables, x, primal, dual = self.problem
+        with mock.patch.object(type(dev), 'enqueue', spy):
+            self.run_n(6)
+            self.assertEqual(len(fills), 1)
+            new = coefs[0] * 2
+            self.tpb[0].coefficients.write(new)
+            self.run_n(3)
+            self.assertEqual(len(fills), 2)
+        self.D.zero()
+        self.run_n(1)
+        want = expected([new] + coefs[1:], strides, tables, x, primal, dual, False)
+        self.assertLess(rel_err(self.D.numpy(), want), 2e-5)
+
     def run_all(self, duals):
         for d in duals:
             gsvk.apply(self.tpb, self.X, self.P, d)

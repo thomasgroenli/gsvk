@@ -293,9 +293,10 @@ class RecordingCache(unittest.TestCase):
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         with self._busy_gpu():
+            gsvk.apply(tpb, X, P, D)   # may also queue a concat fill (ndim > 1)
+            n = self.dev._b_n
             gsvk.apply(tpb, X, P, D)
-            gsvk.apply(tpb, X, P, D)
-            self.assertEqual(self.dev._b_n, 2)
+            self.assertEqual(self.dev._b_n, n + 1)
             gsvk.flush(self.dev)
             self.assertEqual(self.dev._b_n, 0)
             gsvk.apply(tpb, X, P, D)   # deferred, then flushed by the read's wait

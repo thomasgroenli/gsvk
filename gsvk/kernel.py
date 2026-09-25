@@ -11,9 +11,12 @@ structure mirrors the C file section by section:
     lazily per spec-constant tuple and kept for the slot's lifetime.
   - Recording caches: APPLY_RECORDINGS :class:`RingSlot` for apply and
     RING_SIZE per encode-family op, each a key-indexed LRU. A slot owns a
-    cmd buffer, a persistently-mapped meta UBO, a concat buffer for
-    ndim > 1 and scratch for the histogram passes; a call whose key is
-    cached resubmits that slot's cmd buffer as-is (Kernel._claim).
+    cmd buffer, a persistently-mapped meta UBO and scratch for the
+    histogram passes; a call whose key is cached resubmits that slot's cmd
+    buffer as-is (Kernel._claim).
+  - Concat cache: for ndim > 1 the per-dim coefficients / tables / knot
+    vectors are concatenated into one buffer per source set (:class:`_Concat`),
+    refilled only when a source tensor's version changes.
 
 Tuning defaults, driver quirks, env knobs and the extension matrix are
 in docs/TUNING.md; comments below point at its section numbers.
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import itertools
 import logging
 import os
 import sys
@@ -46,6 +50,7 @@ log = logging.getLogger('gsvk')
 LOCAL_SIZE_X = 256   # encode-family shaders' local_size_x
 RING_SIZE = 4        # recordings kept per encode-family op (encode, histogram, permute)
 APPLY_RECORDINGS = 8  # apply recordings kept (key-indexed LRU)
+CONCAT_ENTRIES = 8   # concatenated source sets kept (LRU)
 SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
@@ -313,7 +318,6 @@ class _Scratch:
         self.buf = vk.VkBuffer()
         self.mem = vk.VkDeviceMemory()
         self.capacity = 0
-        self.generation = 0  # bumps on every regrow; cache-key identity
 
     def ensure(self, need: int) -> None:
         if need == 0 or need <= self.capacity:
@@ -323,7 +327,6 @@ class _Scratch:
         self.buf, self.mem = self.dev.create_device_local(
             cap, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         self.capacity = cap
-        self.generation += 1
 
     def destroy(self) -> None:
         if self.capacity:
@@ -344,7 +347,6 @@ class RingSlot:
         self.cmd_handle = self.cmd.value   # raw handle for Device.enqueue
         self.ds = vk.VkDescriptorSet()          # non-push-descriptor apply path only
         self.signal_value = 0                   # 0 = never submitted
-        self.concat = _Scratch(dev)             # ndim > 1: coefs|tables, or kv
         self.enc_counts = _Scratch(dev)         # histogram cursors
         self.scan_partials = _Scratch(dev)      # 3-pass scan tile sums
         self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
@@ -399,7 +401,6 @@ class RingSlot:
         self.dev.wait_value(self.signal_value, op)
 
     def destroy(self) -> None:
-        self.concat.destroy()
         self.enc_counts.destroy()
         self.scan_partials.destroy()
         self.dev.destroy_buffer(self.meta_ubo, self.meta_mem)
@@ -444,16 +445,29 @@ def _compute_to_compute(cmd) -> None:
     _barrier(cmd, _ST_COMPUTE, _ST_COMPUTE, _MB_C2C)
 
 
+class _Concat:
+    """Per-dim source tensors concatenated into one device buffer (the
+    shaders take one coefficient, one table and one knot binding).
+
+    Keyed by the sources' uids, so the fill copies never change: they are
+    recorded once and resubmitted, ahead of the consumer, only when a
+    source's version differs from what the buffer holds. The timeline
+    orders the refill after every earlier reader.
+    """
+    __slots__ = ('id', 'buf', 'mem', 'cmd', 'cmd_handle', 'versions', 'signal',
+                 'simultaneous')
+
+
 class _ApplyLayout:
     """Where each dim's coefs / table live for one apply call.
 
-    ndim == 1 binds the basis tensors directly. ndim > 1 concatenates
-    into the slot's buffer: coefs at 0, tables from ``table_base``,
-    rounded up to minStorageBufferOffsetAlignment so the table
-    descriptor sub-range is legal (offsets below are in elements).
+    ndim == 1 binds the basis tensors directly. ndim > 1 binds a concat
+    buffer (``concat``): coefs at 0, tables from ``table_base``, rounded up
+    to minStorageBufferOffsetAlignment so the table descriptor sub-range is
+    legal (offsets below are in elements).
     """
     __slots__ = ('coef_offsets', 'table_offsets', 'coef_floats', 'coefs_bytes',
-                 'table_base', 'table_bytes')
+                 'table_base', 'table_bytes', 'concat')
 
     def __init__(self, tpb, align: int):
         self.coef_offsets, self.table_offsets = [], []
@@ -467,6 +481,7 @@ class _ApplyLayout:
         self.coefs_bytes = 4 * nc
         self.table_base = _align_up(self.coefs_bytes, align)
         self.table_bytes = 4 * nt
+        self.concat = None
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +609,11 @@ class Kernel:
         self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, slot, gpu_ns)
         self.last_apply_spec: tuple = ()  # spec tuple of the latest apply (bench provenance)
 
+        self._concat: collections.OrderedDict = collections.OrderedDict()
+        self._concat_cmds = [dev.allocate_command_buffer(self.cmd_pool)
+                             for _ in range(CONCAT_ENTRIES)]
+        self._concat_ids = itertools.count(1)
+
         # Reusable scratch for apply metas and recorded copy regions.
         self._meta = np.zeros(APPLY_META_INTS, np.int32)
         self._region = vk.VkBufferCopy()
@@ -708,6 +728,52 @@ class Kernel:
             print(f'[vk_tuned] apply  GPU={gpu_ns / 1000.0:7.2f} us  (adjoint={int(adjoint)} '
                   f'ndim={ndim} n={n_samples} slot={idx})', file=sys.stderr)
 
+    def _concat_for(self, key, parts, nbytes: int, op: str) -> _Concat:
+        """The concat buffer holding ``parts`` ([(tensor, byte offset)]) at
+        their current versions: a cached entry, refilled if a source changed,
+        or a new one. A (re)fill is queued before the caller's submission."""
+        c = self._concat.get(key)
+        if c is None:
+            c = self._new_concat(key, parts, nbytes, op)
+        else:
+            self._concat.move_to_end(key)
+        versions = tuple([t.version for t, _ in parts])
+        if c.versions != versions:
+            dev = self.dev
+            if c.signal > dev.completed and not c.simultaneous:
+                dev.wait_value(c.signal, f'{op}: concat refill')
+            c.signal = dev.enqueue(c.cmd_handle, f'{op}: concat fill', check_idle=False)
+            c.versions = versions
+        return c
+
+    def _new_concat(self, key, parts, nbytes: int, op: str) -> _Concat:
+        dev = self.dev
+        if len(self._concat) >= CONCAT_ENTRIES:
+            _, old = self._concat.popitem(last=False)
+            if old.signal > dev.completed:  # its fill cmd buffer is reused below
+                dev.wait_value(old.signal, f'{op}: concat evict')
+            dev.retire_buffer(old.buf, old.mem)
+            cmd = old.cmd
+        else:
+            cmd = self._concat_cmds.pop()
+        c = _Concat()
+        c.id = next(self._concat_ids)
+        c.buf, c.mem = dev.create_device_local(
+            nbytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+        c.cmd, c.cmd_handle = cmd, cmd.value
+        flags = _record_flags()
+        _begin(cmd, f'{op}: concat', flags)
+        region = self._region
+        rref = region.ref
+        region.srcOffset = 0
+        for t, off in parts:
+            region.dstOffset, region.size = off, t.nbytes
+            _vkCmdCopyBuffer(cmd, t.buffer, c.buf, 1, rref)
+        _end(cmd, f'{op}: concat')
+        c.versions, c.signal, c.simultaneous = None, 0, flags == _SIMULTANEOUS
+        self._concat[key] = c
+        return c
+
     def _bind_descriptors(self, cmd, slot: RingSlot, pll, count: int) -> None:
         if self.push_descriptor is not None:
             self.push_descriptor(cmd, _COMPUTE, pll, 0, count, slot.writes)
@@ -774,12 +840,20 @@ class Kernel:
         do_ts = self.timestamps
 
         # Recording key. Tensors are identified by uid (VkBuffer handles
-        # can be recycled by the driver). For ndim > 1 the recording copies
-        # the per-dim source tensors into the slot's concat buffer, so their
-        # uids are part of the key; the meta covers every shape and offset.
+        # can be recycled by the driver); the meta covers every shape and
+        # offset. ndim > 1 binds a concat buffer, identified by its entry.
+        if ndim == 1:
+            sources = (tpb[0].coefficients.uid, tpb[0].table.uid)
+        else:
+            parts = ([(b.coefficients, 4 * lay.coef_offsets[d]) for d, b in enumerate(tpb)]
+                     + [(b.table, lay.table_base + 4 * lay.table_offsets[d])
+                        for d, b in enumerate(tpb)])
+            lay.concat = self._concat_for(
+                ('apply', tuple([(b.coefficients.uid, b.table.uid) for b in tpb])),
+                parts, lay.table_base + lay.table_bytes, op)
+            sources = lay.concat.id
         key = (meta.tobytes(), handle_value(pipe), group_x, do_ts,
-               x_encoded.uid, primal.uid, dual.uid,
-               tuple([(b.coefficients.uid, b.table.uid) for b in tpb]))
+               x_encoded.uid, primal.uid, dual.uid, sources)
         index = self._apply_index
         slot, hit = self._claim(self.apply_ring, index, key, op)
 
@@ -790,8 +864,6 @@ class Kernel:
             return
 
         if not hit:
-            if ndim > 1:
-                slot.concat.ensure(lay.table_base + lay.table_bytes)
             slot.write_meta(meta)
             self._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
             if self.push_descriptor is None:
@@ -810,6 +882,7 @@ class Kernel:
             self._commit(slot, index, key, flags)
 
         sync = not knobs.async_dispatch()
+        (primal if adjoint else dual).version += 1
         slot.submit(op, wait=sync)
         if do_ts:
             slot.ts_pending = (adjoint, ndim, n_samples)
@@ -826,24 +899,12 @@ class Kernel:
             d3.buffer, d3.offset, d3.range = tpb[0].coefficients.buffer, 0, _WHOLE
             d4.buffer, d4.offset, d4.range = tpb[0].table.buffer, 0, _WHOLE
         else:
-            cb = slot.concat.buf
+            cb = lay.concat.buf
             d3.buffer, d3.offset, d3.range = cb, 0, max(lay.coefs_bytes, 4)
             d4.buffer, d4.offset, d4.range = cb, lay.table_base, lay.table_bytes
 
     def _record_apply_body(self, cmd, slot, tpb, pipe, group_x, lay) -> None:
-        """Concat copies (ndim > 1), bind, descriptors, dispatch."""
-        if len(tpb) > 1:
-            region = self._region
-            rref = region.ref
-            cb = slot.concat.buf
-            region.srcOffset = 0
-            for d, b in enumerate(tpb):
-                region.dstOffset, region.size = 4 * lay.coef_offsets[d], b.coefficients.nbytes
-                _vkCmdCopyBuffer(cmd, b.coefficients.buffer, cb, 1, rref)
-                region.dstOffset = lay.table_base + 4 * lay.table_offsets[d]
-                region.size = b.table.nbytes
-                _vkCmdCopyBuffer(cmd, b.table.buffer, cb, 1, rref)
-            _transfer_to_compute(cmd)
+        """Bind, descriptors, dispatch (a concat fill is its own submission)."""
         _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
         self._bind_descriptors(cmd, slot, self.apply_slot.pll, 6)
         _vkCmdDispatch(cmd, group_x, 1, 1)
@@ -896,13 +957,18 @@ class Kernel:
         groups = self._check_groups(-(-n_samples // LOCAL_SIZE_X), op)
 
         # The meta and every binding follow from these tensors' shapes.
-        key = (x_world.uid, x_encoded.uid, tuple([a.kv.uid for a in axes]))
+        if ndim > 1:
+            concat = self._concat_for(('encode', tuple([a.kv.uid for a in axes])),
+                                      [(a.kv, 4 * kv_offsets[d]) for d, a in enumerate(axes)],
+                                      kv_bytes, op)
+            key = (x_world.uid, x_encoded.uid, concat.id)
+        else:
+            key = (x_world.uid, x_encoded.uid, axes[0].kv.uid)
         slot, hit = self._claim_enc('encode', key, op)
+        x_encoded.version += 1
         if hit:
             slot.submit(op, wait=not knobs.async_dispatch())
             return
-        if ndim > 1:
-            slot.concat.ensure(kv_bytes)
         em = self._encode_meta(n_samples, B=axes[0].kv.shape[0] - 1)
         em[_EM_N_KNOTS][:ndim] = kv_counts
         if ndim > 1:
@@ -914,14 +980,7 @@ class Kernel:
         flags = _record_flags()
         _begin(cmd, op, flags)
         if ndim > 1:
-            region = self._region
-            rref = region.ref
-            region.srcOffset = 0
-            for d, a in enumerate(axes):
-                region.dstOffset, region.size = 4 * kv_offsets[d], a.kv.nbytes
-                _vkCmdCopyBuffer(cmd, a.kv.buffer, slot.concat.buf, 1, rref)
-            _transfer_to_compute(cmd)
-            kv, kv_range = slot.concat.buf, kv_bytes
+            kv, kv_range = concat.buf, kv_bytes
         else:
             kv, kv_range = axes[0].kv.buffer, _WHOLE
         _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
@@ -953,6 +1012,8 @@ class Kernel:
         key = (x_encoded.uid, sample_indices.uid, bucket_offsets.uid,
                tuple([a.kv.uid for a in axes]))
         slot, hit = self._claim_enc('histogram', key, op)
+        sample_indices.version += 1
+        bucket_offsets.version += 1
         if hit:
             slot.submit(op, wait=not knobs.async_dispatch())
             return
@@ -1025,6 +1086,7 @@ class Kernel:
 
         key = (inverse, src.uid, dst.uid, sample_indices.uid)
         slot, hit = self._claim_enc('permute', key, op)
+        dst.version += 1
         if not hit:
             slot.write_meta(self._encode_meta(n_samples, stride=lanes))
             pipe = pslot.get()
@@ -1061,6 +1123,9 @@ class Kernel:
         for ring in (self.apply_ring, *self.enc_rings.values()):
             for s in ring:
                 s.destroy()
+        for c in self._concat.values():
+            self.dev.destroy_buffer(c.buf, c.mem)
+        self._concat.clear()
         self.apply_slot.destroy()
         for p in self.encode_slots.values():
             p.destroy()
