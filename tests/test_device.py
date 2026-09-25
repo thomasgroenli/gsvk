@@ -172,9 +172,8 @@ class FailurePaths(unittest.TestCase):
     def test_failed_transfer_submit_gives_back_its_timeline_value(self):
         t = self.dev.tensor(np.arange(8, dtype=np.float32))
         before = self.dev.last_signal
-        oom = vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
-        with mock.patch.object(importlib.import_module('gsvk.device'), '_vkQueueSubmit',
-                               return_value=oom):
+        oom = int(vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        with mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 t.zero()
         self.assertEqual(self.dev.last_signal, before)

@@ -69,11 +69,13 @@ def cstr(buf) -> str:
     return raw.split(b'\0', 1)[0].decode(errors='replace')
 
 
-def _bind(addr, name: str):
+def _bind(addr, name: str, raw: bool = False):
     """Wrap a raw entry point with the signature volkano parsed for ``name``.
 
     VkResult-returning commands get volkano's enum decoder applied, so
-    they return members exactly like the loader-exported commands.
+    they return members exactly like the loader-exported commands; with
+    ``raw`` they return the plain int (hot paths compare against
+    RAW_SUCCESS / RAW_TIMEOUT and report errors with check_raw).
     """
     addr = addr.value
     if not addr:
@@ -86,7 +88,7 @@ def _bind(addr, name: str):
                else ctypes.c_int32 if decode is not None
                else friendly(sig.rettype))
     fn = ctypes.CFUNCTYPE(restype, *[friendly(p[1]) for p in sig.params])(addr)
-    if decode is None:
+    if decode is None or raw:
         return fn
 
     def call(*args):
@@ -94,10 +96,22 @@ def _bind(addr, name: str):
     return call
 
 
-def device_command(device, name: str):
-    """Resolve an extension entry point via vkGetDeviceProcAddr, or None."""
+def device_command(device, name: str, raw: bool = False):
+    """Resolve a device-level entry point via vkGetDeviceProcAddr, or None.
+    Calls through it skip volkano's wrapper (~1 µs per call); ``raw``
+    also skips decoding the VkResult."""
     addr = vk.vkGetDeviceProcAddr(device, name.encode())
-    return _bind(ctypes.cast(addr, ctypes.c_void_p), name)
+    return _bind(ctypes.cast(addr, ctypes.c_void_p), name, raw)
+
+
+RAW_SUCCESS = int(vk.VK_SUCCESS)
+RAW_TIMEOUT = int(vk.VK_TIMEOUT)
+
+
+def check_raw(result: int, op: str) -> None:
+    """check() for an int VkResult from a ``raw`` entry point."""
+    if result != RAW_SUCCESS:
+        check(vk.VkResult(result), op)
 
 
 def instance_command(instance, name: str):

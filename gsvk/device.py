@@ -28,7 +28,8 @@ import volkano as vk
 from volkano.cbase import Pointer, char
 
 from . import _vk, knobs
-from ._vk import VOID_P, UINT64_MAX, check, cstr, ptr_to, void_ptr
+from ._vk import (RAW_SUCCESS, RAW_TIMEOUT, UINT64_MAX, VOID_P, check, check_raw, cstr,
+                  device_command, ptr_to, void_ptr)
 from .errors import InvalidError
 
 #: Default spin before a host wait blocks, by how the device is waited on
@@ -48,9 +49,6 @@ MAX_INFLIGHT = 256
 
 # Hot-path bindings: each `vk.<name>` goes through volkano's module
 # facade (~µs), so the per-call submit / wait path uses these instead.
-_vkWaitSemaphores = vk.vkWaitSemaphores
-_vkQueueSubmit = vk.vkQueueSubmit
-_vkGetSemaphoreCounterValue = vk.vkGetSemaphoreCounterValue
 _vkResetCommandBuffer = vk.vkResetCommandBuffer
 _vkBeginCommandBuffer = vk.vkBeginCommandBuffer
 _vkEndCommandBuffer = vk.vkEndCommandBuffer
@@ -58,7 +56,6 @@ _vkCmdCopyBuffer = vk.vkCmdCopyBuffer
 _vkCmdFillBuffer = vk.vkCmdFillBuffer
 _vkCmdPipelineBarrier = vk.vkCmdPipelineBarrier
 _VK_SUCCESS = vk.VK_SUCCESS
-_VK_TIMEOUT = vk.VK_TIMEOUT
 _perf_ns = time.perf_counter_ns
 
 _DTYPES = (np.dtype(np.float32), np.dtype(np.int32))
@@ -253,6 +250,11 @@ class Device:
             if names else None)
         self.device = vk.VkDevice()
         check(vk.vkCreateDevice(phys, dci.ref, None, self.device.ref), 'vkCreateDevice')
+        # Per-call entry points bound through vkGetDeviceProcAddr: no volkano
+        # wrapper, int results (~1 µs less per call than vk.<name>).
+        self._raw_submit = device_command(self.device, 'vkQueueSubmit', raw=True)
+        self._raw_wait = device_command(self.device, 'vkWaitSemaphores', raw=True)
+        self._raw_counter = device_command(self.device, 'vkGetSemaphoreCounterValue', raw=True)
         self.queue = vk.VkQueue()
         vk.vkGetDeviceQueue(self.device, self.queue_family, 0, self.queue.ref)
 
@@ -492,7 +494,7 @@ class Device:
         if n + 1 == BATCH_MAX:
             self.flush(op)
         elif n == 0 and check_idle:
-            _vkGetSemaphoreCounterValue(self.device, self.timeline, self._counter_ref)
+            self._raw_counter(self.device, self.timeline, self._counter_ref)
             done = self._counter.value
             if done > self.completed:
                 self.completed = done
@@ -512,14 +514,14 @@ class Device:
         if not n:
             return
         self._b_n = 0
-        r = _vkQueueSubmit(self.queue, n, self._b_si, None)
-        if r is not _VK_SUCCESS and r != 0:
+        r = self._raw_submit(self.queue, n, self._b_si, None)
+        if r != RAW_SUCCESS:
             self.last_signal = self._b_vals[0]
             for i in reversed(range(n)):
                 u = self._b_undo[i]
                 if u is not None:
                     u[0].signal_value = u[1]
-            check(r, op)
+            check_raw(r, op)
         self._flushed = self._b_vals[2 * n - 1]
 
     def submit(self, cmd, op: str, wait: bool = True) -> int:
@@ -539,12 +541,12 @@ class Device:
             pWaitDstStageMask=self.all_commands_stage.ptr,
             commandBufferCount=1, pCommandBuffers=cmd.ptr,
             signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
-        r = _vkQueueSubmit(self.queue, 1, si.ref, None)
-        if r is not _VK_SUCCESS and r != 0:
+        r = self._raw_submit(self.queue, 1, si.ref, None)
+        if r != RAW_SUCCESS:
             # Not submitted: give the value back, or every later wait on the
             # timeline would block forever on a value nothing will signal.
             self.last_signal = wait_v
-            check(r, op)
+            check_raw(r, op)
         self._flushed = signal_v
         if wait:
             self.wait_value(signal_v, op)
@@ -552,9 +554,9 @@ class Device:
 
     def completed_value(self) -> int:
         """Read the timeline counter (also refreshes ``completed``)."""
-        r = _vkGetSemaphoreCounterValue(self.device, self.timeline, self._counter_ref)
-        if r is not _VK_SUCCESS and r != 0:
-            check(r, 'vkGetSemaphoreCounterValue')
+        r = self._raw_counter(self.device, self.timeline, self._counter_ref)
+        if r != RAW_SUCCESS:
+            check_raw(r, 'vkGetSemaphoreCounterValue')
         done = self._counter.value
         if done > self.completed:
             self.completed = done
@@ -573,9 +575,9 @@ class Device:
         best = None
         for _ in range(3):
             t0 = _perf_ns()
-            r = _vkWaitSemaphores(self.device, self._wait_info.ref, 20_000)
+            r = self._raw_wait(self.device, self._wait_info.ref, 20_000)
             dt = _perf_ns() - t0
-            if r is not _VK_TIMEOUT:
+            if r != RAW_TIMEOUT:
                 return False
             best = dt if best is None else min(best, dt)
         return best < 30_000
@@ -597,18 +599,19 @@ class Device:
         wi = self._wait_info.ref
         d = self.device
         spin = self._spin_ns
+        wait = self._raw_wait
         if self._timed_wait:
             t0 = _perf_ns()
             ema = self._wait_ema
-            r = _VK_TIMEOUT
+            r = RAW_TIMEOUT
             if ema > spin + _SLEEP_MARGIN_NS:
-                r = _vkWaitSemaphores(d, wi, int(ema) - _SLEEP_MARGIN_NS)
-            if r is _VK_TIMEOUT and spin:
-                r = _vkWaitSemaphores(d, wi, spin)
-            if r is _VK_TIMEOUT:
-                r = _vkWaitSemaphores(d, wi, UINT64_MAX)
-            if r is not _VK_SUCCESS:
-                check(r, op)
+                r = wait(d, wi, int(ema) - _SLEEP_MARGIN_NS)
+            if r == RAW_TIMEOUT and spin:
+                r = wait(d, wi, spin)
+            if r == RAW_TIMEOUT:
+                r = wait(d, wi, UINT64_MAX)
+            if r != RAW_SUCCESS:
+                check_raw(r, op)
             dt = _perf_ns() - t0
             if value > self.completed:
                 self.completed = value
@@ -617,13 +620,13 @@ class Device:
         else:
             spin_end = _perf_ns() + spin
             while _perf_ns() < spin_end:
-                r = _vkWaitSemaphores(d, wi, 0)
-                if r is _VK_SUCCESS:
+                r = wait(d, wi, 0)
+                if r == RAW_SUCCESS:
                     break
-                if r is not _VK_TIMEOUT:
-                    check(r, op)
+                if r != RAW_TIMEOUT:
+                    check_raw(r, op)
             else:
-                check(_vkWaitSemaphores(d, wi, UINT64_MAX), op)
+                check_raw(wait(d, wi, UINT64_MAX), op)
             if value > self.completed:
                 self.completed = value
         g = self._graveyard

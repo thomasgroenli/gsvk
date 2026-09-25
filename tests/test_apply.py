@@ -86,6 +86,44 @@ class Validation(unittest.TestCase):
     def test_ok(self):
         gsvk.apply([self.b], self.x, self.p, self.d)
 
+    def test_fast_validator_is_a_subset(self):
+        """The fast validator accepts nothing the detailed one rejects."""
+        from gsvk import validate as V
+        dev, b = self.dev, self.b
+        freed = dev.zeros((4, 1))
+        freed.free()
+        mismatched = gsvk.Basis1D(dev.tensor(tent_coefficients(4)), 1,
+                                  dev.tensor(np.zeros((1, 3), np.int32)))  # width 3 != order 2
+        bad = {
+            'x dtype': ([b], dev.zeros((4, 1), np.int32), self.p, self.d),
+            'x ndim': ([b], dev.zeros((4,)), self.p, self.d),
+            'x width': ([b], dev.zeros((4, 2)), self.p, self.d),
+            'rows': ([b], self.x, self.p, dev.zeros((5, 1))),
+            'channels': ([b], self.x, dev.zeros((4, 2)), self.d),
+            'primal rank': ([b], self.x, dev.zeros((4,)), self.d),
+            'freed dual': ([b], self.x, self.p, freed),
+            'empty tpb': ([], self.x, self.p, self.d),
+            'table width': ([mismatched], self.x, self.p, self.d),
+            'second basis': ([b, mismatched], dev.zeros((4, 2)), dev.zeros((4, 4, 1)), self.d),
+            'not a tensor': ([b], np.zeros((4, 1), np.float32), self.p, self.d),
+        }
+        for name, args in bad.items():
+            with self.subTest(name):
+                with self.assertRaises(gsvk.GsError):
+                    V._validate_apply_inputs_detailed(*args)
+                try:
+                    fast = V._apply_fast(*args)
+                except Exception:
+                    fast = None
+                self.assertIsNone(fast)
+        limit = dev.max_ssbo_bytes
+        dev.max_ssbo_bytes = 8
+        try:
+            self.assertIsNone(V._apply_fast([b], self.x, self.p, self.d))
+        finally:
+            dev.max_ssbo_bytes = limit
+        self.assertIs(V._apply_fast([b], self.x, self.p, self.d), dev)
+
     def test_empty_tpb(self):
         with self.assertRaises(gsvk.NdimError):
             gsvk.apply([], self.x, self.p, self.d)
@@ -254,9 +292,8 @@ class RecordingCache(unittest.TestCase):
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         before = self.dev.last_signal
-        oom = gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
-        with mock.patch.object(importlib.import_module('gsvk.device'), '_vkQueueSubmit',
-                               return_value=oom):
+        oom = int(gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        with mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 gsvk.apply(tpb, X, P, D)
         self.assertEqual(self.dev.last_signal, before)
@@ -282,9 +319,9 @@ class RecordingCache(unittest.TestCase):
 
         def nothing_done(device, timeline, ref):
             dev._counter.value = 0
-        gdev = importlib.import_module('gsvk.device')
+            return 0
         with mock.patch.object(gsvk.knobs, 'async_dispatch', return_value=True), \
-                mock.patch.object(gdev, '_vkGetSemaphoreCounterValue', nothing_done), \
+                mock.patch.object(dev, '_raw_counter', nothing_done), \
                 mock.patch.object(type(dev), 'completed_value', return_value=0):
             yield
 
@@ -309,8 +346,8 @@ class RecordingCache(unittest.TestCase):
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         gdev = importlib.import_module('gsvk.device')
         before = self.dev.last_signal
-        oom = gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY
-        with self._busy_gpu(), mock.patch.object(gdev, '_vkQueueSubmit', return_value=oom):
+        oom = int(gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        with self._busy_gpu(), mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 for _ in range(gdev.BATCH_MAX):
                     gsvk.apply(tpb, X, P, D)

@@ -105,7 +105,7 @@ def validate_tpb(tpb):
     return device
 
 
-def validate_apply_inputs(tpb, x_encoded, primal, dual):
+def _validate_apply_inputs_detailed(tpb, x_encoded, primal, dual):
     device = validate_tpb(tpb)
     for t, what in ((x_encoded, 'x_encoded'), (primal, 'primal'), (dual, 'dual')):
         _tensor(t, what)
@@ -128,7 +128,7 @@ def validate_apply_inputs(tpb, x_encoded, primal, dual):
     return device
 
 
-def validate_encode_inputs(axes, x_world, x_encoded):
+def _validate_encode_inputs_detailed(axes, x_world, x_encoded):
     device = validate_axes(axes)
     _tensor(x_world, 'x_world')
     _tensor(x_encoded, 'x_encoded')
@@ -147,7 +147,7 @@ def validate_encode_inputs(axes, x_world, x_encoded):
     return device
 
 
-def validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets):
+def _validate_histogram_inputs_detailed(axes, x_encoded, sample_indices, bucket_offsets):
     device = validate_axes(axes)
     for t, what in ((x_encoded, 'x_encoded'), (sample_indices, 'sample_indices'),
                     (bucket_offsets, 'bucket_offsets')):
@@ -213,3 +213,121 @@ def validate_permute_inputs(src, dst, sample_indices):
         _fits(t, device, f'permute: {what}')
     lanes = src.nbytes // (4 * src.shape[0]) if src.shape[0] else 0
     return device, lanes
+
+
+# ---------------------------------------------------------------------------
+# Fast paths. Each is one conjunctive check over exact-type Tensors that
+# accepts a strict subset of what the detailed validator above accepts and
+# returns the same device; anything else (a failure, a Tensor subclass, a
+# missing attribute) falls through to the detailed validator, which raises
+# the precise error in the C validator's order. No message is formatted
+# on a passing call.
+# ---------------------------------------------------------------------------
+
+_T = Tensor
+
+
+def _apply_fast(tpb, x, p, du):
+    n = len(tpb)
+    if not 0 < n <= MAX_NDIM:
+        return None
+    dev = None
+    coef_bytes = table_bytes = 0
+    for b in tpb:
+        c, tb = b.coefficients, b.table
+        if type(c) is not _T or type(tb) is not _T:
+            return None
+        if dev is None:
+            dev = c.device
+        cs, ts = c.shape, tb.shape
+        if not (len(cs) == 3 and len(ts) == 2 and cs[0] >= 1 and ts[0] >= 1
+                and ts[1] == cs[1] and c.dtype is _F32 and tb.dtype is _I32
+                and c.device is dev and tb.device is dev
+                and c._finalizer.alive and tb._finalizer.alive):
+            return None
+        coef_bytes += c.nbytes
+        table_bytes += tb.nbytes
+    if type(x) is not _T or type(p) is not _T or type(du) is not _T:
+        return None
+    xs, ps, ds = x.shape, p.shape, du.shape
+    lim = dev.max_ssbo_bytes
+    if (len(xs) == 2 and len(ds) == 2 and len(ps) == n + 1
+            and xs[0] == ds[0] and xs[1] == n and ps[n] == ds[1]
+            and x.device is dev and p.device is dev and du.device is dev
+            and x.dtype is _F32 and p.dtype is _F32 and du.dtype is _F32
+            and x._finalizer.alive and p._finalizer.alive and du._finalizer.alive
+            and x.nbytes <= lim and p.nbytes <= lim and du.nbytes <= lim
+            and coef_bytes <= lim and table_bytes <= lim):
+        return dev
+    return None
+
+
+def validate_apply_inputs(tpb, x_encoded, primal, dual):
+    try:
+        dev = _apply_fast(tpb, x_encoded, primal, dual)
+    except Exception:
+        dev = None
+    if dev is not None:
+        return dev
+    return _validate_apply_inputs_detailed(tpb, x_encoded, primal, dual)
+
+
+def _axes_fast(axes):
+    n = len(axes)
+    if not 0 < n <= MAX_NDIM:
+        return None
+    dev = None
+    kv_bytes = 0
+    for a in axes:
+        kv = a.kv
+        if type(kv) is not _T:
+            return None
+        if dev is None:
+            dev = kv.device
+        ks = kv.shape
+        if not (len(ks) == 1 and ks[0] >= 2 and kv.dtype is _F32 and kv.device is dev
+                and kv._finalizer.alive):
+            return None
+        kv_bytes += kv.nbytes
+    return dev if kv_bytes <= dev.max_ssbo_bytes else None
+
+
+def validate_encode_inputs(axes, x_world, x_encoded):
+    try:
+        dev = _axes_fast(axes)
+        if dev is not None:
+            lim = dev.max_ssbo_bytes
+            if (type(x_world) is _T and type(x_encoded) is _T
+                    and len(x_world.shape) == 2 and x_world.shape == x_encoded.shape
+                    and x_world.shape[1] == len(axes)
+                    and x_world.device is dev and x_encoded.device is dev
+                    and x_world.dtype is _F32 and x_encoded.dtype is _F32
+                    and x_world._finalizer.alive and x_encoded._finalizer.alive
+                    and x_world.nbytes <= lim and x_encoded.nbytes <= lim):
+                return dev
+    except Exception:
+        pass
+    return _validate_encode_inputs_detailed(axes, x_world, x_encoded)
+
+
+def validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets):
+    try:
+        dev = _axes_fast(axes)
+        if dev is not None:
+            xe, si, bo = x_encoded, sample_indices, bucket_offsets
+            if type(xe) is _T and type(si) is _T and type(bo) is _T:
+                xs, ss, bs = xe.shape, si.shape, bo.shape
+                lim = dev.max_ssbo_bytes
+                if (len(xs) == 2 and len(ss) == 1 and len(bs) == 1
+                        and xs[1] == len(axes) and ss[0] >= xs[0]
+                        and xe.device is dev and si.device is dev and bo.device is dev
+                        and xe.dtype is _F32 and si.dtype is _I32 and bo.dtype is _I32
+                        and xe._finalizer.alive and si._finalizer.alive
+                        and bo._finalizer.alive
+                        and xe.nbytes <= lim and si.nbytes <= lim and bo.nbytes <= lim):
+                    b = bucket_count(axes)
+                    if b > 0 and bs[0] == b + 1:
+                        return dev
+    except Exception:
+        pass
+    return _validate_histogram_inputs_detailed(axes, x_encoded, sample_indices, bucket_offsets)
