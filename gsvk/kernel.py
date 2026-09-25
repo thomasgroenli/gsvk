@@ -911,18 +911,18 @@ class Kernel:
     # ---- lifecycle -------------------------------------------------------------
 
     def wait_idle(self) -> None:
-        """Drain every slot and forget recordings (they may reference
-        tensors the caller is about to free)."""
-        for s in self.apply_ring + self.encode_ring:
-            s.wait('wait_idle')
+        """Drain every submission on the device, keeping recordings.
+
+        Every submission (kernel and transfer) waits on the previous timeline
+        value and signals the next, so reaching ``last_signal`` means all of
+        them retired; vkDeviceWaitIdle adds nothing. Recordings stay valid:
+        signatures key on per-allocation tensor uids and freed tensors are
+        rejected before recording, so none can replay against a freed tensor.
+        """
+        self.dev.wait_idle()
         for s in sorted(self.apply_ring, key=lambda s: s.signal_value):
             if s.ts_pending is not None:
                 self._read_ts(s)
-        vk.vkDeviceWaitIdle(self.dev.device)
-        for s in self.apply_ring + self.encode_ring:
-            vk.vkResetCommandBuffer(s.cmd, 0)
-            s.signal_value = 0
-            s.sig = None
 
     def release(self) -> None:
         d = self.dev.device
@@ -1246,7 +1246,8 @@ def wait_idle(dev: Device | None = None) -> None:
         with d.lock:
             if d.kernel is not None:
                 d.kernel.wait_idle()
-            d.wait_idle()
+            else:
+                d.wait_idle()
 
 
 def release(dev: Device | None = None) -> None:
