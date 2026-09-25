@@ -308,7 +308,8 @@ class RecordingCache(unittest.TestCase):
         oom = int(gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
         with mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
-                gsvk.apply(tpb, X, P, D)
+                gsvk.apply(tpb, X, P, D)   # submitted now if the GPU is idle,
+                gsvk.flush(self.dev)       # else deferred until this flush
         self.assertEqual(self.dev.last_signal, before)
         gsvk.apply(tpb, X, P, D)  # would wait forever on the lost value
         want = expected(coefs, strides, tables, x, primal, dual, False)

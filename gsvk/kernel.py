@@ -55,9 +55,9 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
-#: kernel_apply_tuned spec-constant ids 0..8, in the order of Kernel.last_apply_spec.
+#: kernel_apply_tuned spec-constant ids 0..9, in the order of Kernel.last_apply_spec.
 APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
-                     'max_register_ch', 'cluster_add', 'table_period', 'stride')
+                     'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1')
 
 # Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
@@ -841,9 +841,12 @@ class Kernel:
         strides = {b.stride for b in tpb}
         spec_table_period = periods.pop() if len(periods) == 1 else 0
         spec_stride = strides.pop() if len(strides) == 1 else INT32_MAX
+        # Spec id 9: a polynomial degree shared by every dim unrolls Horner.
+        degp1s = {b.coefficients.shape[2] for b in tpb}
+        spec_degp1 = degp1s.pop() if len(degp1s) == 1 else 0
 
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
-                cluster_add, spec_table_period, spec_stride)
+                cluster_add, spec_table_period, spec_stride, spec_degp1)
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)

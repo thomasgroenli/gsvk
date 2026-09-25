@@ -136,6 +136,10 @@ layout(constant_id = 6) const int CLUSTER_ADD = 0;
  * for identity tables is a separate spec-const flag. */
 layout(constant_id = 7) const int SPEC_TABLE_PERIOD = 0;
 layout(constant_id = 8) const int SPEC_STRIDE       = 0x7fffffff;
+/* SPEC_DEGP1: 0 = general (Horner trip count from meta.degp1[d]); >= 1 =
+ * degp1 shared by every dim, so horner() unrolls and its coefficient
+ * loads issue back to back instead of one per loop iteration. */
+layout(constant_id = 9) const int SPEC_DEGP1 = 0;
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -237,6 +241,13 @@ float read_coef(int idx) {
 }
 
 float horner(int p_off, int degree, float xv) {
+    if (SPEC_DEGP1 != 0) {
+        float r = read_coef(p_off + (SPEC_DEGP1 - 1));
+        [[unroll]] for (int k = SPEC_DEGP1 - 2; k >= 0; k--) {
+            r = r * xv + read_coef(p_off + k);
+        }
+        return r;
+    }
     float r = read_coef(p_off + degree);
     for (int k = degree - 1; k >= 0; k--) {
         r = r * xv + read_coef(p_off + k);
@@ -254,6 +265,27 @@ int positive_modulo(int a, int b) {
     uint t = uint(a ^ (a >> 31));
     uint r = t % uint(b);
     return int((a < 0) ? (uint(b) - 1u - r) : r);
+}
+
+/* One dimension's contribution to combo slot `idx` of a sample: the
+ * polynomial weight at `frac` and the primal offset of the cell. v5
+ * addressing: table row = ix mod table_period, cell = ix * stride + table
+ * entry, wrapped mod primal_extent; matches kernel_math.h
+ * gs_apply_compute_combo. The coefficient loads (Horner) are issued before
+ * the dependent table load. The wrap resolves without a division unless
+ * the cell is more than one period out of range. Inlined; `d` is a
+ * compile-time constant at every call site. */
+void dim_factor(int d, int idx, int ix, float frac, int p_off_row, out float w, out int p) {
+    int degp1_d = (SPEC_DEGP1 != 0) ? SPEC_DEGP1 : meta.degp1[d];
+    w = horner(p_off_row + idx * degp1_d, degp1_d - 1, frac);
+    int stride_d = (SPEC_STRIDE != 0x7fffffff) ? SPEC_STRIDE : meta.stride[d];
+    int tper_d   = (SPEC_TABLE_PERIOD != 0) ? SPEC_TABLE_PERIOD : meta.table_period[d];
+    int pext_d   = meta.primal_extent[d];
+    int t_idx = meta.table_offset[d] + positive_modulo(ix, tper_d) * meta.order[d] + idx;
+    int s = ix * stride_d + table_data[t_idx];
+    int wrap = s - ((s >= pext_d) ? pext_d : 0) + ((s < 0) ? pext_d : 0);
+    if (uint(wrap) >= uint(pext_d)) wrap = positive_modulo(s, pext_d);
+    p = wrap * meta.pstride[d];
 }
 
 #ifndef USE_ATOMIC_FLOAT
@@ -466,40 +498,39 @@ void main() {
                 }
             }
 
+            /* Two-level combo loop: dims >= 1 change only once per
+             * order[0] combos, so their factors are evaluated in the outer
+             * loop and only dim 0 per inner iteration (4D, order 4: 448
+             * factor evaluations per sample instead of 1024). NDIM == 1
+             * folds the outer loop to a single pass. */
+            int n_outer = (NDIM == 1) ? 1
+                        : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
             int idx_d[NDIM];
             [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
 
-            [[loop]] for (int i = 0; i < meta.num_combos; i++) {
+            [[loop]] for (int o = 0; o < n_outer; o++) {
+              float wrest[TILE_K];
+              int   prest[TILE_K];
+              [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                  wrest[k] = 1.0; prest[k] = 0;
+                  if (!valid[k]) continue;
+                  [[unroll]] for (int d = 1; d < NDIM; d++) {
+                      float w; int pd;
+                      dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
+                      wrest[k] *= w;
+                      prest[k] += pd;
+                  }
+              }
+              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
                 float weight[TILE_K];
                 int   prim  [TILE_K];
-                [[unroll]] for (int k = 0; k < TILE_K; k++) { weight[k] = 1.0; prim[k] = 0; }
-
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    int order_d  = meta.order        [d];
-                    int degp1_d  = meta.degp1        [d];
-                    int ps_d     = meta.pstride      [d];
-                    int stride_d = (SPEC_STRIDE       != 0x7fffffff) ? SPEC_STRIDE       : meta.stride      [d];
-                    int tper_d   = (SPEC_TABLE_PERIOD != 0)          ? SPEC_TABLE_PERIOD : meta.table_period[d];
-                    int pext_d   = meta.primal_extent[d];
-                    int t_off_d  = meta.table_offset [d];
-                    int idx      = idx_d[d];
-
-                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                        if (!valid[k]) continue;
-                        /* v5 addressing: positive_modulo of ix_int over
-                         * table_period selects the table row, the table
-                         * entry combines with `ix_int * stride` to form
-                         * the linear primal offset, wrapped mod
-                         * primal_extent. Matches kernel_math.h
-                         * gs_apply_compute_combo line-for-line. */
-                        int table_row = positive_modulo(ix_int[k][d], tper_d);
-                        int t_idx     = t_off_d + table_row * order_d + idx;
-                        int sum_d     = ix_int[k][d] * stride_d + table_data[t_idx];
-                        int wrap_di   = positive_modulo(sum_d, pext_d);
-                        prim[k]      += wrap_di * ps_d;
-                        int p_off     = p_off_base[k][d] + idx * degp1_d;
-                        weight[k]    *= horner(p_off, degp1_d - 1, ix_frac[k][d]);
-                    }
+                [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                    weight[k] = 1.0; prim[k] = 0;
+                    if (!valid[k]) continue;
+                    float w; int pd;
+                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    weight[k] = w * wrest[k];
+                    prim[k]   = pd + prest[k];
                 }
 
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -517,11 +548,12 @@ void main() {
                     }
                 }
 
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    idx_d[d]++;
-                    if (idx_d[d] < meta.order[d]) break;
-                    idx_d[d] = 0;
-                }
+              }
+              [[unroll]] for (int d = 1; d < NDIM; d++) {
+                  idx_d[d]++;
+                  if (idx_d[d] < meta.order[d]) break;
+                  idx_d[d] = 0;
+              }
             }
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -569,40 +601,39 @@ void main() {
                 }
             }
 
+            /* Two-level combo loop: dims >= 1 change only once per
+             * order[0] combos, so their factors are evaluated in the outer
+             * loop and only dim 0 per inner iteration (4D, order 4: 448
+             * factor evaluations per sample instead of 1024). NDIM == 1
+             * folds the outer loop to a single pass. */
+            int n_outer = (NDIM == 1) ? 1
+                        : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
             int idx_d[NDIM];
             [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
 
-            [[loop]] for (int i = 0; i < meta.num_combos; i++) {
+            [[loop]] for (int o = 0; o < n_outer; o++) {
+              float wrest[TILE_K];
+              int   prest[TILE_K];
+              [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                  wrest[k] = 1.0; prest[k] = 0;
+                  if (!valid[k]) continue;
+                  [[unroll]] for (int d = 1; d < NDIM; d++) {
+                      float w; int pd;
+                      dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
+                      wrest[k] *= w;
+                      prest[k] += pd;
+                  }
+              }
+              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
                 float weight[TILE_K];
                 int   prim  [TILE_K];
-                [[unroll]] for (int k = 0; k < TILE_K; k++) { weight[k] = 1.0; prim[k] = 0; }
-
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    int order_d  = meta.order        [d];
-                    int degp1_d  = meta.degp1        [d];
-                    int ps_d     = meta.pstride      [d];
-                    int stride_d = (SPEC_STRIDE       != 0x7fffffff) ? SPEC_STRIDE       : meta.stride      [d];
-                    int tper_d   = (SPEC_TABLE_PERIOD != 0)          ? SPEC_TABLE_PERIOD : meta.table_period[d];
-                    int pext_d   = meta.primal_extent[d];
-                    int t_off_d  = meta.table_offset [d];
-                    int idx      = idx_d[d];
-
-                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                        if (!valid[k]) continue;
-                        /* v5 addressing: positive_modulo of ix_int over
-                         * table_period selects the table row, the table
-                         * entry combines with `ix_int * stride` to form
-                         * the linear primal offset, wrapped mod
-                         * primal_extent. Matches kernel_math.h
-                         * gs_apply_compute_combo line-for-line. */
-                        int table_row = positive_modulo(ix_int[k][d], tper_d);
-                        int t_idx     = t_off_d + table_row * order_d + idx;
-                        int sum_d     = ix_int[k][d] * stride_d + table_data[t_idx];
-                        int wrap_di   = positive_modulo(sum_d, pext_d);
-                        prim[k]      += wrap_di * ps_d;
-                        int p_off     = p_off_base[k][d] + idx * degp1_d;
-                        weight[k]    *= horner(p_off, degp1_d - 1, ix_frac[k][d]);
-                    }
+                [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                    weight[k] = 1.0; prim[k] = 0;
+                    if (!valid[k]) continue;
+                    float w; int pd;
+                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    weight[k] = w * wrest[k];
+                    prim[k]   = pd + prest[k];
                 }
 
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -622,11 +653,12 @@ void main() {
                     }
                 }
 
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    idx_d[d]++;
-                    if (idx_d[d] < meta.order[d]) break;
-                    idx_d[d] = 0;
-                }
+              }
+              [[unroll]] for (int d = 1; d < NDIM; d++) {
+                  idx_d[d]++;
+                  if (idx_d[d] < meta.order[d]) break;
+                  idx_d[d] = 0;
+              }
             }
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -705,40 +737,39 @@ void main() {
                 }
             }
 
+            /* Two-level combo loop: dims >= 1 change only once per
+             * order[0] combos, so their factors are evaluated in the outer
+             * loop and only dim 0 per inner iteration (4D, order 4: 448
+             * factor evaluations per sample instead of 1024). NDIM == 1
+             * folds the outer loop to a single pass. */
+            int n_outer = (NDIM == 1) ? 1
+                        : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
             int idx_d[NDIM];
             [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
 
-            [[loop]] for (int i = 0; i < meta.num_combos; i++) {
+            [[loop]] for (int o = 0; o < n_outer; o++) {
+              float wrest[TILE_K];
+              int   prest[TILE_K];
+              [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                  wrest[k] = 1.0; prest[k] = 0;
+                  if (!valid[k]) continue;
+                  [[unroll]] for (int d = 1; d < NDIM; d++) {
+                      float w; int pd;
+                      dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
+                      wrest[k] *= w;
+                      prest[k] += pd;
+                  }
+              }
+              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
                 float weight[TILE_K];
                 int   prim  [TILE_K];
-                [[unroll]] for (int k = 0; k < TILE_K; k++) { weight[k] = 1.0; prim[k] = 0; }
-
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    int order_d  = meta.order        [d];
-                    int degp1_d  = meta.degp1        [d];
-                    int ps_d     = meta.pstride      [d];
-                    int stride_d = (SPEC_STRIDE       != 0x7fffffff) ? SPEC_STRIDE       : meta.stride      [d];
-                    int tper_d   = (SPEC_TABLE_PERIOD != 0)          ? SPEC_TABLE_PERIOD : meta.table_period[d];
-                    int pext_d   = meta.primal_extent[d];
-                    int t_off_d  = meta.table_offset [d];
-                    int idx      = idx_d[d];
-
-                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                        if (!valid[k]) continue;
-                        /* v5 addressing: positive_modulo of ix_int over
-                         * table_period selects the table row, the table
-                         * entry combines with `ix_int * stride` to form
-                         * the linear primal offset, wrapped mod
-                         * primal_extent. Matches kernel_math.h
-                         * gs_apply_compute_combo line-for-line. */
-                        int table_row = positive_modulo(ix_int[k][d], tper_d);
-                        int t_idx     = t_off_d + table_row * order_d + idx;
-                        int sum_d     = ix_int[k][d] * stride_d + table_data[t_idx];
-                        int wrap_di   = positive_modulo(sum_d, pext_d);
-                        prim[k]      += wrap_di * ps_d;
-                        int p_off     = p_off_base[k][d] + idx * degp1_d;
-                        weight[k]    *= horner(p_off, degp1_d - 1, ix_frac[k][d]);
-                    }
+                [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                    weight[k] = 1.0; prim[k] = 0;
+                    if (!valid[k]) continue;
+                    float w; int pd;
+                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    weight[k] = w * wrest[k];
+                    prim[k]   = pd + prest[k];
                 }
 
                 /* No `continue` for invalid lanes: atomic_add_primal_warp
@@ -762,11 +793,12 @@ void main() {
                     }
                 }
 
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    idx_d[d]++;
-                    if (idx_d[d] < meta.order[d]) break;
-                    idx_d[d] = 0;
-                }
+              }
+              [[unroll]] for (int d = 1; d < NDIM; d++) {
+                  idx_d[d]++;
+                  if (idx_d[d] < meta.order[d]) break;
+                  idx_d[d] = 0;
+              }
             }
         }
 
@@ -792,40 +824,39 @@ void main() {
                 }
             }
 
+            /* Two-level combo loop: dims >= 1 change only once per
+             * order[0] combos, so their factors are evaluated in the outer
+             * loop and only dim 0 per inner iteration (4D, order 4: 448
+             * factor evaluations per sample instead of 1024). NDIM == 1
+             * folds the outer loop to a single pass. */
+            int n_outer = (NDIM == 1) ? 1
+                        : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
             int idx_d[NDIM];
             [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
 
-            [[loop]] for (int i = 0; i < meta.num_combos; i++) {
+            [[loop]] for (int o = 0; o < n_outer; o++) {
+              float wrest[TILE_K];
+              int   prest[TILE_K];
+              [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                  wrest[k] = 1.0; prest[k] = 0;
+                  if (!valid[k]) continue;
+                  [[unroll]] for (int d = 1; d < NDIM; d++) {
+                      float w; int pd;
+                      dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
+                      wrest[k] *= w;
+                      prest[k] += pd;
+                  }
+              }
+              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
                 float weight[TILE_K];
                 int   prim  [TILE_K];
-                [[unroll]] for (int k = 0; k < TILE_K; k++) { weight[k] = 1.0; prim[k] = 0; }
-
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    int order_d  = meta.order        [d];
-                    int degp1_d  = meta.degp1        [d];
-                    int ps_d     = meta.pstride      [d];
-                    int stride_d = (SPEC_STRIDE       != 0x7fffffff) ? SPEC_STRIDE       : meta.stride      [d];
-                    int tper_d   = (SPEC_TABLE_PERIOD != 0)          ? SPEC_TABLE_PERIOD : meta.table_period[d];
-                    int pext_d   = meta.primal_extent[d];
-                    int t_off_d  = meta.table_offset [d];
-                    int idx      = idx_d[d];
-
-                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                        if (!valid[k]) continue;
-                        /* v5 addressing: positive_modulo of ix_int over
-                         * table_period selects the table row, the table
-                         * entry combines with `ix_int * stride` to form
-                         * the linear primal offset, wrapped mod
-                         * primal_extent. Matches kernel_math.h
-                         * gs_apply_compute_combo line-for-line. */
-                        int table_row = positive_modulo(ix_int[k][d], tper_d);
-                        int t_idx     = t_off_d + table_row * order_d + idx;
-                        int sum_d     = ix_int[k][d] * stride_d + table_data[t_idx];
-                        int wrap_di   = positive_modulo(sum_d, pext_d);
-                        prim[k]      += wrap_di * ps_d;
-                        int p_off     = p_off_base[k][d] + idx * degp1_d;
-                        weight[k]    *= horner(p_off, degp1_d - 1, ix_frac[k][d]);
-                    }
+                [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                    weight[k] = 1.0; prim[k] = 0;
+                    if (!valid[k]) continue;
+                    float w; int pd;
+                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    weight[k] = w * wrest[k];
+                    prim[k]   = pd + prest[k];
                 }
 
                 /* As above: uniform-control-flow scatter. The `ci >= tail`
@@ -849,11 +880,12 @@ void main() {
                     }
                 }
 
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    idx_d[d]++;
-                    if (idx_d[d] < meta.order[d]) break;
-                    idx_d[d] = 0;
-                }
+              }
+              [[unroll]] for (int d = 1; d < NDIM; d++) {
+                  idx_d[d]++;
+                  if (idx_d[d] < meta.order[d]) break;
+                  idx_d[d] = 0;
+              }
             }
         }
     }

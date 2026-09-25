@@ -30,12 +30,14 @@ from gsvk import knobs  # noqa: E402
 COLUMNS = ('Register Count', 'Shared Memory Size', 'Local Memory Size', 'Binary Size')
 
 
-def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None) -> tuple:
-    """The spec tuple Kernel.apply would pick, for identity tables and stride 1."""
+def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
+                 degp1: int = 4) -> tuple:
+    """The spec tuple Kernel.prepare would pick, for identity tables, stride 1
+    and a shared polynomial degree (the bench's cubic bases: degp1 4)."""
     mcc = knobs.max_cached_ch_for_channels(n_channels)
     ca = 1 if adjoint and n_channels <= 256 else 0
     return (ndim, mcc, knobs.tile_k_value(ndim), wg or knobs.wg_size_value(ndim), 1,
-            knobs.max_register_ch_for_channels(n_channels, mcc), ca, 1, 1)
+            knobs.max_register_ch_for_channels(n_channels, mcc), ca, 1, 1, degp1)
 
 
 def main():
