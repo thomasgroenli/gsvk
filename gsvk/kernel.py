@@ -449,7 +449,7 @@ class _ApplyPrep:
     """An apply call's derived state (Kernel.prepare). No tensor references:
     run() takes the call's tensors, which the cache key identifies."""
     __slots__ = ('meta', 'lay', 'pipe', 'spec', 'group_x', 'ndim', 'n_samples', 'adjoint',
-                 'rbase', 'concat_key', 'concat_offsets', 'concat_bytes', 'epoch')
+                 'overwrite', 'rbase', 'concat_key', 'concat_offsets', 'concat_bytes', 'epoch')
 
 
 #: Validated-call cache size per kernel (cleared when full).
@@ -795,7 +795,7 @@ class Kernel:
     # ---- apply ---------------------------------------------------------------
 
     def prepare(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor,
-                adjoint: bool) -> _ApplyPrep | None:
+                adjoint: bool, accumulate: bool = True) -> _ApplyPrep | None:
         """Everything an apply derives from its (validated) inputs' immutable
         properties: meta, variant, dispatch size, recording-key base. None
         for an empty call. Cached per call identity by the module-level apply."""
@@ -853,10 +853,11 @@ class Kernel:
         prep.meta, prep.lay, prep.pipe, prep.spec = meta, lay, pipe, spec
         prep.group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
         prep.ndim, prep.n_samples, prep.adjoint = ndim, n_samples, bool(adjoint)
+        prep.overwrite = not accumulate
         # Recording-key base. Tensors are identified by uid (VkBuffer handles
         # can be recycled by the driver); the meta covers every shape and
         # offset. For ndim > 1, run() adds the concat entry holding the bases.
-        prep.rbase = (meta.tobytes(), handle_value(pipe), prep.group_x,
+        prep.rbase = (meta.tobytes(), handle_value(pipe), prep.group_x, prep.overwrite,
                       x_encoded.uid, primal.uid, dual.uid,
                       (tpb[0].coefficients.uid, tpb[0].table.uid) if ndim == 1 else None)
         if ndim > 1:
@@ -867,9 +868,10 @@ class Kernel:
         prep.epoch = 0
         return prep
 
-    def apply(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool) -> None:
+    def apply(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool,
+              accumulate: bool = True) -> None:
         """Validated inputs, no cached preparation (see the module-level apply)."""
-        prep = self.prepare(tpb, x_encoded, primal, dual, adjoint)
+        prep = self.prepare(tpb, x_encoded, primal, dual, adjoint, accumulate)
         if prep is not None:
             self.run(prep, tpb, x_encoded, primal, dual)
 
@@ -891,12 +893,15 @@ class Kernel:
         index = self._apply_index
         slot, hit = self._claim(self.apply_ring, index, key, op)
         adjoint = prep.adjoint
+        out = primal if adjoint else dual
+        fill = (out.buffer, out.nbytes) if prep.overwrite else None
 
         # The profiled dispatch is this call's apply (it accumulates);
         # dispatching again would add the contribution twice.
         if self.perf is not None and self.perf.maybe_profile(
                 self, slot, tpb, x_encoded, primal, dual, adjoint, prep.meta, prep.pipe,
-                prep.group_x, lay):
+                prep.group_x, lay, fill):
+            out.version += 1
             return
 
         if not hit:
@@ -911,14 +916,14 @@ class Kernel:
             if do_ts:
                 _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
                 _vkCmdWriteTimestamp(cmd, _ST_TOP, self.query_pool, ts_lo)
-            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.group_x, lay)
+            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.group_x, lay, fill)
             if do_ts:
                 _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
             _end(cmd, op)
             self._commit(slot, index, key, flags)
 
         sync = not knobs.async_dispatch()
-        (primal if adjoint else dual).version += 1
+        out.version += 1
         slot.submit(op, wait=sync)
         if do_ts:
             slot.ts_pending = (adjoint, prep.ndim, prep.n_samples)
@@ -939,8 +944,12 @@ class Kernel:
             d3.buffer, d3.offset, d3.range = cb, 0, max(lay.coefs_bytes, 4)
             d4.buffer, d4.offset, d4.range = cb, lay.table_base, lay.table_bytes
 
-    def _record_apply_body(self, cmd, slot, tpb, pipe, group_x, lay) -> None:
-        """Bind, descriptors, dispatch (a concat fill is its own submission)."""
+    def _record_apply_body(self, cmd, slot, tpb, pipe, group_x, lay, fill=None) -> None:
+        """Output fill (``fill`` = (buffer, bytes): accumulate=False), bind,
+        descriptors, dispatch. A concat fill is its own submission."""
+        if fill is not None:
+            _vkCmdFillBuffer(cmd, fill[0], 0, fill[1], 0)
+            _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
         _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
         self._bind_descriptors(cmd, slot, self.apply_slot.pll, 6)
         _vkCmdDispatch(cmd, group_x, 1, 1)
@@ -1328,7 +1337,7 @@ class _PerfQuery:
               f'{k} in maximal single-pass subset', file=sys.stderr)
 
     def maybe_profile(self, kernel: 'Kernel', slot: RingSlot, tpb, x_encoded, primal, dual,
-                      adjoint: bool, meta, pipe, group_x, lay) -> bool:
+                      adjoint: bool, meta, pipe, group_x, lay, fill=None) -> bool:
         """Profile this apply on first use per (ndim, direction). Returns True
         once the profiled dispatch was submitted: it performed the call's
         accumulation, so the caller must not dispatch again."""
@@ -1374,7 +1383,7 @@ class _PerfQuery:
                 dev.submit(cmd, 'perf: reset', wait=True)
                 _begin(cmd, 'perf', _ONE_TIME)
                 vk.vkCmdBeginQuery(cmd, pool, 0, 0)
-                kernel._record_apply_body(cmd, slot, tpb, pipe, group_x, lay)
+                kernel._record_apply_body(cmd, slot, tpb, pipe, group_x, lay, fill)
                 vk.vkCmdEndQuery(cmd, pool, 0)
                 check(vk.vkEndCommandBuffer(cmd), 'perf: end')
                 dev.submit(cmd, 'perf: submit/wait', wait=True)
@@ -1430,16 +1439,19 @@ def kernel_for(dev: Device) -> Kernel:
     return k
 
 
-def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = False) -> None:
+def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = False,
+          accumulate: bool = True) -> None:
     """Forward (``dual += A(x) primal``) or adjoint (``primal += Aᵀ(x) dual``).
 
-    Accumulates into the output — zero it first for a plain evaluation.
+    Accumulates into the output, like every genspline kernel;
+    ``accumulate=False`` overwrites it instead (``dual = A(x) primal``),
+    with the clearing folded into the same submission.
     ``x_encoded`` rows are walked in the order given; see :func:`permute`
     for the sort-layout fast path. Returns once the work is submitted;
     reading an output (``Tensor.numpy``) waits for everything before it.
     With ``GS_VK_TUNED_ASYNC=0`` it returns once the GPU is done.
     """
-    adjoint = bool(adjoint)
+    adjoint, accumulate = bool(adjoint), bool(accumulate)
     with _lock_of(x_encoded, 'x_encoded'):
         dev = x_encoded.device
         # Validated-call cache: an identical call (same tensors, strides and
@@ -1447,7 +1459,7 @@ def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = 
         # immutable per uid; liveness is rechecked after any free on the
         # device. Everything happens under the device lock (see _lock_of).
         try:
-            key = (adjoint, x_encoded.uid, primal.uid, dual.uid,
+            key = (adjoint, accumulate, x_encoded.uid, primal.uid, dual.uid,
                    tuple([(b.coefficients.uid, b.table.uid, b.stride) for b in tpb]))
         except (AttributeError, TypeError):
             key = None  # not tensors / bases: let validation report it
@@ -1463,7 +1475,7 @@ def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = 
         epoch = dev.free_epoch  # snapshot before the liveness checks
         dev = validate_apply_inputs(tpb, x_encoded, primal, dual)
         k = kernel_for(dev)
-        prep = k.prepare(tpb, x_encoded, primal, dual, adjoint)
+        prep = k.prepare(tpb, x_encoded, primal, dual, adjoint, accumulate)
         if prep is None:
             return
         if key is not None:

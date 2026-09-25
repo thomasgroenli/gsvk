@@ -35,7 +35,8 @@ values = dual.numpy()
 ```
 
 `apply` **accumulates** into its output, like every genspline kernel.
-Zero the output first for a plain evaluation.
+Pass `accumulate=False` for a plain evaluation: the output is overwritten,
+and clearing it costs no separate submission.
 
 Kernel calls return as soon as their work is queued. Reading a result
 (`numpy()`) waits for exactly the work queued before it, so no explicit
