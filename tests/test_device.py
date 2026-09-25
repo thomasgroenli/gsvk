@@ -123,6 +123,32 @@ class FreedTensors(unittest.TestCase):
             t.buffer
         self.assertIn('freed', repr(t))
 
+    def test_free_does_not_wait_for_the_device_lock(self):
+        """Dropping a tensor must not wait for another thread's GPU work
+        (the finalizer used to take the device lock)."""
+        import threading
+        import time
+        dev = self.dev
+        t = dev.zeros((16,))
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with dev.lock:
+                held.set()
+                release.wait(5)
+        th = threading.Thread(target=hold)
+        th.start()
+        held.wait(5)
+        try:
+            t0 = time.perf_counter()
+            t.free()
+            self.assertLess(time.perf_counter() - t0, 0.2)
+        finally:
+            release.set()
+            th.join()
+        dev.wait_idle()
+        self.assertEqual(len(dev._graveyard), 0)
+
     def test_storage_range(self):
         """Tensors larger than maxStorageBufferRange are refused, not truncated."""
         dev = self.dev

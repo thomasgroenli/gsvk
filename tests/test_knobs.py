@@ -109,6 +109,23 @@ class Knobs(unittest.TestCase):
             want = 9 * expected(coefs, strides, tables, x, primal, dual, False)
             self.assertLess(rel_err(D2.numpy(), want), 2e-5)
 
+    def test_async_frees_are_reclaimed(self):
+        """Under async, tensors freed while work is in flight are destroyed
+        as the timeline passes them, not only when the queue fully drains
+        (one leaked allocation per iteration before)."""
+        with self.knob_env({'GS_VK_TUNED_ASYNC': '1'}):
+            dev = self.dev
+            tpb, X, *_ , dual = self.probe()
+            P = dev.tensor(np.ones((6, 5, 4), np.float32))
+            n = gsvk.kernel.RING_SIZE
+            for _ in range(10 * n):
+                d = dev.empty(dual.shape)
+                gsvk.apply(tpb, X, P, d)
+                del d
+            self.assertLessEqual(len(dev._graveyard), n + 2)
+            gsvk.wait_idle()
+            self.assertEqual(len(dev._graveyard), 0)
+
     def test_debug_timestamps(self):
         err = io.StringIO()
         with self.knob_env({'GS_VK_TUNED_DEBUG': '1'}), contextlib.redirect_stderr(err):

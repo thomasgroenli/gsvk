@@ -15,6 +15,7 @@ buffers through the same SSBO bindings).
 from __future__ import annotations
 
 import atexit
+import collections
 import ctypes
 import itertools
 import os
@@ -67,8 +68,9 @@ _devices: dict[int, 'Device'] = {}
 def _live(t: 'Tensor', op: str) -> None:
     """Refuse a freed tensor. The driver recycles VkBuffer handles, so a
     stale Tensor would otherwise hit whichever live tensor now owns its
-    handle. Call under ``dev.lock``: _retire takes it, so a concurrent free()
-    cannot destroy the buffer between this check and its use."""
+    handle. Call under ``dev.lock``: a free() racing in from another thread
+    after the check keeps the buffer alive until the submission this
+    thread is preparing has completed (see Device._retire)."""
     if not t._finalizer.alive:
         raise InvalidError(f'{op}: tensor has been freed')
 
@@ -298,8 +300,17 @@ class Device:
         self._staging = None   # upload: (buffer, memory, capacity, np.uint8 view)
         self._readback = None  # (buffer, memory, capacity, np.uint8 view, memory flags)
 
+        # Tensor lifetime. _owned maps every live allocation (tensor uid ->
+        # (VkBuffer, VkDeviceMemory)) so close() can destroy what is left even
+        # while a finalizer runs elsewhere. A retired allocation waits in the
+        # graveyard as (stamp, buf, mem) until the timeline reaches stamp.
+        # _gy_lock guards both and is never held across a GPU wait, so a
+        # tensor drop never waits for another thread's work; it is re-entrant
+        # because GC can run a finalizer inside a reap on the same thread.
         self._tensors: weakref.WeakSet = weakref.WeakSet()
-        self._graveyard: list = []
+        self._owned: dict[int, tuple] = {}
+        self._graveyard: collections.deque = collections.deque()
+        self._gy_lock = threading.RLock()
         self.kernel = None  # set lazily by gsvk.kernel
 
     def __repr__(self):
@@ -464,31 +475,56 @@ class Device:
                 check(r, op)
         else:
             check(_vkWaitSemaphores(d, wi, UINT64_MAX), op)
-        if self._graveyard and value >= self.last_signal:
-            self._reap()
+        g = self._graveyard
+        if g and g[0][0] <= value:
+            self._reap(value)
 
     def wait_idle(self) -> None:
         """Block until every submission on this device has retired."""
         with self.lock:
             self.wait_value(self.last_signal, 'Device.wait_idle')
-            self._reap()
+            # Holding the lock, nobody is between validation and submit, and
+            # everything submitted has completed: every retired buffer can go.
+            self._reap(self.last_signal + 1)
 
     # ---- deferred destruction ---------------------------------------------
 
-    def _retire(self, buf, mem) -> None:
-        """Destroy now if the GPU is idle, else once it drains."""
-        if self.closed:
-            return
-        with self.lock:
-            if self.last_signal == 0 or self.completed_value() >= self.last_signal:
-                self.destroy_buffer(buf, mem)
-            else:
-                self._graveyard.append((buf, mem))
+    def _register(self, uid: int, buf, mem) -> None:
+        with self._gy_lock:
+            self._owned[uid] = (buf, mem)
 
-    def _reap(self) -> None:
-        dead, self._graveyard = self._graveyard, []
-        for buf, mem in dead:
-            self.destroy_buffer(buf, mem)
+    def _retire(self, uid: int) -> None:
+        """Tensor finalizer: queue the allocation for destruction once no
+        submission can still use it, and destroy whatever is already safe.
+
+        Never takes ``dev.lock``, so dropping a tensor does not wait for
+        another thread's GPU work. The stamp is the last timeline value
+        that may still reference the buffer: ``last_signal`` if the device
+        lock is free (nobody is between validation and submit), else one
+        more, for the submission the lock holder may still make with it.
+        """
+        if self.lock.acquire(blocking=False):
+            try:
+                stamp = self.last_signal
+            finally:
+                self.lock.release()
+        else:
+            stamp = self.last_signal + 1
+        with self._gy_lock:
+            pair = self._owned.pop(uid, None)
+            if pair is None:  # already destroyed by close()
+                return
+            self._graveyard.append((stamp, *pair))
+            if stamp <= self.last_signal:  # possibly done already: one counter read
+                self._reap(self.completed_value())
+
+    def _reap(self, upto: int) -> None:
+        """Destroy graveyard entries, in order, while their stamp <= upto."""
+        with self._gy_lock:
+            g = self._graveyard
+            while g and g[0][0] <= upto:
+                _, buf, mem = g.popleft()
+                self.destroy_buffer(buf, mem)
 
     # ---- transfers ---------------------------------------------------------
 
@@ -588,6 +624,8 @@ class Device:
             else:
                 src = np.ascontiguousarray(a, dtype=tensor.dtype).reshape(-1).view(np.uint8)
             for off in range(0, n, cap):
+                if off:
+                    _live(tensor, op)  # freed by another thread mid-transfer
                 k = min(cap, n - off)
                 view[:k] = src[off:off + k]
                 self._copy(buf, tensor.buffer, k, op, dst_off=off)
@@ -604,6 +642,8 @@ class Device:
             cap = min(cap, STAGING_CAP)  # chunk size
             out = np.empty(n, np.uint8)
             for off in range(0, n, cap):
+                if off:
+                    _live(tensor, op)  # freed by another thread mid-transfer
                 k = min(cap, n - off)
                 self._copy(tensor.buffer, buf, k, op, src_off=off, to_host=True)
                 if not flags & _HC:
@@ -674,7 +714,11 @@ class Device:
                 self.kernel = None
             for t in list(self._tensors):
                 t.free()
-            self._reap()
+            with self._gy_lock:  # including allocations a finalizer is retiring elsewhere
+                for buf, mem in self._owned.values():
+                    self.destroy_buffer(buf, mem)
+                self._owned.clear()
+                self._reap(self.last_signal + 1)
             for st in (self._staging, self._readback):
                 if st is not None:
                     self.destroy_buffer(st[0], st[1])
@@ -713,9 +757,12 @@ class Tensor:
         self.uid = next(_uids)
         usage = (vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                  | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+        if device.closed:
+            raise InvalidError(f'device {device.index} is closed')
         self.buffer, self.memory = device.create_device_local(self.nbytes, usage)
+        device._register(self.uid, self.buffer, self.memory)
         device._tensors.add(self)
-        self._finalizer = weakref.finalize(self, device._retire, self.buffer, self.memory)
+        self._finalizer = weakref.finalize(self, device._retire, self.uid)
 
     @property
     def ndim(self) -> int:
