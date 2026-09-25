@@ -16,7 +16,7 @@ from gsvk import reference as ref
 REPO = Path(__file__).resolve().parent.parent
 
 
-def test_device() -> gsvk.Device:
+def device_under_test() -> gsvk.Device:
     return gsvk.device(int(os.environ.get('GSVK_TEST_DEVICE', '0')))
 
 

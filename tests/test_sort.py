@@ -8,12 +8,13 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from common import expected, random_problem, rel_err, tent_coefficients, test_device, upload_tpb
+from tests.common import (device_under_test, expected, random_problem, rel_err,
+                          tent_coefficients, upload_tpb)
 
 
 class Encode(unittest.TestCase):
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
         self.rng = np.random.default_rng(3)
 
     def check(self, kvs, x):
@@ -51,7 +52,7 @@ class Encode(unittest.TestCase):
 
 class Histogram(unittest.TestCase):
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
         self.rng = np.random.default_rng(5)
 
     def run_histogram(self, kvs, x_encoded):
@@ -113,7 +114,7 @@ class Histogram(unittest.TestCase):
 
 class Permute(unittest.TestCase):
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
         self.rng = np.random.default_rng(9)
 
     def test_round_trip(self):
@@ -137,7 +138,7 @@ class SortedApply(unittest.TestCase):
     """encode → histogram → permute → apply → unpermute equals raw apply."""
 
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
         self.rng = np.random.default_rng(11)
 
     def test_golden_encode_and_sort(self):

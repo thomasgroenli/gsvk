@@ -7,8 +7,8 @@ import unittest
 import numpy as np
 
 import gsvk
-from common import (expected, random_problem, rel_err, tent_coefficients, test_device,
-                    upload_tpb)
+from tests.common import (device_under_test, expected, random_problem, rel_err,
+                          tent_coefficients, upload_tpb)
 
 TOL = 2e-5
 
@@ -17,7 +17,7 @@ class GoldenCases(unittest.TestCase):
     """Port of gs/tests/common/apply_cases.c (tent basis, 4 intervals)."""
 
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
         self.x = self.dev.tensor(np.array([[0.5], [1.5], [2.5], [3.5]], np.float32))
 
     def forward(self, basis, primal):
@@ -74,7 +74,7 @@ class Validation(unittest.TestCase):
     """Error classes stand in for the C validator's status codes."""
 
     def setUp(self):
-        self.dev = dev = test_device()
+        self.dev = dev = device_under_test()
         self.b = gsvk.upload_basis(dev, tent_coefficients(4))
         self.x = dev.zeros((4, 1))
         self.p = dev.zeros((4, 1))
@@ -128,7 +128,7 @@ class Randomized(unittest.TestCase):
     """GPU vs gsvk.reference across ndim, order, channel tiers and addressing."""
 
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
         self.rng = np.random.default_rng(1234)
 
     def check(self, extents, order, n_samples, n_channels, **kw):
@@ -193,7 +193,7 @@ class RecordingCache(unittest.TestCase):
     """The resubmit-on-signature-match path."""
 
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
         self.rng = np.random.default_rng(7)
 
     def test_resubmit_matches(self):

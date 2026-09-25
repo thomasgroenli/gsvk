@@ -8,12 +8,12 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from common import tent_coefficients, test_device
+from tests.common import device_under_test, tent_coefficients
 
 
 class Tensors(unittest.TestCase):
     def setUp(self):
-        self.dev = test_device()
+        self.dev = device_under_test()
 
     def test_round_trip(self):
         for dtype in (np.float32, np.int32):
