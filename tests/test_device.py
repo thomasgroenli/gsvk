@@ -69,6 +69,15 @@ class Tensors(unittest.TestCase):
             t.write(a.astype(np.float64))                        # cast path, chunked
             np.testing.assert_array_equal(t.numpy(), a)
 
+    def test_identity_table_is_read_only(self):
+        t = gsvk.identity_table(self.dev, 4)
+        self.assertTrue(t.identity)
+        for op in (lambda: t.write(np.zeros((1, 4), np.int32)), t.zero,
+                   lambda: t.copy_(self.dev.zeros((1, 4), np.int32))):
+            with self.assertRaises(gsvk.InvalidError):
+                op()
+        np.testing.assert_array_equal(t.numpy(), [[0, 1, 2, 3]])
+
     def test_empty_tensor(self):
         t = self.dev.zeros((0, 4))
         self.assertEqual(t.numpy().shape, (0, 4))

@@ -140,6 +140,10 @@ layout(constant_id = 8) const int SPEC_STRIDE       = 0x7fffffff;
  * degp1 shared by every dim, so horner() unrolls and its coefficient
  * loads issue back to back instead of one per loop iteration. */
 layout(constant_id = 9) const int SPEC_DEGP1 = 0;
+/* SPEC_IDENTITY_MASK: bit d set = dim d uses the identity (LOOKBACK) table
+ * [[0 .. order-1]], so its table entry is the combo slot itself and the
+ * dependent table_data load (and the table-row modulo) disappear. */
+layout(constant_id = 10) const int SPEC_IDENTITY_MASK = 0;
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -281,8 +285,13 @@ void dim_factor(int d, int idx, int ix, float frac, int p_off_row, out float w, 
     int stride_d = (SPEC_STRIDE != 0x7fffffff) ? SPEC_STRIDE : meta.stride[d];
     int tper_d   = (SPEC_TABLE_PERIOD != 0) ? SPEC_TABLE_PERIOD : meta.table_period[d];
     int pext_d   = meta.primal_extent[d];
-    int t_idx = meta.table_offset[d] + positive_modulo(ix, tper_d) * meta.order[d] + idx;
-    int s = ix * stride_d + table_data[t_idx];
+    int entry;
+    if (((SPEC_IDENTITY_MASK >> d) & 1) != 0) {
+        entry = idx;
+    } else {
+        entry = table_data[meta.table_offset[d] + positive_modulo(ix, tper_d) * meta.order[d] + idx];
+    }
+    int s = ix * stride_d + entry;
     int wrap = s - ((s >= pext_d) ? pext_d : 0) + ((s < 0) ? pext_d : 0);
     if (uint(wrap) >= uint(pext_d)) wrap = positive_modulo(s, pext_d);
     p = wrap * meta.pstride[d];

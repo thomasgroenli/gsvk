@@ -75,6 +75,11 @@ _physical: list = []
 _devices: dict[int, 'Device'] = {}
 
 
+def _writable(t: 'Tensor', op: str) -> None:
+    if t.read_only:
+        raise InvalidError(f'{op}: tensor is read-only (the shared identity table)')
+
+
 def _live(t: 'Tensor', op: str) -> None:
     """Refuse a freed tensor. The driver recycles VkBuffer handles, so a
     stale Tensor would otherwise hit whichever live tensor now owns its
@@ -778,6 +783,7 @@ class Device:
         op = 'Tensor.write'
         with self.lock:
             _live(tensor, op)
+            _writable(tensor, op)
             n = tensor.nbytes
             if n == 0:
                 return
@@ -829,6 +835,7 @@ class Device:
         op = 'Tensor.zero'
         with self.lock:
             _live(tensor, op)
+            _writable(tensor, op)
             if tensor.nbytes == 0:
                 return
             self._xfer_ready(op)
@@ -846,6 +853,7 @@ class Device:
         with self.lock:
             _live(src, f'{op} src')
             _live(dst, f'{op} dst')
+            _writable(dst, op)
             if src.nbytes == 0:
                 return
             self._xfer_ready(op)
@@ -934,6 +942,8 @@ class Tensor:
         #: Bumped by every gsvk operation that writes this tensor; caches of
         #: derived contents (the concat buffers) key on (uid, version).
         self.version = 0
+        self.identity = False   # the shared identity table (basis.identity_table)
+        self.read_only = False
         usage = (vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                  | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         if device.closed:

@@ -32,12 +32,13 @@ COLUMNS = ('Register Count', 'Shared Memory Size', 'Local Memory Size', 'Binary 
 
 def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
                  degp1: int = 4) -> tuple:
-    """The spec tuple Kernel.prepare would pick, for identity tables, stride 1
-    and a shared polynomial degree (the bench's cubic bases: degp1 4)."""
+    """The spec tuple Kernel.prepare would pick, for the shared identity tables,
+    stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4)."""
     mcc = knobs.max_cached_ch_for_channels(n_channels)
     ca = 1 if adjoint and n_channels <= 256 else 0
     return (ndim, mcc, knobs.tile_k_value(ndim), wg or knobs.wg_size_value(ndim), 1,
-            knobs.max_register_ch_for_channels(n_channels, mcc), ca, 1, 1, degp1)
+            knobs.max_register_ch_for_channels(n_channels, mcc), ca, 1, 1, degp1,
+            (1 << ndim) - 1)
 
 
 def main():

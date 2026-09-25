@@ -69,6 +69,10 @@ def identity_table(device: Device, order: int) -> Tensor:
     t = _identity_tables.get(key)
     if t is None or t.device is not device or not t._finalizer.alive:
         t = _identity_tables[key] = device.tensor(np.arange(order, dtype=np.int32)[None, :])
+        # Shared by every basis that asks, and the apply kernel skips the
+        # table load for it (identity mask), so its contents are fixed.
+        t.identity = True
+        t.read_only = True
     return t
 
 
