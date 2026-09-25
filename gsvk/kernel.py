@@ -55,10 +55,10 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
-#: kernel_apply_tuned spec-constant ids 0..11, in the order of Kernel.last_apply_spec.
+#: kernel_apply_tuned spec-constant ids 0..12, in the order of Kernel.last_apply_spec.
 APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
                      'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1',
-                     'identity_mask', 'adjoint')
+                     'identity_mask', 'adjoint', 'overwrite')
 
 # Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
@@ -851,7 +851,7 @@ class Kernel:
 
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
                 cluster_add, spec_table_period, spec_stride, spec_degp1, identity_mask,
-                int(bool(adjoint)))
+                int(bool(adjoint)), int(not accumulate and not adjoint))
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)
@@ -902,7 +902,9 @@ class Kernel:
         slot, hit = self._claim(self.apply_ring, index, key, op)
         adjoint = prep.adjoint
         out = primal if adjoint else dual
-        fill = (out.buffer, out.nbytes) if prep.overwrite else None
+        # Forward overwrite is spec constant 12 (no fill); the adjoint scatters
+        # with atomics, so its output is cleared by a fill in the recording.
+        fill = (out.buffer, out.nbytes) if (prep.overwrite and adjoint) else None
 
         # The profiled dispatch is this call's apply (it accumulates);
         # dispatching again would add the contribution twice.

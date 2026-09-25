@@ -148,6 +148,10 @@ layout(constant_id = 10) const int SPEC_IDENTITY_MASK = 0;
  * ABI but not read). One pipeline per direction lets each be compiled for
  * its own register demand; the combined one was sized for the adjoint. */
 layout(constant_id = 11) const int IS_ADJOINT = 0;
+/* OVERWRITE (forward only): accumulate=False. The accumulators start at
+ * zero instead of loading dual, and every in-range row is written back,
+ * NaN-skipped ones as zero, so the output needs no separate fill. */
+layout(constant_id = 12) const int OVERWRITE = 0;
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -426,12 +430,13 @@ void main() {
      * across all k slots after the encode/validate block. */
     uint  sn_k   [TILE_K];
     bool  valid  [TILE_K];
+    bool  in_range[TILE_K];
     int   ix_int [TILE_K][NDIM];
     float ix_frac[TILE_K][NDIM];
 
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
         sn_k[k]  = chunk_base + uint(k) * WG_SIZE + tid;
-        valid[k] = (int(sn_k[k]) < meta.n_samples);
+        valid[k] = in_range[k] = (int(sn_k[k]) < meta.n_samples);
     }
 
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -486,6 +491,13 @@ void main() {
             float acc[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                if (OVERWRITE != 0) {  /* accumulate=False: start from zero, never read dual */
+                    [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) acc[k][ci] = 0.0;
+                    if (MAX_SMEM_CH > 0) {
+                        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
+                    }
+                    continue;
+                }
                 if (!valid[k]) continue;
                 uint dual_base = sn_k[k] * uint(meta.n_channels) + uint(ch_base);
                 if (MAX_REGISTER_CH > 0) {
@@ -570,7 +582,7 @@ void main() {
             }
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (!valid[k]) continue;
+                if (!(valid[k] || (OVERWRITE != 0 && in_range[k]))) continue;
                 uint dual_base = sn_k[k] * uint(meta.n_channels) + uint(ch_base);
                 if (MAX_REGISTER_CH > 0) {
                     [[unroll]] for (int q = 0; q < MAX_REGISTER_CH / 4; q++) {
@@ -598,6 +610,13 @@ void main() {
             float acc[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                if (OVERWRITE != 0) {  /* accumulate=False: start from zero, never read dual */
+                    [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) acc[k][ci] = 0.0;
+                    if (MAX_SMEM_CH > 0) {
+                        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
+                    }
+                    continue;
+                }
                 if (!valid[k]) continue;
                 uint dual_base = sn_k[k] * uint(meta.n_channels);
                 if (MAX_REGISTER_CH > 0) {
@@ -675,7 +694,7 @@ void main() {
             }
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (!valid[k]) continue;
+                if (!(valid[k] || (OVERWRITE != 0 && in_range[k]))) continue;
                 uint dual_base = sn_k[k] * uint(meta.n_channels);
                 if (MAX_REGISTER_CH > 0) {
                     [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {

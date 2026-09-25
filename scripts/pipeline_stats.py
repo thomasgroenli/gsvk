@@ -39,7 +39,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     reg = knobs.max_register_ch_for_channels(n_channels, mcc)
     return (ndim, mcc, knobs.tile_k_value(ndim),
             wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), 1, reg, ca, 1, 1, degp1,
-            (1 << ndim) - 1, int(adjoint))
+            (1 << ndim) - 1, int(adjoint), 0)
 
 
 def main():

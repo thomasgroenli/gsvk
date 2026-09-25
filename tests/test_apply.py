@@ -76,6 +76,12 @@ class GoldenCases(unittest.TestCase):
         for _ in range(2):
             gsvk.apply([b], self.x, p, dual, adjoint=True, accumulate=False)
             np.testing.assert_allclose(p.numpy()[:, 0], [1, 1, 1, 1], rtol=1e-6)
+        # A NaN sample contributes nothing: its row is overwritten with 0.
+        x = self.dev.tensor(np.array([[0.5], [np.nan], [2.5], [3.5]], np.float32))
+        pp = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
+        d = self.dev.tensor(np.full((4, 1), 100, np.float32))
+        gsvk.apply([b], x, pp, d, accumulate=False)
+        np.testing.assert_allclose(d.numpy()[:, 0], [15, 0, 35, 25], rtol=1e-6)
 
     def test_nan_skips_sample(self):
         b = gsvk.upload_basis(self.dev, tent_coefficients(4))
