@@ -71,6 +71,58 @@ _UBO = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 _COMPUTE = vk.VK_PIPELINE_BIND_POINT_COMPUTE
 _WHOLE = vk.VK_WHOLE_SIZE & UINT64_MAX
 
+# Record-path bindings. Each `vk.<name>` resolves through volkano's module
+# facade (~0.65 µs), and a recording makes 7-25 such calls, so everything
+# used per recording is bound once and the structs that never change are
+# built once.
+_vkResetCommandBuffer = vk.vkResetCommandBuffer
+_vkBeginCommandBuffer = vk.vkBeginCommandBuffer
+_vkEndCommandBuffer = vk.vkEndCommandBuffer
+_vkCmdPipelineBarrier = vk.vkCmdPipelineBarrier
+_vkCmdBindPipeline = vk.vkCmdBindPipeline
+_vkCmdBindDescriptorSets = vk.vkCmdBindDescriptorSets
+_vkCmdDispatch = vk.vkCmdDispatch
+_vkCmdCopyBuffer = vk.vkCmdCopyBuffer
+_vkCmdFillBuffer = vk.vkCmdFillBuffer
+_vkCmdResetQueryPool = vk.vkCmdResetQueryPool
+_vkCmdWriteTimestamp = vk.vkCmdWriteTimestamp
+_vkUpdateDescriptorSets = vk.vkUpdateDescriptorSets
+
+_ST_TRANSFER = vk.VK_PIPELINE_STAGE_TRANSFER_BIT
+_ST_COMPUTE = vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+_ST_TOP = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+_ST_BOTTOM = vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+_AC_TW = vk.VK_ACCESS_TRANSFER_WRITE_BIT
+_AC_SR = vk.VK_ACCESS_SHADER_READ_BIT
+_AC_SW = vk.VK_ACCESS_SHADER_WRITE_BIT
+
+
+class _Static:
+    """A struct built once, plus its byref (``.ref`` makes a new one per access)."""
+    __slots__ = ('struct', 'ref')
+
+    def __init__(self, struct):
+        self.struct, self.ref = struct, struct.ref
+
+
+def _memory_barrier(src_access, dst_access) -> _Static:
+    return _Static(vk.VkMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                      srcAccessMask=src_access, dstAccessMask=dst_access))
+
+
+def _begin_info(flags: int) -> _Static:
+    return _Static(vk.VkCommandBufferBeginInfo(
+        sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags=flags))
+
+
+_MB_T2C_R = _memory_barrier(_AC_TW, _AC_SR)            # copy -> shader read
+_MB_T2C_RW = _memory_barrier(_AC_TW, _AC_SR | _AC_SW)  # fill -> shader read/write
+_MB_C2C = _memory_barrier(_AC_SW, _AC_SR)              # dispatch -> dispatch
+_MB_C2TC = _memory_barrier(_AC_SW, _AC_TW | _AC_SR)    # dispatch -> fill / dispatch
+_ONE_TIME = int(vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+_SIMULTANEOUS = int(vk.VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+_BEGIN = {f: _begin_info(f) for f in (0, _ONE_TIME, _SIMULTANEOUS)}
+
 
 def _load_spv(name: str) -> bytes:
     return (files('gsvk') / 'shaders' / f'{name}.spv').read_bytes()
@@ -308,15 +360,22 @@ class RingSlot:
             w.descriptorCount = 1
             w.pBufferInfo = ctypes.cast(base + i * ctypes.sizeof(vk.VkDescriptorBufferInfo),
                                         Pointer[vk.VkDescriptorBufferInfo])
+        # Element views of self.dbi (sharing its memory): a recording only
+        # rewrites buffer / offset / range through these; types, dstSet and
+        # the meta binding are fixed by preset().
+        self.dbi_items = [self.dbi[i] for i in range(n_writes)]
 
 
-    def set_write(self, i: int, dtype, buf, offset: int = 0, rng: int = _WHOLE) -> None:
-        d = self.dbi[i]
-        d.buffer = buf
-        d.offset = offset
-        d.range = rng
-        self.writes[i].descriptorType = dtype
-        self.writes[i].dstSet = self.ds
+    def preset(self, types, meta_binding: int) -> None:
+        """Fix each binding's descriptor type and dstSet, and point the meta
+        binding at this slot's UBO (call after the descriptor set exists)."""
+        for i, t in enumerate(types[:len(self.dbi_items)]):
+            self.writes[i].descriptorType = t
+            self.writes[i].dstSet = self.ds
+            self.dbi_items[i].offset = 0
+            self.dbi_items[i].range = _WHOLE
+        m = self.dbi_items[meta_binding]
+        m.buffer, m.range = self.meta_ubo, self.meta_bytes
 
     def write_meta(self, meta: np.ndarray) -> None:
         # HOST_COHERENT: the submission is the host-write → device-read sync point.
@@ -342,28 +401,34 @@ class RingSlot:
         self.dev.destroy_buffer(self.meta_ubo, self.meta_mem)
 
 
-def _begin(cmd, one_time: bool, op: str) -> None:
-    check(vk.vkResetCommandBuffer(cmd, 0), f'{op}: reset cmd buffer')
-    cbi = vk.VkCommandBufferBeginInfo(
-        sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        flags=vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT if one_time else 0)
-    check(vk.vkBeginCommandBuffer(cmd, cbi.ref), f'{op}: begin')
+def _begin(cmd, op: str, flags: int = 0) -> None:
+    """Reset and begin ``cmd`` (flags: 0 = re-submittable, _ONE_TIME,
+    _SIMULTANEOUS = re-submittable while pending)."""
+    r = _vkResetCommandBuffer(cmd, 0)
+    if r:
+        check(r, f'{op}: reset cmd buffer')
+    r = _vkBeginCommandBuffer(cmd, _BEGIN[flags].ref)
+    if r:
+        check(r, f'{op}: begin')
 
 
-def _barrier(cmd, src_stage, dst_stage, src_access, dst_access) -> None:
-    mb = vk.VkMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                            srcAccessMask=src_access, dstAccessMask=dst_access)
-    vk.vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, mb.ref, 0, None, 0, None)
+def _end(cmd, op: str) -> None:
+    r = _vkEndCommandBuffer(cmd)
+    if r:
+        check(r, f'{op}: end')
+
+
+def _barrier(cmd, src_stage, dst_stage, mb: _Static) -> None:
+    """One global memory barrier; ``mb`` is a prebuilt ``_MB_*``."""
+    _vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, mb.ref, 0, None, 0, None)
 
 
 def _transfer_to_compute(cmd) -> None:
-    _barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-             vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT)
+    _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_R)
 
 
 def _compute_to_compute(cmd) -> None:
-    _barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-             vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT)
+    _barrier(cmd, _ST_COMPUTE, _ST_COMPUTE, _MB_C2C)
 
 
 class _ApplyLayout:
@@ -479,8 +544,12 @@ class Kernel:
                     pSetLayouts=self.apply_slot.dsl.ptr)
                 check(vk.vkAllocateDescriptorSets(d, dsai.ref, s.ds.ref),
                       'vkAllocateDescriptorSets')
+        for s in self.apply_ring:
+            s.preset(_APPLY_BINDINGS, 5)
         self.encode_ring = ([RingSlot(dev, self.cmd_pool, ENCODE_META_INTS, 5)
                              for _ in range(RING_SIZE)] if self.encode_slots else [])
+        for s in self.encode_ring:
+            s.preset(_ENCODE_BINDINGS, 4)
         self.encode_idx = 0
 
         # Timestamp query pool: 2 per apply slot. §5 (GS_VK_TUNED_DEBUG).
@@ -504,8 +573,9 @@ class Kernel:
         self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, idx, gpu_ns)
         self.last_apply_spec: tuple = ()  # spec tuple of the latest apply (bench provenance)
 
-        # Reusable scratch for apply metas.
+        # Reusable scratch for apply metas and recorded copy regions.
         self._meta = np.zeros(APPLY_META_INTS, np.int32)
+        self._region = vk.VkBufferCopy()
         self._emeta = np.zeros(ENCODE_META_INTS, np.int32)
 
     def _probe_subgroup_caps(self, need: int) -> bool:
@@ -575,7 +645,7 @@ class Kernel:
         if self.push_descriptor is not None:
             self.push_descriptor(cmd, _COMPUTE, pll, 0, count, slot.writes)
         else:
-            vk.vkCmdBindDescriptorSets(cmd, _COMPUTE, pll, 0, 1, slot.ds.ptr, 0, None)
+            _vkCmdBindDescriptorSets(cmd, _COMPUTE, pll, 0, 1, slot.ds.ptr, 0, None)
 
     # ---- apply ---------------------------------------------------------------
 
@@ -665,18 +735,16 @@ class Kernel:
             slot.write_meta(meta)
             self._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
             if self.push_descriptor is None:
-                vk.vkUpdateDescriptorSets(dev.device, 6, slot.writes, 0, None)
+                _vkUpdateDescriptorSets(dev.device, 6, slot.writes, 0, None)
             cmd = slot.cmd
-            _begin(cmd, one_time=False, op=op)  # re-submittable on cache hits
+            _begin(cmd, op)  # re-submittable on cache hits
             if do_ts:
-                vk.vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
-                vk.vkCmdWriteTimestamp(cmd, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                       self.query_pool, ts_lo)
+                _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
+                _vkCmdWriteTimestamp(cmd, _ST_TOP, self.query_pool, ts_lo)
             self._record_apply_body(cmd, slot, tpb, pipe, group_x, lay)
             if do_ts:
-                vk.vkCmdWriteTimestamp(cmd, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                       self.query_pool, ts_lo + 1)
-            check(vk.vkEndCommandBuffer(cmd), f'{op}: end')
+                _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
+            _end(cmd, op)
             slot.sig = sig
 
         sync = not knobs.async_dispatch()
@@ -687,32 +755,36 @@ class Kernel:
                 self._read_ts(slot)
 
     def _fill_apply_writes(self, slot, tpb, x_encoded, primal, dual, lay) -> None:
-        slot.set_write(0, _SSBO, x_encoded.buffer)
-        slot.set_write(1, _SSBO, primal.buffer)
-        slot.set_write(2, _SSBO, dual.buffer)
+        """Bindings 0..4 (types and the meta binding 5 are preset)."""
+        d0, d1, d2, d3, d4, _ = slot.dbi_items
+        d0.buffer = x_encoded.buffer
+        d1.buffer = primal.buffer
+        d2.buffer = dual.buffer
         if len(tpb) == 1:
-            slot.set_write(3, _SSBO, tpb[0].coefficients.buffer)
-            slot.set_write(4, _SSBO, tpb[0].table.buffer)
+            d3.buffer, d3.offset, d3.range = tpb[0].coefficients.buffer, 0, _WHOLE
+            d4.buffer, d4.offset, d4.range = tpb[0].table.buffer, 0, _WHOLE
         else:
-            slot.set_write(3, _SSBO, slot.concat.buf, 0, max(lay.coefs_bytes, 4))
-            slot.set_write(4, _SSBO, slot.concat.buf, lay.table_base, lay.table_bytes)
-        slot.set_write(5, _UBO, slot.meta_ubo, 0, slot.meta_bytes)
+            cb = slot.concat.buf
+            d3.buffer, d3.offset, d3.range = cb, 0, max(lay.coefs_bytes, 4)
+            d4.buffer, d4.offset, d4.range = cb, lay.table_base, lay.table_bytes
 
     def _record_apply_body(self, cmd, slot, tpb, pipe, group_x, lay) -> None:
         """Concat copies (ndim > 1), bind, descriptors, dispatch."""
         if len(tpb) > 1:
-            region = vk.VkBufferCopy()
+            region = self._region
+            rref = region.ref
+            cb = slot.concat.buf
+            region.srcOffset = 0
             for d, b in enumerate(tpb):
-                region.srcOffset, region.dstOffset, region.size = (
-                    0, 4 * lay.coef_offsets[d], b.coefficients.nbytes)
-                vk.vkCmdCopyBuffer(cmd, b.coefficients.buffer, slot.concat.buf, 1, region.ref)
-                region.srcOffset, region.dstOffset, region.size = (
-                    0, lay.table_base + 4 * lay.table_offsets[d], b.table.nbytes)
-                vk.vkCmdCopyBuffer(cmd, b.table.buffer, slot.concat.buf, 1, region.ref)
+                region.dstOffset, region.size = 4 * lay.coef_offsets[d], b.coefficients.nbytes
+                _vkCmdCopyBuffer(cmd, b.coefficients.buffer, cb, 1, rref)
+                region.dstOffset = lay.table_base + 4 * lay.table_offsets[d]
+                region.size = b.table.nbytes
+                _vkCmdCopyBuffer(cmd, b.table.buffer, cb, 1, rref)
             _transfer_to_compute(cmd)
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
         self._bind_descriptors(cmd, slot, self.apply_slot.pll, 6)
-        vk.vkCmdDispatch(cmd, group_x, 1, 1)
+        _vkCmdDispatch(cmd, group_x, 1, 1)
 
     # ---- encode family -----------------------------------------------------------
 
@@ -724,12 +796,14 @@ class Kernel:
                 'use gsvk.reference for a host fallback')
         return slot
 
-    def _push5(self, cmd, slot: RingSlot, pll, b0, b1, b2, b3) -> None:
-        """Push 4 SSBOs (bindings 0..3) + the slot's meta UBO (binding 4)."""
-        for i, b in enumerate((b0, b1, b2, b3)):
-            buf, rng = b if isinstance(b, tuple) else (b, _WHOLE)
-            slot.set_write(i, _SSBO, buf, 0, rng)
-        slot.set_write(4, _UBO, slot.meta_ubo, 0, slot.meta_bytes)
+    def _push5(self, cmd, slot: RingSlot, pll, b0, b1, b2, b3, r2: int = _WHOLE) -> None:
+        """Push 4 SSBOs (bindings 0..3, offset 0; binding 2's range is ``r2``)
+        plus the slot's meta UBO (binding 4, preset)."""
+        d0, d1, d2, d3, _ = slot.dbi_items
+        d0.buffer = b0
+        d1.buffer = b1
+        d2.buffer, d2.range = b2, r2
+        d3.buffer = b3
         self.push_descriptor(cmd, _COMPUTE, pll, 0, 5, slot.writes)
 
     def _encode_meta(self, n_samples: int, B: int = 0, stride: int = 0) -> np.ndarray:
@@ -739,7 +813,7 @@ class Kernel:
         return em
 
     def _finish(self, slot: RingSlot, op: str) -> None:
-        check(vk.vkEndCommandBuffer(slot.cmd), f'{op}: end')
+        _end(slot.cmd, op)
         slot.submit(op, wait=not knobs.async_dispatch())
 
     def encode(self, axes, x_world: Tensor, x_encoded: Tensor) -> None:
@@ -766,20 +840,22 @@ class Kernel:
         pipe = pslot.get((ndim,))
 
         cmd = slot.cmd
-        _begin(cmd, one_time=True, op=op)
+        _begin(cmd, op, _ONE_TIME)
         if ndim > 1:
-            region = vk.VkBufferCopy()
+            region = self._region
+            rref = region.ref
+            region.srcOffset = 0
             for d, a in enumerate(axes):
-                region.srcOffset, region.dstOffset, region.size = (
-                    0, 4 * kv_offsets[d], a.kv.nbytes)
-                vk.vkCmdCopyBuffer(cmd, a.kv.buffer, slot.concat.buf, 1, region.ref)
+                region.dstOffset, region.size = 4 * kv_offsets[d], a.kv.nbytes
+                _vkCmdCopyBuffer(cmd, a.kv.buffer, slot.concat.buf, 1, rref)
             _transfer_to_compute(cmd)
-            kv = (slot.concat.buf, kv_bytes)
+            kv, kv_range = slot.concat.buf, kv_bytes
         else:
-            kv = axes[0].kv.buffer
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe)
-        self._push5(cmd, slot, pslot.pll, x_world.buffer, x_encoded.buffer, kv, x_world.buffer)
-        vk.vkCmdDispatch(cmd, groups, 1, 1)
+            kv, kv_range = axes[0].kv.buffer, _WHOLE
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
+        self._push5(cmd, slot, pslot.pll, x_world.buffer, x_encoded.buffer, kv, x_world.buffer,
+                    kv_range)
+        _vkCmdDispatch(cmd, groups, 1, 1)
         self._finish(slot, op)
 
     def histogram(self, axes, x_encoded: Tensor, sample_indices: Tensor,
@@ -813,52 +889,45 @@ class Kernel:
         pipe_idx = p_idx.get((ndim,))
 
         cmd = slot.cmd
-        _begin(cmd, one_time=True, op=op)
+        _begin(cmd, op, _ONE_TIME)
         xe, bo, si = x_encoded.buffer, bucket_offsets.buffer, sample_indices.buffer
         dummy = xe
         partials = slot.scan_partials.buf
 
         # Zero bucket_offsets (the counts scratch for pass 1).
-        vk.vkCmdFillBuffer(cmd, bo, 0, 4 * (B + 1), 0)
-        _barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                 vk.VK_ACCESS_TRANSFER_WRITE_BIT,
-                 vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
+        _vkCmdFillBuffer(cmd, bo, 0, 4 * (B + 1), 0)
+        _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
 
         # Pass 1: count — x_encoded(1) → counts == bucket_offsets(3).
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe_count)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_count)
         self._push5(cmd, slot, p_count.pll, dummy, xe, dummy, bo)
-        vk.vkCmdDispatch(cmd, groups, 1, 1)
+        _vkCmdDispatch(cmd, groups, 1, 1)
         _compute_to_compute(cmd)
 
         # Pass 2a: reduce — counts(0) → per-tile partials(2).
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe_reduce)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_reduce)
         self._push5(cmd, slot, p_reduce.pll, bo, dummy, partials, dummy)
-        vk.vkCmdDispatch(cmd, scan_tiles, 1, 1)
+        _vkCmdDispatch(cmd, scan_tiles, 1, 1)
         _compute_to_compute(cmd)
 
         # Pass 2b: scan partials in place, single WG.
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe_scan)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_scan)
         self._push5(cmd, slot, p_scan.pll, partials, partials, dummy, dummy)
-        vk.vkCmdDispatch(cmd, 1, 1, 1)
+        _vkCmdDispatch(cmd, 1, 1, 1)
         _compute_to_compute(cmd)
 
         # Pass 2c: scan-add — counts(0) + partials(2) → offsets(1), in place.
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe_add)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_add)
         self._push5(cmd, slot, p_add.pll, bo, bo, partials, dummy)
-        vk.vkCmdDispatch(cmd, scan_tiles, 1, 1)
+        _vkCmdDispatch(cmd, scan_tiles, 1, 1)
 
         # Zero cursors, then pass 3: indices.
-        _barrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                 vk.VK_PIPELINE_STAGE_TRANSFER_BIT | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                 vk.VK_ACCESS_SHADER_WRITE_BIT,
-                 vk.VK_ACCESS_TRANSFER_WRITE_BIT | vk.VK_ACCESS_SHADER_READ_BIT)
-        vk.vkCmdFillBuffer(cmd, slot.enc_counts.buf, 0, 4 * B, 0)
-        _barrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                 vk.VK_ACCESS_TRANSFER_WRITE_BIT,
-                 vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe_idx)
-        self._push5(cmd, slot, p_idx.pll, xe, bo, (slot.enc_counts.buf, 4 * B), si)
-        vk.vkCmdDispatch(cmd, groups, 1, 1)
+        _barrier(cmd, _ST_COMPUTE, _ST_TRANSFER | _ST_COMPUTE, _MB_C2TC)
+        _vkCmdFillBuffer(cmd, slot.enc_counts.buf, 0, 4 * B, 0)
+        _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_idx)
+        self._push5(cmd, slot, p_idx.pll, xe, bo, slot.enc_counts.buf, si, 4 * B)
+        _vkCmdDispatch(cmd, groups, 1, 1)
         self._finish(slot, op)
 
     def permute(self, src: Tensor, dst: Tensor, sample_indices: Tensor, lanes: int,
@@ -878,11 +947,11 @@ class Kernel:
         slot.write_meta(self._encode_meta(n_samples, stride=lanes))
         pipe = pslot.get()
         cmd = slot.cmd
-        _begin(cmd, one_time=True, op=op)
-        vk.vkCmdBindPipeline(cmd, _COMPUTE, pipe)
+        _begin(cmd, op, _ONE_TIME)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
         self._push5(cmd, slot, pslot.pll, src.buffer, sample_indices.buffer, dst.buffer,
                     src.buffer)
-        vk.vkCmdDispatch(cmd, groups, 1, 1)
+        _vkCmdDispatch(cmd, groups, 1, 1)
         self._finish(slot, op)
 
     # ---- lifecycle -------------------------------------------------------------
@@ -1110,14 +1179,14 @@ class _PerfQuery:
                 slot.write_meta(meta)
                 kernel._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
                 if kernel.push_descriptor is None:
-                    vk.vkUpdateDescriptorSets(d, 6, slot.writes, 0, None)
+                    _vkUpdateDescriptorSets(d, 6, slot.writes, 0, None)
                 # A performance query must not be reset in the command buffer
                 # that begins it (VUID-vkCmdBeginQuery-None-02863).
-                _begin(cmd, one_time=True, op='perf: reset')
-                vk.vkCmdResetQueryPool(cmd, pool, 0, 1)
-                check(vk.vkEndCommandBuffer(cmd), 'perf: reset end')
+                _begin(cmd, 'perf: reset', _ONE_TIME)
+                _vkCmdResetQueryPool(cmd, pool, 0, 1)
+                _end(cmd, 'perf: reset')
                 dev.submit(cmd, 'perf: reset', wait=True)
-                _begin(cmd, one_time=True, op='perf')
+                _begin(cmd, 'perf', _ONE_TIME)
                 vk.vkCmdBeginQuery(cmd, pool, 0, 0)
                 kernel._record_apply_body(cmd, slot, tpb, pipe, group_x, lay)
                 vk.vkCmdEndQuery(cmd, pool, 0)
