@@ -37,6 +37,10 @@ values = dual.numpy()
 `apply` **accumulates** into its output, like every genspline kernel.
 Zero the output first for a plain evaluation.
 
+Kernel calls return as soon as their work is queued. Reading a result
+(`numpy()`) waits for exactly the work queued before it, so no explicit
+synchronization is needed; `gsvk.wait_idle()` is for timing and teardown.
+
 The sort-layout fast path composes the same way as the C ABI:
 
 ```python
@@ -60,19 +64,23 @@ gsvk.permute(dual_sorted, dual, si, inverse=True)      # scatter back (forward o
 | `gs_encode_host`, cpu_naive        | `gsvk.reference.encode`, `gsvk.reference.apply` (numpy oracle) |
 | `NTM_ERR_NDIM` / `_SHAPE` / `_INVALID` / `_DEVICE_MISMATCH` | `NdimError` / `ShapeError` / `InvalidError` / `DeviceMismatchError` |
 
-Every `GS_VK_TUNED_*` knob from the C kernel works under the same name
-with the same default. [docs/TUNING.md](docs/TUNING.md) has the table,
-the measurements behind each default, and the driver-quirk notes.
+Every `GS_VK_TUNED_*` knob from the C kernel works under the same name,
+with the same default except `GS_VK_TUNED_ASYNC` (on here; see below).
+[docs/TUNING.md](docs/TUNING.md) has the table, the measurements behind
+each default, and the driver-quirk notes.
 
 ## Differences from the C kernel
 
-- **No `stream` argument.** There are no ntm platform streams to drain. Each
-  call returns once the GPU is done, except under `GS_VK_TUNED_ASYNC=1`; in
-  that mode, call `gsvk.wait_idle()` before reading outputs.
+- **Asynchronous by default, no `stream` argument.** Kernel calls return once
+  their work is submitted; the C kernel waits for the GPU after every call.
+  `GS_VK_TUNED_ASYNC=0` restores that. Reads need no `wait_idle()` in either
+  mode (next bullet). A GPU error such as device loss surfaces at the next
+  call that waits rather than at the call that caused it.
 - **Submissions are ordered.** Each submission on a device, including tensor
-  transfers, waits on the previous one's timeline value. In sync mode this
-  is free. Under async it closes an ordering gap the C kernel left open:
-  back-to-back submissions had no memory dependency between them.
+  transfers, waits on the previous one's timeline value, so a transfer sees
+  every kernel call before it. This also closes an ordering gap the C
+  kernel's async mode left open: back-to-back submissions had no memory
+  dependency between them.
 - **Recording-cache key.** For ndim > 1 the C signature omitted the per-dim
   coefficient and table source tensors. Swapping in a different basis with
   the same shapes replayed stale copies (reproduced: 0.75 relative error).

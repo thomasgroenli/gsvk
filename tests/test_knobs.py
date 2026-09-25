@@ -126,6 +126,14 @@ class Knobs(unittest.TestCase):
             gsvk.wait_idle()
             self.assertEqual(len(dev._graveyard), 0)
 
+    def test_sync_mode(self):
+        """GS_VK_TUNED_ASYNC=0: every kernel call waits for the GPU."""
+        with self.knob_env({'GS_VK_TUNED_ASYNC': '0'}):
+            tpb, X, *_, primal, dual = self.probe()
+            D = self.dev.zeros(dual.shape)
+            gsvk.apply(tpb, X, self.dev.tensor(primal), D)
+            self.assertEqual(self.dev.completed_value(), self.dev.last_signal)
+
     def test_debug_timestamps(self):
         err = io.StringIO()
         with self.knob_env({'GS_VK_TUNED_DEBUG': '1'}), contextlib.redirect_stderr(err):

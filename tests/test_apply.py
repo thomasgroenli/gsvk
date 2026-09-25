@@ -261,6 +261,16 @@ class RecordingCache(unittest.TestCase):
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), want), TOL)
 
+    def test_reads_are_ordered_without_wait_idle(self):
+        """Calls return once submitted; a read waits for the work before it."""
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
+        for _ in range(3 * gsvk.kernel.RING_SIZE):
+            gsvk.apply(tpb, X, P, D)
+        want = expected(coefs, strides, tables, x, primal, dual, False)
+        self.assertLess(rel_err(D.numpy(), 3 * gsvk.kernel.RING_SIZE * want), TOL)
+
     def test_input_contents_are_reread(self):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)

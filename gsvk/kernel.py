@@ -1202,8 +1202,9 @@ def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = 
 
     Accumulates into the output — zero it first for a plain evaluation.
     ``x_encoded`` rows are walked in the order given; see :func:`permute`
-    for the sort-layout fast path. Returns once the GPU is done unless
-    ``GS_VK_TUNED_ASYNC`` is set.
+    for the sort-layout fast path. Returns once the work is submitted;
+    reading an output (``Tensor.numpy``) waits for everything before it.
+    With ``GS_VK_TUNED_ASYNC=0`` it returns once the GPU is done.
     """
     with _lock_of(x_encoded, 'x_encoded'):
         dev = validate_apply_inputs(tpb, x_encoded, primal, dual)

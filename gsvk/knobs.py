@@ -39,9 +39,12 @@ def perf_enabled() -> bool:
 
 @cache
 def async_dispatch() -> bool:
-    """GS_VK_TUNED_ASYNC>0: submit and return; wait at slot reuse. §3.1, §5."""
+    """Kernel calls submit and return, waiting only at slot reuse, host reads
+    and wait_idle (on by default); GS_VK_TUNED_ASYNC=0 waits after every call
+    like the C kernel. Reads stay correct either way: every submission waits
+    on the previous one's timeline value. §5."""
     v = _int_env('GS_VK_TUNED_ASYNC')
-    return v is not None and v > 0
+    return v is None or v > 0
 
 
 @cache
