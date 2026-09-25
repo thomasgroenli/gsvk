@@ -36,9 +36,10 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4)."""
     mcc = knobs.max_cached_ch_for_channels(n_channels)
     ca = 1 if adjoint and n_channels <= 256 else 0
-    return (ndim, mcc, knobs.tile_k_value(ndim), wg or knobs.wg_size_value(ndim), 1,
-            knobs.max_register_ch_for_channels(n_channels, mcc), ca, 1, 1, degp1,
-            (1 << ndim) - 1)
+    reg = knobs.max_register_ch_for_channels(n_channels, mcc)
+    return (ndim, mcc, knobs.tile_k_value(ndim),
+            wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), 1, reg, ca, 1, 1, degp1,
+            (1 << ndim) - 1, int(adjoint))
 
 
 def main():

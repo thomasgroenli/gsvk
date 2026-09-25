@@ -144,6 +144,10 @@ layout(constant_id = 9) const int SPEC_DEGP1 = 0;
  * [[0 .. order-1]], so its table entry is the combo slot itself and the
  * dependent table_data load (and the table-row modulo) disappear. */
 layout(constant_id = 10) const int SPEC_IDENTITY_MASK = 0;
+/* IS_ADJOINT: direction baked in per pipeline (meta.adjoint is kept for the
+ * ABI but not read). One pipeline per direction lets each be compiled for
+ * its own register demand; the combined one was sized for the adjoint. */
+layout(constant_id = 11) const int IS_ADJOINT = 0;
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -446,7 +450,7 @@ void main() {
         }
     }
 
-    if (meta.adjoint == 0) {
+    if (IS_ADJOINT == 0) {
         /* Forward, K-wide. Chunks-outer / combo-inner. */
         /* v9 Phase 4: p_off_base now uses coef_row (= positive_modulo
          * of ix_int over coef_period) instead of ix_int directly —

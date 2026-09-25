@@ -55,10 +55,10 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
-#: kernel_apply_tuned spec-constant ids 0..10, in the order of Kernel.last_apply_spec.
+#: kernel_apply_tuned spec-constant ids 0..11, in the order of Kernel.last_apply_spec.
 APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
                      'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1',
-                     'identity_mask')
+                     'identity_mask', 'adjoint')
 
 # Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
@@ -826,10 +826,10 @@ class Kernel:
         meta[2] = num_combos
 
         tile_k = knobs.tile_k_value(ndim)
-        wg_size = knobs.wg_size_value(ndim)
         smem_floats = knobs.smem_floats_for_call(0, lay.coef_floats, self.max_smem_floats_per_wg)
         max_cached_ch = knobs.max_cached_ch_for_channels(n_channels)
         max_register_ch = knobs.max_register_ch_for_channels(n_channels, max_cached_ch)
+        wg_size = knobs.wg_size_value(ndim, adjoint, max_register_ch >= max_cached_ch)
         cluster_add = knobs.cluster_add_env_decision(n_channels)
         if cluster_add is None:
             cluster_add = (knobs.cluster_add_default(n_channels, n_samples, primal.shape[:ndim])
@@ -850,7 +850,8 @@ class Kernel:
         identity_mask = sum(1 << d for d, b in enumerate(tpb) if b.table.identity)
 
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
-                cluster_add, spec_table_period, spec_stride, spec_degp1, identity_mask)
+                cluster_add, spec_table_period, spec_stride, spec_degp1, identity_mask,
+                int(bool(adjoint)))
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)

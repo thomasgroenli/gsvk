@@ -118,10 +118,21 @@ def _wg_size_env() -> int | None:
     return None if v is None else _clamp(v, 1, 1024)
 
 
-def wg_size_value(ndim: int) -> int:
-    """Apply workgroup size (spec const 3). §1.2."""
+def wg_size_value(ndim: int, adjoint: bool = False, register_only: bool = True) -> int:
+    """Apply workgroup size (spec const 3). §1.2.
+
+    With one pipeline per direction (spec const 11), register-only channel
+    tiers run fastest at 96 for the adjoint (RTX 3090: 1D -20%, 3D/4D
+    -11..-12% vs 64) and for 1D forward (-4%); 2D-4D forward stays at 64.
+    Tiers with a shared-memory accumulator keep 64 (its size grows with
+    the workgroup).
+    """
     env = _wg_size_env()
-    return 64 if env is None else env
+    if env is not None:
+        return env
+    if register_only and (adjoint or ndim == 1):
+        return 96
+    return 64
 
 
 @cache
