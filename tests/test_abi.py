@@ -102,9 +102,9 @@ ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
                'kernel_permute_tuned', 'kernel_unpermute_tuned')
 # Spec tuple Kernel.apply builds (kernel.py, apply_slot.get), by constant_id.
 APPLY_SPEC = ('NDIM', 'MAX_CACHED_CH', 'TILE_K', 'WG_SIZE', 'SMEM_FLOATS',
-              'MAX_REGISTER_CH', 'CLUSTER_ADD', 'SPEC_TABLE_PERIOD', 'SPEC_STRIDE', 'SPEC_DEGP1',
+              'MAX_REGISTER_CH', 'CLUSTER_ADD', 'SPEC_TABLE_PERIOD', 'SPEC_STRIDE', 'SPEC_DEGP1_LO',
               'SPEC_IDENTITY_MASK', 'IS_ADJOINT', 'OVERWRITE', 'COALESCE_DUAL',
-              'COMBO_SPLIT0', 'COMBO_SPLIT1')
+              'COMBO_SPLIT0', 'COMBO_SPLIT1', 'SPEC_DEGP1_HI')
 # Encode family: spec tuples are (ndim,) or ().
 ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 3, 'kernel_indices_tuned': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
@@ -125,6 +125,16 @@ class ShaderAbi(unittest.TestCase):
                 self.assertEqual(binding, A._APPLY_BINDINGS.index(A._UBO))
                 self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
                 self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.APPLY_META_INTS)
+
+    def test_pack_degp1(self):
+        """Spec ids 9 / 16 hold dim d's degp1 at bits 4*(d%8), as signed
+        int32; the decode below is the shader's spec_degp1()."""
+        degs = [4, 3, 16, 2, 1, 5, 6, 15, 7, 2]
+        lo, hi = A.pack_degp1(degs)
+        self.assertEqual((lo, hi), (0xF6512034 - (1 << 32), 0x27))
+        for d, g in enumerate(degs):
+            self.assertEqual(((lo if d < 8 else hi) >> (4 * (d & 7))) & 15, g if g <= 15 else 0)
+        self.assertEqual(A.pack_degp1([4]), (4, 0))
 
     def test_encode_meta_layout(self):
         for spv in ENCODE_SPVS:

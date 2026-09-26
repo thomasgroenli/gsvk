@@ -731,6 +731,25 @@ After hints, vulkan_tuned 3D fwd went from 25% slower than CUDA to tied.
 `[[unroll]]` annotates loops bounded by NDIM / N_CHANNELS / TILE_K spec
 consts. The combo loop stays `[[loop]]` (runtime bound `meta.num_combos`).
 
+**gsvk: Horner degree per dim (`SPEC_DEGP1_LO` / `_HI`, spec ids 9 / 16).**
+- **The old limitation.** Horner used to unroll only when every dim shared one degp1. With mixed degrees, every factor evaluation ran a loop bounded by `meta.degp1[d]`.
+- **The change.** Each dim's degp1 now sits in 4 bits: dims 0–7 in id 9, dims 8–15 in id 16. A value above 15 stores 0, and that dim keeps the loop. `spec_degp1(d)` folds once the dim loops unroll, the same way `SPEC_IDENTITY_MASK` does. The driver then unrolls each dim's spec-bounded Horner.
+- **Unrolling check.** A guarded fixed-length unroll measured the same, which confirms the driver unrolls the spec-bounded form.
+- **Registers.** No variant spills. Mixed variants use 0–7 more registers, and uniform degrees compile as before.
+
+RTX 3090, 1e6 sorted samples, order 4. GPU min, new / old; uniform degrees ±1%:
+
+| degp1 | 4 ch fwd | 4 ch adj | 32 ch fwd | 32 ch adj |
+|---|---:|---:|---:|---:|
+| 2D [4,3] | 0.77 (129 → 99 µs) | 0.83 | 0.90 | 0.87 (948 → 825 µs) |
+| 3D [4,4,3] | 0.74 (452 → 332 µs) | 0.84 | 0.87 | 0.92 |
+| 3D [2,4,3] | 0.73 | 0.84 | 0.88 | 1.00 |
+| 4D [4,4,4,3] | 0.71 (1944 → 1371 µs) | 0.81 | 0.83 | 0.92 |
+| 4D [4,3,3,3] | 0.71 | 0.81 | 0.83 | 0.92 |
+
+- **Result.** Mixed degrees now cost what their terms imply, between the uniform timings on either side. For example, 3D [4,4,3] forward takes 332 µs, between [3,3,3] at 311 µs and [4,4,4] at 368 µs.
+- **How the table was measured.** Old and new ran interleaved in one process. The one exception is the 2D 32-channel adjoint, where separate processes were used, because the interleaved run's absolute adjoint times were inflated on that shared machine.
+
 ### 2.2 Warp atomic pre-reduction — regression on Ampere
 
 Tried subgroupBallot + subgroupShuffle + subgroupAdd loop to merge

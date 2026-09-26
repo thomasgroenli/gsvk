@@ -27,6 +27,7 @@ from ._abi import (
     INT32_MAX,
     LOCAL_SIZE_X,
     SCAN_TILE,
+    pack_degp1,
 )
 from ._perf import _PerfQuery
 from ._pipeline import (
@@ -505,9 +506,8 @@ class Kernel:
         strides = {b.stride for b in tpb}
         spec_table_period = periods.pop() if len(periods) == 1 else 0
         spec_stride = strides.pop() if len(strides) == 1 else INT32_MAX
-        # Spec id 9: a polynomial degree shared by every dim unrolls Horner.
-        degp1s = {b.coefficients.shape[2] for b in tpb}
-        spec_degp1 = degp1s.pop() if len(degp1s) == 1 else 0
+        # Spec ids 9 / 16: each dim's degp1 in a nibble unrolls its Horner.
+        degp1_lo, degp1_hi = pack_degp1(b.coefficients.shape[2] for b in tpb)
         # Spec id 10: dims whose table is the shared identity table (tagged
         # and read-only, so the mask cannot go stale) skip the table load.
         identity_mask = sum(1 << d for d, b in enumerate(tpb) if b.table.identity)
@@ -518,8 +518,9 @@ class Kernel:
                                      tile_k, wg_size, max_cached_ch, max_register_ch,
                                      self.dev.type == 'cpu')
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
-                cluster_add, spec_table_period, spec_stride, spec_degp1, identity_mask,
-                int(bool(adjoint)), int(not accumulate and not adjoint), coalesce, cs0, cs1)
+                cluster_add, spec_table_period, spec_stride, degp1_lo, identity_mask,
+                int(bool(adjoint)), int(not accumulate and not adjoint), coalesce, cs0, cs1,
+                degp1_hi)
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)

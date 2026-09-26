@@ -139,10 +139,12 @@ layout(constant_id = 6) const int CLUSTER_ADD = 0;
  * for identity tables is a separate spec-const flag. */
 layout(constant_id = 7) const int SPEC_TABLE_PERIOD = 0;
 layout(constant_id = 8) const int SPEC_STRIDE       = 0x7fffffff;
-/* SPEC_DEGP1: 0 = general (Horner trip count from meta.degp1[d]); >= 1 =
- * degp1 shared by every dim, so horner() unrolls and its coefficient
- * loads issue back to back instead of one per loop iteration. */
-layout(constant_id = 9) const int SPEC_DEGP1 = 0;
+/* SPEC_DEGP1_LO / SPEC_DEGP1_HI: degp1 of each dim, 4 bits per dim (dims
+ * 0-7 in LO, 8-15 in HI; dim d at bit 4*(d%8)). A nonzero nibble unrolls
+ * that dim's horner(), so its coefficient loads issue back to back instead
+ * of one per loop iteration; 0 (degp1 > 15) reads meta.degp1[d] and loops.
+ * Dims may differ. */
+layout(constant_id = 9) const int SPEC_DEGP1_LO = 0;
 /* SPEC_IDENTITY_MASK: bit d set = dim d uses the identity (LOOKBACK) table
  * [[0 .. order-1]], so its table entry is the combo slot itself and the
  * dependent table_data load (and the table-row modulo) disappear. */
@@ -169,6 +171,7 @@ layout(constant_id = 13) const int COALESCE_DUAL = 0;
  * COMBO_SPLIT0 | order[0], COMBO_SPLIT1 | order[1], CS | WG_SIZE. */
 layout(constant_id = 14) const int COMBO_SPLIT0 = 1;
 layout(constant_id = 15) const int COMBO_SPLIT1 = 1;
+layout(constant_id = 16) const int SPEC_DEGP1_HI = 0;   /* see SPEC_DEGP1_LO */
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -294,10 +297,19 @@ float read_coef(int idx) {
     return coefs[idx];
 }
 
-float horner(int p_off, int degree, float xv) {
-    if (SPEC_DEGP1 != 0) {
-        float r = read_coef(p_off + (SPEC_DEGP1 - 1));
-        [[unroll]] for (int k = SPEC_DEGP1 - 2; k >= 0; k--) {
+/* degp1 of dim d baked into the pipeline, or 0. `d` is a compile-time
+ * constant at every call site once the dim loops unroll, so this folds
+ * like SPEC_IDENTITY_MASK. */
+int spec_degp1(int d) {
+    return (((d < 8) ? SPEC_DEGP1_LO : SPEC_DEGP1_HI) >> (4 * (d & 7))) & 15;
+}
+
+/* Polynomial at xv, coefficients low to high at p_off. sdeg = spec_degp1
+ * of the dim (unrolled), or 0 for the loop over degree + 1 terms. */
+float horner(int p_off, int sdeg, int degree, float xv) {
+    if (sdeg != 0) {
+        float r = read_coef(p_off + (sdeg - 1));
+        [[unroll]] for (int k = sdeg - 2; k >= 0; k--) {
             r = r * xv + read_coef(p_off + k);
         }
         return r;
@@ -330,8 +342,9 @@ int positive_modulo(int a, int b) {
  * the cell is more than one period out of range. Inlined; `d` is a
  * compile-time constant at every call site. */
 void dim_factor(int d, int idx, int ix, float frac, int p_off_row, out float w, out int p) {
-    int degp1_d = (SPEC_DEGP1 != 0) ? SPEC_DEGP1 : meta.degp1[d];
-    w = horner(p_off_row + idx * degp1_d, degp1_d - 1, frac);
+    int sdeg    = spec_degp1(d);
+    int degp1_d = (sdeg != 0) ? sdeg : meta.degp1[d];
+    w = horner(p_off_row + idx * degp1_d, sdeg, degp1_d - 1, frac);
     int stride_d = (SPEC_STRIDE != 0x7fffffff) ? SPEC_STRIDE : meta.stride[d];
     int tper_d   = (SPEC_TABLE_PERIOD != 0) ? SPEC_TABLE_PERIOD : meta.table_period[d];
     int pext_d   = meta.primal_extent[d];

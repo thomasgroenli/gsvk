@@ -281,6 +281,15 @@ class Randomized(unittest.TestCase):
     def test_degree_differs_from_order(self):
         self.check([11], 3, 2000, 2, degp1=5)
 
+    def test_mixed_degrees(self):
+        """degp1 differing per dim: each dim's Horner unrolls on its own
+        (spec ids 9 / 16), degp1 > 15 falls back to the loop, and dims 8+
+        read the second word."""
+        self.check([9, 7], 3, 2000, 3, degp1=[4, 2])
+        self.check([6, 5, 4], 3, 2000, 5, degp1=[2, 4, 3])
+        self.check([7, 6], 3, 1500, 2, degp1=[16, 2])
+        self.check([2] * 9, 2, 600, 2, degp1=[2, 3, 1, 2, 3, 1, 2, 3, 4])
+
     def test_anisotropic_addressing(self):
         """Mixed stride / table period → the general (non-folded) spec path."""
         tables = [np.arange(3, dtype=np.int32)[None],

@@ -14,11 +14,22 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
-#: kernel_apply_tuned spec-constant ids 0..15, in the order of Kernel.last_apply_spec.
+#: kernel_apply_tuned spec-constant ids 0..16, in the order of Kernel.last_apply_spec.
 APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
-                     'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1',
+                     'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1_lo',
                      'identity_mask', 'adjoint', 'overwrite', 'coalesce_dual',
-                     'combo_split0', 'combo_split1')
+                     'combo_split0', 'combo_split1', 'degp1_hi')
+
+
+def pack_degp1(degp1s) -> tuple[int, int]:
+    """Spec ids 9 / 16 (SPEC_DEGP1_LO / _HI): dim d's degp1 in bits
+    4*(d%8).. of LO (d < 8) or HI, 0 where degp1 > 15 (that dim's Horner
+    then loops). Signed int32, the spec data type."""
+    words = [0, 0]
+    for d, g in enumerate(degp1s):
+        if g <= 15:
+            words[d // 8] |= g << (4 * (d % 8))
+    return tuple(w - (1 << 32) if w >= 1 << 31 else w for w in words)
 
 # Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
