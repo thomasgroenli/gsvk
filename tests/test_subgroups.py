@@ -36,9 +36,10 @@ TOL = 2e-5
 # subgroups hold one cell and the rest two; 'sparse' is sorted at ~7 samples
 # per cell, so most subgroups span three or more cells; 'wrap' adds whole
 # periods to coordinates (aliased cells, sorted by the unwrapped key).
-# Default tiers: <= 4 channels is one register-only chunk of 4; 5..16 is a
-# 16-wide chunk (4 registers + 12 shared memory), so 5 and 8 channels run in
-# the epilogue and 17 runs one full chunk plus a one-channel tail.
+# Default GPU tiers are register-only chunks of 4 (<= 4 channels), 8 (ndim
+# <= 2) or 16, so 5 and 7 channels run one 8-wide epilogue, 8 one full chunk
+# and 17 two full chunks plus a one-channel tail (16 + 1 on CPU devices);
+# KNOB_GRID adds shared-memory tiers.
 CASES = (
     (1, 50, 4, 4, 'sort'),
     (1, 6, 4, 2, 'sort'),

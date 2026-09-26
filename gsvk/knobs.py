@@ -141,27 +141,37 @@ def _max_cached_ch_env() -> int | None:
     return None if v is None else _clamp(v, 1, 256)
 
 
-def max_cached_ch_for_channels(n_channels: int) -> int:
-    """MAX_CACHED_CH spec const, tiered off n_channels. §1.9."""
-    env = _max_cached_ch_env()
-    if env is not None:
-        return env
-    if n_channels <= 4:
-        return 4
-    if n_channels <= 16:
-        return 16
-    return 64
-
-
 @cache
-def _max_register_ch_target() -> int:
+def _max_register_ch_env() -> int | None:
     v = _int_env('GS_VK_TUNED_MAX_REGISTER_CH')
-    return 4 if v is None else _clamp(v, 0, 64)
+    return None if v is None else _clamp(v, 0, 64)
 
 
-def max_register_ch_for_channels(n_channels: int, max_cached_ch: int) -> int:
-    """MAX_REGISTER_CH spec const: register tier of the acc/dv cache. §1.9."""
-    return _clamp(_max_register_ch_target(), 0, max_cached_ch)
+def channel_tier(n_channels: int, ndim: int, cpu: bool = False) -> tuple[int, int]:
+    """(MAX_CACHED_CH, MAX_REGISTER_CH): channels per pass over the combos
+    (spec const 1) and how many of them sit in registers; the rest go to
+    the shared-memory tier (spec const 5). §1.9.
+
+    Register-only tiers of 4, 8 or 16 won every case of a sweep over
+    {8, 16, 32, 64} channels, ndim 1-4, both directions (RTX 3090, 1e6
+    sorted samples, against the old 16/64-wide tiers with 4 registers):
+    8 for ndim <= 2 or <= 8 channels, 16 above. Adjoint: 8 ch -24..-47%,
+    16 ch -30..-54%, 32-64 ch -72..-85%. Forward: 5-61% faster. On
+    llvmpipe 16 is best (forward -44..-51%, adjoint -8..-16%).
+    GS_VK_TUNED_MAX_CACHED_CH / _MAX_REGISTER_CH override; the register
+    tier defaults to the whole chunk."""
+    mcc = _max_cached_ch_env()
+    if mcc is None:
+        if n_channels <= 4:
+            mcc = 4
+        elif cpu:
+            mcc = 16
+        elif ndim <= 2 or n_channels <= 8:
+            mcc = 8
+        else:
+            mcc = 16
+    reg = _max_register_ch_env()
+    return mcc, mcc if reg is None else min(reg, mcc)
 
 
 @cache

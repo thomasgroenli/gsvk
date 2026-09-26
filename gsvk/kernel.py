@@ -840,8 +840,8 @@ class Kernel:
 
         tile_k = knobs.tile_k_value(ndim)
         smem_floats = knobs.smem_floats_for_call(0, lay.coef_floats, self.max_smem_floats_per_wg)
-        max_cached_ch = knobs.max_cached_ch_for_channels(n_channels)
-        max_register_ch = knobs.max_register_ch_for_channels(n_channels, max_cached_ch)
+        max_cached_ch, max_register_ch = knobs.channel_tier(n_channels, ndim,
+                                                            self.dev.type == 'cpu')
         wg_size = knobs.wg_size_value(ndim, adjoint, max_register_ch >= max_cached_ch)
         cluster_add = knobs.cluster_add_env_decision(n_channels)
         if cluster_add is None:

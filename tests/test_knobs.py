@@ -74,7 +74,8 @@ class Knobs(unittest.TestCase):
         k = gsvk.kernel.kernel_for(self.dev)
         with self.assertRaises(gsvk.InvalidError):
             k._check_apply_resources((1, 64, 2, 256, 1, 4, 0, 1, 1))
-        with self.knob_env({'GS_VK_TUNED_MAX_CACHED_CH': '64', 'GS_VK_TUNED_WG_SIZE': '256'}):
+        with self.knob_env({'GS_VK_TUNED_MAX_CACHED_CH': '64', 'GS_VK_TUNED_MAX_REGISTER_CH': '4',
+                            'GS_VK_TUNED_WG_SIZE': '256'}):
             with self.assertRaises(gsvk.InvalidError):
                 self.probe()
 

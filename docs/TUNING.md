@@ -306,20 +306,48 @@ Absolute times in that regime are already sub-2 ms, so the regression
 is small in wall-clock terms; the structural axis (unbounded n_channels
 support without pipeline cache bloat) is the load-bearing win.
 
-**Pick rule for `GS_VK_TUNED_MAX_CACHED_CH`:**
-- Default is tiered: `n_channels ≤ 4 → CH=4`, `≤ 16 → CH=16`,
-  else CH=64. The tier set is small (3 entries) to keep the pipeline
-  variant cache bounded.
-- Override forces a single tier for all `n_channels`. Higher CH
-  values stage bigger per-chunk cache-line bursts; below the n_ch≈640
-  range the previous flat-4 default suffered ~30× regressions because
-  each cache line was touched only ~16/128 bytes per chunk before
-  eviction, and scaling CH up to 64 flattens that to ≤4×. The cost
-  of a fixed-large CH is wasted SMEM when n_channels is small, which
-  lowers SM occupancy — the tiered default keeps CH proportional to
-  the workload.
-- Don't pick MAX_CACHED_CH > 32 for ndim ≥ 4 — register pressure
-  cliff kicks in.
+**Pick rule (gsvk, `knobs.channel_tier`).** Tiers are register-only:
+`MAX_REGISTER_CH = MAX_CACHED_CH`, with no shared-memory tier.
+
+| Condition | `MAX_CACHED_CH` |
+|---|---|
+| `n_channels ≤ 4` | 4 |
+| CPU devices, above 4 channels | 16 |
+| GPUs, ndim ≤ 2 or `n_channels ≤ 8` | 8 |
+| GPUs, otherwise | 16 |
+
+The old tiers were 16 / 64 channels with 4 in registers, so a
+12- or 60-channel shared-memory accumulator. For 17–63 channels every
+call then ran in the tail epilogue of a 64-wide chunk (156–204 registers,
+15–31 KB of shared memory per workgroup).
+
+Sweep: RTX 3090, 1e6 sorted samples, order 4, grouped adjoint
+module, each tier against the old default, GPU minimum. MCC/REG are
+`MAX_CACHED_CH` / `MAX_REGISTER_CH`.
+
+| n_ch | ndim | adjoint 8/8 | adjoint 16/16 | forward 8/8 | forward 16/16 |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 1 | 0.76 | 0.97 | 0.62 | 0.84 |
+| 8 | 3 | 0.53 | 0.65 | 0.69 | 0.95 |
+| 16 | 2 | 0.52 | 0.56 | 0.72 | 0.75 |
+| 16 | 4 | 0.50 | 0.48 | 0.74 | 0.55 |
+| 32 | 2 | 0.15 | 0.15 | 0.47 | 0.47 |
+| 32 | 4 | 0.20 | 0.20 | 0.49 | 0.39 |
+| 64 | 1 | 0.28 | 0.27 | 0.94 | 0.98 |
+| 64 | 3 | 0.20 | 0.20 | 0.73 | 0.61 |
+
+Other tiers measured were 16/4, 16/8, 32/8, 32/16 and 32/32; none won
+anywhere. 32/16 was up to 3.3× slower.
+
+Adjoint TILE_K = 1 did not help under the grouped scatter, so TILE_K
+stays per ndim.
+
+On llvmpipe, register-only 16 beats 8 (the adjoint at 8 was 13% slower
+in 3D). It is 44–51% faster than the old tiers forward and 8–16% faster
+for the adjoint.
+
+`GS_VK_TUNED_MAX_CACHED_CH` forces one tier. `GS_VK_TUNED_MAX_REGISTER_CH`
+sets the register part; it defaults to the whole chunk.
 
 ### 1.10 Adjoint layout: sort-only
 
@@ -794,8 +822,8 @@ code changes.
 | `GS_VK_TUNED_SPIN_US` | 500 (timed wait) / 64 (poll) | ≥ 0 | *New in gsvk.* How long a host wait spins before blocking. Where the driver spins inside a timed `vkWaitSemaphores` (probed per device; NVIDIA does for timeouts up to ~500 µs) the wait is one timed call with the GIL released, and waits expected to run longer than the spin sleep first. Elsewhere gsvk polls from Python, holding the GIL between polls |
 | `GS_VK_TUNED_WAIT_MODE` | auto | `timed`, `poll` | *New in gsvk.* Overrides the per-device probe that picks the wait strategy above |
 | `GS_VK_TUNED_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |
-| `GS_VK_TUNED_MAX_CACHED_CH` | tiered: 4 / 16 / 64 for `n_channels` ≤ 4 / ≤ 16 / else | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
-| `GS_VK_TUNED_MAX_REGISTER_CH` | 4 (clamped to `MAX_CACHED_CH`) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
+| `GS_VK_TUNED_MAX_CACHED_CH` | tiered by `knobs.channel_tier`: 4 for ≤ 4 channels, else 8 (GPU, ndim ≤ 2 or ≤ 8 channels) or 16 | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
+| `GS_VK_TUNED_MAX_REGISTER_CH` | `MAX_CACHED_CH` (register-only) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
 | `GS_VK_TUNED_CA_MIN_SPC` | 48 / 32 / 16 (1D / 2D / ≥3D) with the grouped module, 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
 | `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
