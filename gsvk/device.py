@@ -182,6 +182,20 @@ def _pick_queue_family(phys) -> int:
     return best
 
 
+def _pick_transfer_family(phys, exclude: int) -> int | None:
+    """A transfer-only family (the copy engines), or None."""
+    n = vk.uint32()
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, n.ref, None)
+    props = (vk.VkQueueFamilyProperties * n.value)()
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, n.ref, props)
+    for i, p in enumerate(props):
+        f = int(p.queueFlags)
+        if (i != exclude and f & vk.VK_QUEUE_TRANSFER_BIT
+                and not f & (vk.VK_QUEUE_COMPUTE_BIT | vk.VK_QUEUE_GRAPHICS_BIT)):
+            return i
+    return None
+
+
 class Device:
     """One logical Vulkan device plus its queue and shared timeline."""
 
@@ -202,6 +216,12 @@ class Device:
         self.mem_props = vk.VkPhysicalDeviceMemoryProperties()
         vk.vkGetPhysicalDeviceMemoryProperties(phys, self.mem_props.ref)
         self.queue_family = _pick_queue_family(phys)
+        # Optional second queue on the copy engines for write / read
+        # (GS_VK_TUNED_TRANSFER_QUEUE): tensors are then shared CONCURRENT.
+        self.xfer_family = (_pick_transfer_family(phys, self.queue_family)
+                            if knobs.transfer_queue() else None)
+        self._families = ((vk.uint32 * 2)(self.queue_family, self.xfer_family)
+                          if self.xfer_family is not None else None)
 
         # Optional extensions worth opting into — same probe as ntm:
         # atomic-float adjoint, push descriptors, performance counters.
@@ -245,12 +265,14 @@ class Device:
                                   self.has_pipeline_stats)) if on]
         name_arr, _keep = _vk.string_array(names)
         prio = vk.float32(1.0)
-        qci = vk.VkDeviceQueueCreateInfo(
-            sType=vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            queueFamilyIndex=self.queue_family, queueCount=1, pQueuePriorities=prio.ptr)
+        fams = [self.queue_family] + ([self.xfer_family] if self.xfer_family is not None else [])
+        qci = (vk.VkDeviceQueueCreateInfo * len(fams))()
+        for i, fam in enumerate(fams):
+            qci[i].sType = vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+            qci[i].queueFamilyIndex, qci[i].queueCount, qci[i].pQueuePriorities = fam, 1, prio.ptr
         dci = vk.VkDeviceCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, pNext=void_ptr(ts),
-            queueCreateInfoCount=1, pQueueCreateInfos=qci.ptr,
+            queueCreateInfoCount=len(fams), pQueueCreateInfos=qci,
             enabledExtensionCount=len(names),
             ppEnabledExtensionNames=ctypes.cast(name_arr, Pointer[Pointer[char]])
             if names else None)
@@ -263,6 +285,10 @@ class Device:
         self._raw_counter = device_command(self.device, 'vkGetSemaphoreCounterValue', raw=True)
         self.queue = vk.VkQueue()
         vk.vkGetDeviceQueue(self.device, self.queue_family, 0, self.queue.ref)
+        self.xfer_queue = None
+        if self.xfer_family is not None:
+            self.xfer_queue = vk.VkQueue()
+            vk.vkGetDeviceQueue(self.device, self.xfer_family, 0, self.xfer_queue.ref)
 
         # Shared timeline semaphore; `last_signal` is the most recent value
         # any submission on this device will signal.
@@ -335,6 +361,16 @@ class Device:
         self._xfer_handles = [c.value for c in self._xfer_cmds]
         self._xfer_sig = [0, 0]   # last timeline value each one signals
         self._xfer_i = 0
+        # write / read on the copy-engine queue: its own pool and ring.
+        self._xq_pool = None
+        if self.xfer_queue is not None:
+            cpci.queueFamilyIndex = self.xfer_family
+            self._xq_pool = vk.VkCommandPool()
+            check(vk.vkCreateCommandPool(self.device, cpci.ref, None, self._xq_pool.ref),
+                  'vkCreateCommandPool(transfer queue)')
+            self._xq_cmds = [self.allocate_command_buffer(self._xq_pool) for _ in range(2)]
+            self._xq_sig = [0, 0]
+            self._xq_i = 0
         # Pre-built transfer structs: only the region and the recorded
         # buffers change per call.
         self._x_cbi = vk.VkCommandBufferBeginInfo(
@@ -411,11 +447,21 @@ class Device:
         buf, mem, _ = self._create_buffer(size, usage, *flags)
         return buf, mem
 
-    def _create_buffer(self, size: int, usage: int, *flags: int):
-        """create_buffer, also returning the chosen memory type's property flags."""
+    def buffer_info(self, size: int, usage: int, shared: bool = False):
+        """VkBufferCreateInfo; ``shared`` = usable from both queues (tensors,
+        with the transfer queue on)."""
         bci = vk.VkBufferCreateInfo(sType=vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                     size=max(int(size), 4), usage=usage,
                                     sharingMode=vk.VK_SHARING_MODE_EXCLUSIVE)
+        if shared and self._families is not None:
+            bci.sharingMode = vk.VK_SHARING_MODE_CONCURRENT
+            bci.queueFamilyIndexCount = 2
+            bci.pQueueFamilyIndices = self._families
+        return bci
+
+    def _create_buffer(self, size: int, usage: int, *flags: int, shared: bool = False):
+        """create_buffer, also returning the chosen memory type's property flags."""
+        bci = self.buffer_info(size, usage, shared)
         buf = vk.VkBuffer()
         check(vk.vkCreateBuffer(self.device, bci.ref, None, buf.ref), 'vkCreateBuffer')
         mr = vk.VkMemoryRequirements()
@@ -437,8 +483,10 @@ class Device:
             check(r, 'vkBindBufferMemory')
         return buf, mem, int(self.mem_props.memoryTypes[type_index].propertyFlags)
 
-    def create_device_local(self, size: int, usage: int):
-        return self.create_buffer(size, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    def create_device_local(self, size: int, usage: int, shared: bool = False):
+        buf, mem, _ = self._create_buffer(size, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                          shared=shared)
+        return buf, mem
 
     def create_host_visible(self, size: int, usage: int, *flags: int):
         """Persistently-mapped host-visible buffer, HOST_COHERENT unless
@@ -538,10 +586,11 @@ class Device:
             check_raw(r, op)
         self._flushed = self._b_vals[2 * n - 1]
 
-    def submit(self, cmd, op: str, wait: bool = True) -> int:
+    def submit(self, cmd, op: str, wait: bool = True, queue=None) -> int:
         """Submit ``cmd`` directly behind every earlier submission (flushing
-        deferred ones first); optionally wait. Returns the signalled value.
-        Not the hot path: kernel calls and transfers use enqueue()."""
+        deferred ones first) on ``queue`` (default: the compute queue);
+        optionally wait. Returns the signalled value. Kernel calls and
+        compute-queue transfers use enqueue() instead."""
         self.flush(op)
         wait_v, signal_v = self.next_signal()
         wv, sv = vk.uint64(wait_v), vk.uint64(signal_v)
@@ -555,7 +604,7 @@ class Device:
             pWaitDstStageMask=self.all_commands_stage.ptr,
             commandBufferCount=1, pCommandBuffers=cmd.ptr,
             signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
-        r = self._raw_submit(self.queue, 1, si.ref, None)
+        r = self._raw_submit(queue or self.queue, 1, si.ref, None)
         if r != RAW_SUCCESS:
             # Not submitted: give the value back, or every later wait on the
             # timeline would block forever on a value nothing will signal.
@@ -783,7 +832,10 @@ class Device:
         self._xfer_pending = 0
 
     def _copy(self, src, dst, size: int, op: str, src_off: int = 0, dst_off: int = 0,
-              to_host: bool = False, wait: bool = True) -> None:
+              to_host: bool = False, wait: bool = True, xq: bool = False) -> None:
+        if xq and self.xfer_queue is not None:
+            self._xq_copy(src, dst, size, op, src_off, dst_off, to_host)
+            return
         cmd = self._xfer_begin(op)
         rg = self._x_region
         rg.srcOffset, rg.dstOffset, rg.size = src_off, dst_off, size
@@ -793,6 +845,32 @@ class Device:
                                   vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                                   self._x_host_barrier_ref, 0, None, 0, None)
         self._xfer_finish(cmd, op, wait)
+
+    def _xq_copy(self, src, dst, size: int, op: str, src_off: int, dst_off: int,
+                 to_host: bool) -> None:
+        """A waited copy on the copy-engine queue, in timeline order with
+        everything else (write / read only: zero and copy_ run 10-20x faster
+        on the compute queue)."""
+        i = self._xq_i
+        if self._xq_sig[i] > self.completed:
+            self.wait_value(self._xq_sig[i], f'{op}: transfer reuse')
+        cmd = self._xq_cmds[i]
+        check(vk.vkResetCommandBuffer(cmd, 0), f'{op}: reset')
+        check(vk.vkBeginCommandBuffer(cmd, self._x_cbi_ref), f'{op}: begin')
+        rg = self._x_region
+        rg.srcOffset, rg.dstOffset, rg.size = src_off, dst_off, size
+        _vkCmdCopyBuffer(cmd, src, dst, 1, self._x_region_ref)
+        if to_host:
+            _vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                                  self._x_host_barrier_ref, 0, None, 0, None)
+        check(vk.vkEndCommandBuffer(cmd), f'{op}: end')
+        s = self.submit(cmd, op, wait=False, queue=self.xfer_queue)
+        self._xq_sig[i] = s
+        self._xq_i = i ^ 1
+        self._xfer_pending = s
+        self.wait_value(s, op)
+        self._xfer_pending = 0
 
     def write(self, tensor: 'Tensor', array) -> None:
         a = array if isinstance(array, np.ndarray) else np.asarray(array, dtype=tensor.dtype)
@@ -815,7 +893,7 @@ class Device:
             elif n <= cap:  # cast / reorder straight into staging: one pass, no temporary
                 np.copyto(view[:n].view(tensor.dtype).reshape(tensor.shape), a, casting='unsafe')
                 tensor.version += 1
-                self._copy(buf, tensor.buffer, n, op)
+                self._copy(buf, tensor.buffer, n, op, xq=True)
                 return
             else:
                 src = np.ascontiguousarray(a, dtype=tensor.dtype).reshape(-1).view(np.uint8)
@@ -825,7 +903,7 @@ class Device:
                     _live(tensor, op)  # freed by another thread mid-transfer
                 k = min(cap, n - off)
                 view[:k] = src[off:off + k]
-                self._copy(buf, tensor.buffer, k, op, dst_off=off)
+                self._copy(buf, tensor.buffer, k, op, dst_off=off, xq=True)
 
     def read(self, tensor: 'Tensor') -> np.ndarray:
         op = 'Tensor.numpy'
@@ -842,7 +920,7 @@ class Device:
                 if off:
                     _live(tensor, op)  # freed by another thread mid-transfer
                 k = min(cap, n - off)
-                self._copy(tensor.buffer, buf, k, op, src_off=off, to_host=True)
+                self._copy(tensor.buffer, buf, k, op, src_off=off, to_host=True, xq=True)
                 if not flags & _HC:
                     rng = vk.VkMappedMemoryRange(sType=vk.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                                                  memory=mem, offset=0, size=vk.VK_WHOLE_SIZE)
@@ -930,6 +1008,8 @@ class Device:
                     self.destroy_buffer(st[0], st[1])
             self._staging = self._readback = None
             vk.vkDestroyCommandPool(self.device, self._xfer_pool, None)
+            if self._xq_pool is not None:
+                vk.vkDestroyCommandPool(self.device, self._xq_pool, None)
             vk.vkDestroySemaphore(self.device, self.timeline, None)
             vk.vkDestroyDevice(self.device, None)
             self.closed = True
@@ -975,7 +1055,8 @@ class Tensor:
             self.memory = alloc.mem
             device._register(self.uid, self.buffer, alloc)
         else:
-            self.buffer, self.memory = device.create_device_local(self.nbytes, _TENSOR_USAGE)
+            self.buffer, self.memory = device.create_device_local(self.nbytes, _TENSOR_USAGE,
+                                                                  shared=True)
             device._register(self.uid, self.buffer, self.memory)
         device._tensors.add(self)
         self._finalizer = weakref.finalize(self, device._retire, self.uid)

@@ -66,6 +66,15 @@ def wait_mode() -> str:
 
 
 @cache
+def transfer_queue() -> bool:
+    """GS_VK_TUNED_TRANSFER_QUEUE=1: Tensor.write / numpy on a transfer-only
+    queue family (the copy engines) when the device has one. Off by default:
+    it pays when other work time-slices the compute queue. Read at device
+    creation."""
+    return os.environ.get('GS_VK_TUNED_TRANSFER_QUEUE', '0').strip() not in ('', '0')
+
+
+@cache
 def memory_pool() -> bool:
     """Tensors come from the caching sub-allocator (gsvk._pool);
     GS_VK_TUNED_POOL=0 allocates each tensor separately."""

@@ -71,9 +71,7 @@ class DevicePool:
     def create(self, nbytes: int):
         """(VkBuffer, PoolAlloc) for a tensor of ``nbytes`` bytes."""
         d = self.dev.device
-        bci = vk.VkBufferCreateInfo(sType=vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                    size=max(int(nbytes), 4), usage=self.usage,
-                                    sharingMode=vk.VK_SHARING_MODE_EXCLUSIVE)
+        bci = self.dev.buffer_info(nbytes, self.usage, shared=True)
         buf = vk.VkBuffer()
         check(vk.vkCreateBuffer(d, bci.ref, None, buf.ref), 'vkCreateBuffer')
         try:

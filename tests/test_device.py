@@ -11,7 +11,7 @@ import volkano as vk
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test, tent_coefficients
+from tests.common import device_under_test, run_isolated, tent_coefficients
 
 
 class Tensors(unittest.TestCase):
@@ -68,6 +68,38 @@ class Tensors(unittest.TestCase):
             np.testing.assert_array_equal(t.numpy(), a[::-1])
             t.write(a.astype(np.float64))                        # cast path, chunked
             np.testing.assert_array_equal(t.numpy(), a)
+
+    def test_transfer_queue(self):
+        """GS_VK_TUNED_TRANSFER_QUEUE=1 (read at device creation): write /
+        numpy on the copy-engine queue stay in timeline order with kernel
+        calls and compute-queue transfers, chunked ones included."""
+        r = run_isolated('''
+            import importlib
+            import numpy as np, gsvk
+            from tests.common import device_under_test, random_problem, upload_tpb, expected
+            D = importlib.import_module('gsvk.device')
+            dev = device_under_test()
+            print('family', dev.xfer_family)
+            rng = np.random.default_rng(0)
+            coefs, strides, tables, x, primal, dual = random_problem(rng, [9, 7], 4, 5000, 3)
+            tpb = upload_tpb(dev, coefs, strides, tables)
+            X, P, Dt = dev.tensor(x), dev.tensor(primal), dev.zeros(dual.shape)
+            for i in range(3):
+                Dt.write(dual)                       # copy engine
+                gsvk.apply(tpb, X, P, Dt)            # compute, after the write
+                got = Dt.numpy()                     # copy engine, after the apply
+                want = expected(coefs, strides, tables, x, primal, dual, False) + dual
+                assert np.abs(got - want).max() <= 2e-5 * np.abs(want).max(), i
+                Dt.zero()                            # compute queue
+                assert not Dt.numpy().any()
+            D.STAGING_CAP = 1 << 16                  # force chunked transfers
+            a = rng.standard_normal(100000).astype(np.float32)
+            t = dev.tensor(a)
+            assert (t.numpy() == a).all()
+            print('ok')
+        ''', {'GS_VK_TUNED_TRANSFER_QUEUE': '1'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('ok', r.stdout)
 
     def test_identity_table_is_read_only(self):
         t = gsvk.identity_table(self.dev, 4)
