@@ -182,6 +182,17 @@ class GroupedAdjoint(unittest.TestCase):
             for group in ('1', '0'):
                 self.check({**env, 'GS_VK_TUNED_GROUP_REDUCE': group}, cases)
 
+    def test_knob_grid_dim0_cache(self):
+        """The dim-0 factor cache forced on at the largest trusted tile
+        (TILE_K 2, WG 128), 8- and 16-channel chunks. Its per-sample arrays
+        live across the scatter; with some combo-loop shapes NVIDIA 595 got
+        the grouped scatter wrong here (2D 'sparse', TUNING §2.5)."""
+        cases = [CASES[i] for i in (2, 4, 7, 9, 10)]
+        for env in ({W: '128', T: '2', M: '16', R: '4'}, {W: '128', T: '2', M: '8', R: '8'}):
+            for group in ('1', '0'):
+                self.check({**env, 'GS_VK_TUNED_GROUP_REDUCE': group,
+                            'GS_VK_TUNED_DIM0_CACHE': '1'}, cases)
+
 
 _WORKER = '''
 import os

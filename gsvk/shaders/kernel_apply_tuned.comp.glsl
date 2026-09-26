@@ -177,11 +177,13 @@ layout(constant_id = 16) const int SPEC_DEGP1_HI = 0;   /* see SPEC_DEGP1_LO */
  * order[0] / COMBO_SPLIT0 of them (weight and primal offset) once per
  * sample into registers, and the inner combo loop, unrolled, reads them
  * instead of re-evaluating dim 0 on every outer iteration (4D, order 4:
- * 196 factor evaluations per sample instead of 448). 0 = evaluate dim 0
+ * 4 dim-0 evaluations per sample instead of 64 x 4). 0 = evaluate dim 0
  * in the loop. At most DIM0_CACHE_MAX. */
 layout(constant_id = 17) const int DIM0_CACHE = 0;
 const int DIM0_CACHE_MAX = 16;
 const int I0_UNROLL = DIM0_CACHE > 0 ? DIM0_CACHE : 1;   /* inner-loop unroll */
+const int DIM1 = NDIM > 1 ? 1 : 0;   /* dims 1 and 2's indices, in range for any NDIM */
+const int DIM2 = NDIM > 2 ? 2 : 0;   /* (unused where the dim does not exist) */
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -791,68 +793,95 @@ void main() {
                 }
             }
 
-            /* Two-level combo loop: dims >= 1 change only once per
-             * order[0] combos, so their factors are evaluated in the outer
-             * loop and only dim 0 per inner iteration (4D, order 4: 448
-             * factor evaluations per sample instead of 1024). NDIM == 1
-             * folds the outer loop to a single pass. */
-            int n_outer = (NDIM == 1) ? 1
-                        : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
-            if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
-                n_outer = n_outer / meta.order[1] * (meta.order[1] / COMBO_SPLIT1);
+            /* Four-level combo loop: dims >= 3 (odometer), dim 2, dim 1, dim 0.
+             * Each level's factor is evaluated once per step of its own loop
+             * and multiplied into the product of the levels outside it, and
+             * dim 0 comes from DIM0_CACHE or is evaluated innermost (4D,
+             * order 4: 84 evaluations of dims >= 1 per sample; per combo it
+             * would be 192). Levels past NDIM fold to one pass; COMBO_SPLIT1
+             * lanes step dim 1 from st1. */
+            int o012     = meta.order[0] * meta.order[1] * meta.order[2];
+            int n1       = (NDIM <= 1) ? 1 : meta.order[1] / COMBO_SPLIT1;           /* dim-1 steps per lane */
+            int n2       = (NDIM <= 2) ? 1 : meta.order[2];
+            int n_outer3 = (NDIM <= 3) ? 1 : (o012 > 0 ? meta.num_combos / o012 : 0);  /* combos of dims >= 3 */
             int idx_d[NDIM];
-            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
+            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
 
-            [[loop]] for (int o = 0; o < n_outer; o++) {
-              float wrest[TILE_K];
-              int   prest[TILE_K];
+            [[loop]] for (int o3 = 0; o3 < n_outer3; o3++) {
+              float w3[TILE_K];
+              int   p3[TILE_K];
               [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                  wrest[k] = 1.0; prest[k] = 0;
+                  w3[k] = 1.0; p3[k] = 0;
                   if (!valid[k]) continue;
-                  [[unroll]] for (int d = 1; d < NDIM; d++) {
+                  [[unroll]] for (int d = 3; d < NDIM; d++) {
                       float w; int pd;
                       dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
-                      wrest[k] *= w;
-                      prest[k] += pd;
+                      w3[k] *= w;
+                      p3[k] += pd;
                   }
               }
-              /* With DIM0_CACHE the runtime loop makes one pass and the
-               * unrolled one reads the cache at constant j. */
-              [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
-              [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
-                int i0 = i0b + j * COMBO_SPLIT0;
-                float weight[TILE_K];
-                int   prim  [TILE_K];
+              [[loop]] for (int c2 = 0; c2 < n2; c2++) {
+                float w2[TILE_K];
+                int   p2[TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                    weight[k] = 1.0; prim[k] = 0;
-                    if (!valid[k]) continue;
+                    w2[k] = w3[k]; p2[k] = p3[k];
+                    if (NDIM <= 2 || !valid[k]) continue;
                     float w; int pd;
-                    if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
-                    else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
-                    weight[k] = w * wrest[k];
-                    prim[k]   = pd + prest[k];
+                    dim_factor(DIM2, c2, ix_int[k][DIM2], ix_frac[k][DIM2], p_off_base[k][DIM2], w, pd);
+                    w2[k] = w * w3[k];
+                    p2[k] = pd + p3[k];
                 }
+                [[loop]] for (int c1 = 0; c1 < n1; c1++) {
+                  int i1 = st1 + c1 * COMBO_SPLIT1;
+                  float wrest[TILE_K];
+                  int   prest[TILE_K];
+                  [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                      wrest[k] = w2[k]; prest[k] = p2[k];
+                      if (NDIM == 1 || !valid[k]) continue;
+                      float w; int pd;
+                      dim_factor(DIM1, i1, ix_int[k][DIM1], ix_frac[k][DIM1], p_off_base[k][DIM1], w, pd);
+                      wrest[k] = w * w2[k];
+                      prest[k] = pd + p2[k];
+                  }
+                  /* With DIM0_CACHE the runtime loop makes one pass and the
+                   * unrolled one reads the cache at constant j. */
+                  [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
+                  [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
+                    int i0 = i0b + j * COMBO_SPLIT0;
+                    float weight[TILE_K];
+                    int   prim  [TILE_K];
+                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                        weight[k] = 1.0; prim[k] = 0;
+                        if (!valid[k]) continue;
+                        float w; int pd;
+                        if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
+                        else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                        weight[k] = w * wrest[k];
+                        prim[k]   = pd + prest[k];
+                    }
 
-                [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                    if (!valid[k]) continue;
-                    uint primal_base = uint(prim[k]) + uint(ch_base);
-                    if (MAX_REGISTER_CH > 0) {
-                        [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
-                            acc[k][ci] += read_primal(primal_base + uint(ci)) * weight[k];
+                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                        if (!valid[k]) continue;
+                        uint primal_base = uint(prim[k]) + uint(ch_base);
+                        if (MAX_REGISTER_CH > 0) {
+                            [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
+                                acc[k][ci] += read_primal(primal_base + uint(ci)) * weight[k];
+                            }
+                        }
+                        if (MAX_SMEM_CH > 0) {
+                            [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
+                                ACC_SM(k, si) += read_primal(primal_base + uint(MAX_REGISTER_CH + si)) * weight[k];
+                            }
                         }
                     }
-                    if (MAX_SMEM_CH > 0) {
-                        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
-                            ACC_SM(k, si) += read_primal(primal_base + uint(MAX_REGISTER_CH + si)) * weight[k];
-                        }
-                    }
-                }
 
+                  }
+                }
               }
-              [[unroll]] for (int d = 1; d < NDIM; d++) {
-                  idx_d[d] += (d == 1) ? COMBO_SPLIT1 : 1;
+              [[unroll]] for (int d = 3; d < NDIM; d++) {
+                  idx_d[d]++;
                   if (idx_d[d] < meta.order[d]) break;
-                  idx_d[d] = (d == 1) ? st1 : 0;
+                  idx_d[d] = 0;
               }
             }
 
@@ -922,70 +951,97 @@ void main() {
                 }
             }
 
-            /* Two-level combo loop: dims >= 1 change only once per
-             * order[0] combos, so their factors are evaluated in the outer
-             * loop and only dim 0 per inner iteration (4D, order 4: 448
-             * factor evaluations per sample instead of 1024). NDIM == 1
-             * folds the outer loop to a single pass. */
-            int n_outer = (NDIM == 1) ? 1
-                        : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
-            if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
-                n_outer = n_outer / meta.order[1] * (meta.order[1] / COMBO_SPLIT1);
+            /* Four-level combo loop: dims >= 3 (odometer), dim 2, dim 1, dim 0.
+             * Each level's factor is evaluated once per step of its own loop
+             * and multiplied into the product of the levels outside it, and
+             * dim 0 comes from DIM0_CACHE or is evaluated innermost (4D,
+             * order 4: 84 evaluations of dims >= 1 per sample; per combo it
+             * would be 192). Levels past NDIM fold to one pass; COMBO_SPLIT1
+             * lanes step dim 1 from st1. */
+            int o012     = meta.order[0] * meta.order[1] * meta.order[2];
+            int n1       = (NDIM <= 1) ? 1 : meta.order[1] / COMBO_SPLIT1;           /* dim-1 steps per lane */
+            int n2       = (NDIM <= 2) ? 1 : meta.order[2];
+            int n_outer3 = (NDIM <= 3) ? 1 : (o012 > 0 ? meta.num_combos / o012 : 0);  /* combos of dims >= 3 */
             int idx_d[NDIM];
-            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
+            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
 
-            [[loop]] for (int o = 0; o < n_outer; o++) {
-              float wrest[TILE_K];
-              int   prest[TILE_K];
+            [[loop]] for (int o3 = 0; o3 < n_outer3; o3++) {
+              float w3[TILE_K];
+              int   p3[TILE_K];
               [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                  wrest[k] = 1.0; prest[k] = 0;
+                  w3[k] = 1.0; p3[k] = 0;
                   if (!valid[k]) continue;
-                  [[unroll]] for (int d = 1; d < NDIM; d++) {
+                  [[unroll]] for (int d = 3; d < NDIM; d++) {
                       float w; int pd;
                       dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
-                      wrest[k] *= w;
-                      prest[k] += pd;
+                      w3[k] *= w;
+                      p3[k] += pd;
                   }
               }
-              /* With DIM0_CACHE the runtime loop makes one pass and the
-               * unrolled one reads the cache at constant j. */
-              [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
-              [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
-                int i0 = i0b + j * COMBO_SPLIT0;
-                float weight[TILE_K];
-                int   prim  [TILE_K];
+              [[loop]] for (int c2 = 0; c2 < n2; c2++) {
+                float w2[TILE_K];
+                int   p2[TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                    weight[k] = 1.0; prim[k] = 0;
-                    if (!valid[k]) continue;
+                    w2[k] = w3[k]; p2[k] = p3[k];
+                    if (NDIM <= 2 || !valid[k]) continue;
                     float w; int pd;
-                    if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
-                    else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
-                    weight[k] = w * wrest[k];
-                    prim[k]   = pd + prest[k];
+                    dim_factor(DIM2, c2, ix_int[k][DIM2], ix_frac[k][DIM2], p_off_base[k][DIM2], w, pd);
+                    w2[k] = w * w3[k];
+                    p2[k] = pd + p3[k];
                 }
+                [[loop]] for (int c1 = 0; c1 < n1; c1++) {
+                  int i1 = st1 + c1 * COMBO_SPLIT1;
+                  float wrest[TILE_K];
+                  int   prest[TILE_K];
+                  [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                      wrest[k] = w2[k]; prest[k] = p2[k];
+                      if (NDIM == 1 || !valid[k]) continue;
+                      float w; int pd;
+                      dim_factor(DIM1, i1, ix_int[k][DIM1], ix_frac[k][DIM1], p_off_base[k][DIM1], w, pd);
+                      wrest[k] = w * w2[k];
+                      prest[k] = pd + p2[k];
+                  }
+                  /* With DIM0_CACHE the runtime loop makes one pass and the
+                   * unrolled one reads the cache at constant j. */
+                  [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
+                  [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
+                    int i0 = i0b + j * COMBO_SPLIT0;
+                    float weight[TILE_K];
+                    int   prim  [TILE_K];
+                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                        weight[k] = 1.0; prim[k] = 0;
+                        if (!valid[k]) continue;
+                        float w; int pd;
+                        if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
+                        else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                        weight[k] = w * wrest[k];
+                        prim[k]   = pd + prest[k];
+                    }
 
-                [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                    if (!valid[k]) continue;
-                    uint primal_base = uint(prim[k]) + uint(ch_base);
-                    if (MAX_REGISTER_CH > 0) {
-                        [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
-                            if (ci >= tail) break;
-                            acc[k][ci] += read_primal(primal_base + uint(ci)) * weight[k];
+                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                        if (!valid[k]) continue;
+                        uint primal_base = uint(prim[k]) + uint(ch_base);
+                        if (MAX_REGISTER_CH > 0) {
+                            [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
+                                if (ci >= tail) break;
+                                acc[k][ci] += read_primal(primal_base + uint(ci)) * weight[k];
+                            }
+                        }
+                        if (MAX_SMEM_CH > 0) {
+                            [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
+                                if (MAX_REGISTER_CH + si >= tail) break;
+                                ACC_SM(k, si) += read_primal(primal_base + uint(MAX_REGISTER_CH + si)) * weight[k];
+                            }
                         }
                     }
-                    if (MAX_SMEM_CH > 0) {
-                        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
-                            if (MAX_REGISTER_CH + si >= tail) break;
-                            ACC_SM(k, si) += read_primal(primal_base + uint(MAX_REGISTER_CH + si)) * weight[k];
-                        }
-                    }
-                }
 
+                  }
+                }
               }
-              [[unroll]] for (int d = 1; d < NDIM; d++) {
-                  idx_d[d] += (d == 1) ? COMBO_SPLIT1 : 1;
+              [[unroll]] for (int d = 3; d < NDIM; d++) {
+                  idx_d[d]++;
                   if (idx_d[d] < meta.order[d]) break;
-                  idx_d[d] = (d == 1) ? st1 : 0;
+                  idx_d[d] = 0;
               }
             }
 
@@ -1147,7 +1203,10 @@ void main() {
              * order[0] combos, so their factors are evaluated in the outer
              * loop and only dim 0 per inner iteration (4D, order 4: 448
              * factor evaluations per sample instead of 1024). NDIM == 1
-             * folds the outer loop to a single pass. */
+             * folds the outer loop to a single pass. The forward's four
+             * levels are not used here: extra loop levels cost the 1D
+             * adjoint, and other shapes tripped the NVIDIA grouped-scatter
+             * fault (TUNING §1.11, §2.5). */
             int n_outer = (NDIM == 1) ? 1
                         : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
             int idx_d[NDIM];
@@ -1242,7 +1301,10 @@ void main() {
              * order[0] combos, so their factors are evaluated in the outer
              * loop and only dim 0 per inner iteration (4D, order 4: 448
              * factor evaluations per sample instead of 1024). NDIM == 1
-             * folds the outer loop to a single pass. */
+             * folds the outer loop to a single pass. The forward's four
+             * levels are not used here: extra loop levels cost the 1D
+             * adjoint, and other shapes tripped the NVIDIA grouped-scatter
+             * fault (TUNING §1.11, §2.5). */
             int n_outer = (NDIM == 1) ? 1
                         : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
             int idx_d[NDIM];
