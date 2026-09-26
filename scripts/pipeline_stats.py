@@ -38,7 +38,8 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     ca = 1 if adjoint and n_channels <= 256 else 0
     return (ndim, mcc, knobs.tile_k_value(ndim),
             wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), 1, reg, ca, 1, 1, degp1,
-            (1 << ndim) - 1, int(adjoint), 0)
+            (1 << ndim) - 1, int(adjoint), 0,
+            knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg))
 
 
 def main():

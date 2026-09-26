@@ -208,12 +208,31 @@ class Randomized(unittest.TestCase):
                 want = expected(coefs, strides, tables, x, primal, dual, adjoint)
                 self.assertLess(rel_err(out.numpy(), want), TOL)
 
+    def test_wide_forward_rows(self):
+        """Forward at 16-40 channels (a staged, coalesced write-back on GPUs):
+        NaN rows keep their dual (accumulate) or become zero (overwrite), a
+        partial last chunk of rows, a channel tail."""
+        for ndim, n_channels in ((1, 16), (1, 40), (2, 17), (3, 33)):
+            coefs, strides, tables, x, primal, dual = random_problem(
+                self.rng, [9, 7, 5][:ndim], 4, 2999, n_channels)
+            x[self.rng.choice(len(x), 60, replace=False), 0] = np.nan
+            tpb = upload_tpb(self.dev, coefs, strides, tables)
+            X, P = self.dev.tensor(x), self.dev.tensor(primal)
+            for accumulate in (True, False):
+                with self.subTest(ndim=ndim, n_channels=n_channels, accumulate=accumulate):
+                    D = self.dev.tensor(dual)
+                    gsvk.apply(tpb, X, P, D, accumulate=accumulate)
+                    want = expected(coefs, strides, tables, x, primal, dual, False)
+                    if accumulate:
+                        want = want + dual
+                    self.assertLess(rel_err(D.numpy(), want), TOL)
+
     def test_ndim_sweep(self):
         for ndim, order in ((1, 4), (2, 4), (3, 4), (4, 4), (2, 2), (3, 3), (1, 6)):
             self.check([9, 7, 5, 4][:ndim], order, 3001, 4)
 
     def test_channel_tiers(self):
-        # Straddles the MAX_CACHED_CH tiers (4 / 16 / 64) and tail chunks.
+        # Straddles the channel tiers (4 / 8 / 16 on GPUs) and tail chunks.
         for nch in (1, 3, 4, 5, 16, 17, 64, 70, 300):
             self.check([8, 6], 3, 1500, nch)
 

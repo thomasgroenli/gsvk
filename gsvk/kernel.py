@@ -58,7 +58,7 @@ INT32_MAX = 0x7FFFFFFF
 #: kernel_apply_tuned spec-constant ids 0..12, in the order of Kernel.last_apply_spec.
 APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
                      'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1',
-                     'identity_mask', 'adjoint', 'overwrite')
+                     'identity_mask', 'adjoint', 'overwrite', 'coalesce_dual')
 
 # Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
@@ -661,18 +661,21 @@ class Kernel:
         needs 120 KiB), and the driver then fails or hangs instead of
         refusing the pipeline."""
         _, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch = spec[:6]
+        coalesce = spec[13] if len(spec) > 13 else 0
         if wg_size > min(self.max_wg_invocations, self.max_wg_size_x):
             raise InvalidError(f'apply: WG_SIZE={wg_size} exceeds the device limit '
                                f'{min(self.max_wg_invocations, self.max_wg_size_x)}')
         smem_ch = max_cached_ch - max_register_ch
         acc_floats = tile_k * smem_ch * wg_size if smem_ch > 0 else 1
-        need = 4 * (smem_floats + acc_floats)
+        stage_floats = tile_k * wg_size * (max_cached_ch + 1) if coalesce and smem_ch <= 0 else 1
+        need = 4 * (smem_floats + acc_floats + stage_floats)
         if need > self.max_smem_bytes:
             raise InvalidError(
                 f'apply: variant needs {need} bytes of shared memory, device has '
                 f'{self.max_smem_bytes} (TILE_K={tile_k}, WG_SIZE={wg_size}, '
                 f'MAX_CACHED_CH={max_cached_ch}, MAX_REGISTER_CH={max_register_ch}, '
-                f'SMEM_FLOATS={smem_floats}); lower the GS_VK_TUNED_* overrides')
+                f'SMEM_FLOATS={smem_floats}, COALESCE_DUAL={coalesce}); '
+                f'lower the GS_VK_TUNED_* overrides')
 
     def _check_groups(self, groups: int, op: str) -> int:
         if groups > self.max_group_x:
@@ -870,9 +873,11 @@ class Kernel:
         # and read-only, so the mask cannot go stale) skip the table load.
         identity_mask = sum(1 << d for d, b in enumerate(tpb) if b.table.identity)
 
+        coalesce = knobs.coalesce_dual(n_channels, ndim, adjoint, max_cached_ch,
+                                       max_register_ch, self.dev.type == 'cpu')
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
                 cluster_add, spec_table_period, spec_stride, spec_degp1, identity_mask,
-                int(bool(adjoint)), int(not accumulate and not adjoint))
+                int(bool(adjoint)), int(not accumulate and not adjoint), coalesce)
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)

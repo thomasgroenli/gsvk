@@ -47,7 +47,8 @@ class Knobs(unittest.TestCase):
                     {'GS_VK_TUNED_MAX_REGISTER_CH': '0'}, {'GS_VK_TUNED_MAX_WGS': '3'},
                     {'GS_VK_TUNED_SMEM_CAP': '4096'}, {'GS_VK_TUNED_CA_MAX_NCH': '100000'},
                     {'GS_VK_TUNED_CA_MAX_NCH': '0'}, {'GS_VK_TUNED_CA_MIN_SPC': '0'},
-                    {'GS_VK_TUNED_GROUP_REDUCE': '0', 'GS_VK_TUNED_CA_MIN_SPC': '0'}):
+                    {'GS_VK_TUNED_GROUP_REDUCE': '0', 'GS_VK_TUNED_CA_MIN_SPC': '0'},
+                    {'GS_VK_TUNED_COALESCE_DUAL': '1'}, {'GS_VK_TUNED_COALESCE_DUAL': '0'}):
             with self.subTest(env=env), self.knob_env(env):
                 self.probe()
 

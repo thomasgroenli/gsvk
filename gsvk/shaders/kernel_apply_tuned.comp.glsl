@@ -155,6 +155,11 @@ layout(constant_id = 11) const int IS_ADJOINT = 0;
  * zero instead of loading dual, and every in-range row is written back,
  * NaN-skipped ones as zero, so the output needs no separate fill. */
 layout(constant_id = 12) const int OVERWRITE = 0;
+/* COALESCE_DUAL (forward, register-only channel tiers): write each chunk's
+ * results back through a padded shared tile, so a warp stores whole rows
+ * instead of one strided row per lane. Loads stay per lane (staging them
+ * measured slower in both directions). */
+layout(constant_id = 13) const int COALESCE_DUAL = 0;
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -201,6 +206,19 @@ const int DV_N = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;
  * (three samples in one subgroup, the leader's first sample in slot 1) and
  * scattered a sample to another cell; as bitmasks the same code is exact. */
 #define MBIT(M, K) ((((M) >> uint(K)) & 1u) != 0u)
+
+/* Staging tile for COALESCE_DUAL: row r = sample chunk_base + r, i.e.
+ * (k, tid) = (r / WG_SIZE, r % WG_SIZE). Rows are MAX_CACHED_CH + 1 wide:
+ * the odd stride spreads a lane's own-row writes over the banks, and the
+ * pad word flags a row the store writes back. Built from base spec
+ * constants only: glslang emits a spec-constant boolean derived from
+ * another derived one out of order. */
+const bool COAL_ST = COALESCE_DUAL != 0 && MAX_SMEM_CH == 0 && IS_ADJOINT == 0;
+const int STAGE_ROW  = MAX_CACHED_CH + 1;
+const int STAGE_SIZE = (COALESCE_DUAL != 0 && MAX_SMEM_CH == 0 && IS_ADJOINT == 0)
+                     ? TILE_K * int(WG_SIZE) * STAGE_ROW : 1;
+shared float stage[STAGE_SIZE];
+#define STAGE(K, C) stage[(uint(K) * WG_SIZE + gl_LocalInvocationID.x) * uint(STAGE_ROW) + uint(C)]
 
 /* Meta block ships as a std430 uniform buffer at set=0, binding=5.
  * v9 Phase 4: dropped `_unused_ndim` (NDIM was always a spec const)
@@ -535,6 +553,22 @@ void lane_add(uint idx, float val, bool lane_active) {
 #endif
 }
 
+/* Cooperative store of the staging tile's flagged rows, `nch` channels
+ * from ch_base: consecutive invocations take consecutive (row, channel)
+ * pairs. Called in workgroup-uniform control flow; the barriers order it
+ * against every invocation's own-row writes and the tile's next use. */
+void stage_store(uint chunk_base, int ch_base, int nch) {
+    barrier();
+    const uint total = uint(TILE_K) * WG_SIZE * uint(MAX_CACHED_CH);
+    for (uint e = gl_LocalInvocationID.x; e < total; e += WG_SIZE) {
+        uint row = e / uint(MAX_CACHED_CH), c = e - row * uint(MAX_CACHED_CH);
+        uint sn = chunk_base + row;
+        if (int(c) < nch && stage[row * uint(STAGE_ROW) + uint(MAX_CACHED_CH)] != 0.0)
+            dual[sn * uint(meta.n_channels) + uint(ch_base) + c] = stage[row * uint(STAGE_ROW) + c];
+    }
+    barrier();
+}
+
 /* Channel-row register cache. Sized `acc[TILE_K][MAX_CACHED_CH]` for
  * forward, `dv[TILE_K][MAX_CACHED_CH]` for adjoint — MAX_CACHED_CH is
  * a spec const that bounds per-thread register pressure to a known
@@ -755,6 +789,13 @@ void main() {
               }
             }
 
+            if (COAL_ST) {
+                [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                    [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) STAGE(k, ci) = acc[k][ci];
+                    STAGE(k, MAX_CACHED_CH) = (valid[k] || (OVERWRITE != 0 && in_range[k])) ? 1.0 : 0.0;
+                }
+                stage_store(chunk_base, ch_base, MAX_CACHED_CH);
+            } else
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 if (!(valid[k] || (OVERWRITE != 0 && in_range[k]))) continue;
                 uint dual_base = sn_k[k] * uint(meta.n_channels) + uint(ch_base);
@@ -873,6 +914,13 @@ void main() {
               }
             }
 
+            if (COAL_ST) {
+                [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                    [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) STAGE(k, ci) = acc[k][ci];
+                    STAGE(k, MAX_CACHED_CH) = (valid[k] || (OVERWRITE != 0 && in_range[k])) ? 1.0 : 0.0;
+                }
+                stage_store(chunk_base, ch_base, tail);
+            } else
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 if (!(valid[k] || (OVERWRITE != 0 && in_range[k]))) continue;
                 uint dual_base = sn_k[k] * uint(meta.n_channels);

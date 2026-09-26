@@ -175,6 +175,32 @@ def channel_tier(n_channels: int, ndim: int, cpu: bool = False) -> tuple[int, in
 
 
 @cache
+def _coalesce_env() -> int | None:
+    v = _int_env('GS_VK_TUNED_COALESCE_DUAL')
+    return None if v is None else int(v != 0)
+
+
+COALESCE_MIN_CH = 16
+
+
+def coalesce_dual(n_channels: int, ndim: int, adjoint: bool, max_cached_ch: int,
+                  max_register_ch: int, cpu: bool = False) -> int:
+    """COALESCE_DUAL spec const (13): the forward writes each chunk back
+    through a padded shared tile, a warp storing whole rows. Register-only
+    tiers only. On from COALESCE_MIN_CH channels on GPUs: RTX 3090, 1e6
+    sorted samples, 16 / 32 / 64 ch, 1D -28/-43/-18%, 2D -23/-44/-37%,
+    3D -14/-23/-22%, 4D -3/-6/-5%; +1..4% at 4-8 ch. Off on CPU devices
+    (llvmpipe 5-40% slower in the audit). GS_VK_TUNED_COALESCE_DUAL=0/1
+    overrides. §1.9."""
+    if adjoint or max_register_ch < max_cached_ch:
+        return 0
+    env = _coalesce_env()
+    if env is not None:
+        return env
+    return int(not cpu and n_channels >= COALESCE_MIN_CH)
+
+
+@cache
 def _cluster_add_threshold() -> int | None:
     v = _int_env('GS_VK_TUNED_CA_MAX_NCH')
     return None if v is None else max(0, v)

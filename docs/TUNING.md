@@ -349,6 +349,33 @@ for the adjoint.
 `GS_VK_TUNED_MAX_CACHED_CH` forces one tier. `GS_VK_TUNED_MAX_REGISTER_CH`
 sets the register part; it defaults to the whole chunk.
 
+**Coalesced write-back (`COALESCE_DUAL`, spec constant 13).** Each lane
+owns one sample row, so a warp's forward write-back touches 32 rows spaced
+`n_channels` floats apart. With `COALESCE_DUAL = 1` the forward writes its
+accumulators into a padded shared tile instead: `TILE_K × WG` rows of
+`MAX_CACHED_CH + 1` floats, where the pad word flags rows to write.
+After a barrier the workgroup stores the tile cooperatively, with
+consecutive invocations on consecutive (row, channel) pairs.
+
+It is on for register-only tiers from 16 channels on GPUs
+(`knobs.coalesce_dual`). Staging the loads as well, forward or adjoint,
+measured slower everywhere (the adjoint up to +39%), so only the store is
+staged.
+
+RTX 3090, 1e6 sorted samples, forward, GPU minimum against the per-lane
+store:
+
+| n_ch | 1D | 2D | 3D | 4D |
+|---:|---:|---:|---:|---:|
+| 4 | +4% | +4% | +1% | +1% |
+| 8 | −2% | 0% | +3% | +3% |
+| 16 | −28% | −23% | −14% | −3% |
+| 32 | −43% | −44% | −23% | −6% |
+| 64 | −18% | −37% | −22% | −5% |
+
+It is off on CPU devices: llvmpipe was 5–40% slower in the audit's
+prototype. `GS_VK_TUNED_COALESCE_DUAL=0/1` overrides.
+
 ### 1.10 Adjoint layout: sort-only
 
 The adjoint apply has a single permutation: sort, produced by the
@@ -843,6 +870,7 @@ code changes.
 | `GS_VK_TUNED_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |
 | `GS_VK_TUNED_MAX_CACHED_CH` | tiered by `knobs.channel_tier`: 4 for ≤ 4 channels, else 8 (GPU, ndim ≤ 2 or ≤ 8 channels) or 16 | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
 | `GS_VK_TUNED_MAX_REGISTER_CH` | `MAX_CACHED_CH` (register-only) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
+| `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
 | `GS_VK_TUNED_CA_MIN_SPC` | 48 / 32 / 16 (1D / 2D / ≥3D) with the grouped module, 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
 | `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
