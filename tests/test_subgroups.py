@@ -148,6 +148,33 @@ class GroupedAdjoint(unittest.TestCase):
         k = self.check({'GS_VK_TUNED_GROUP_REDUCE': '0'})
         self.assertFalse(k.apply_slot.name.endswith('_grp'), k.apply_slot.name)
 
+    def test_boundary_group_across_slots(self):
+        """Three cells in one subgroup: the leader's only sample in slot 1, a
+        slot-0 sample on a higher lane. NVIDIA 595.91 once classified this as
+        two cells (a stale bool inB[0]) and moved the slot-0 sample."""
+        rng = np.random.default_rng(3)
+        ext, order, nch = 30, 4, 7
+        coefs = [rng.standard_normal((ext, order, order)).astype(np.float32)]
+        tables = [np.arange(order, dtype=np.int32)[None]]
+        for wg in ('96', '64', '128', '48'):
+            env = {**FORCE_CA, 'GS_VK_TUNED_WG_SIZE': wg, 'GS_VK_TUNED_TILE_K': '2'}
+            with self.subTest(wg=wg), knob_env(self.dev, env):
+                lanes = gsvk.kernel.kernel_for(self.dev).subgroup_size
+                w = int(wg)
+                if lanes < 4 or lanes > w:
+                    continue
+                x = np.full((2 * w, 1), np.nan, np.float32)
+                x[w + lanes - 3] = -55.19   # leader: slot 1, cell -56
+                x[w + lanes - 2] = -54.79   # slot 1, cell -55
+                x[lanes - 1] = -57.45       # slot 0, highest lane, cell -58
+                dual = rng.standard_normal((2 * w, nch)).astype(np.float32)
+                primal = np.zeros((ext, nch), np.float32)
+                tpb = upload_tpb(self.dev, coefs, [1], tables)
+                p = self.dev.zeros(primal.shape)
+                gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
+                want = expected(coefs, [1], tables, x, primal, dual, True)
+                self.assertLess(rel_err(p.numpy(), want), TOL)
+
     def test_knob_grid(self):
         """Both modules across non-default workgroup, TILE_K and tier shapes."""
         cases = [CASES[i] for i in (2, 4, 7, 9, 10)]

@@ -196,6 +196,11 @@ shared float acc_smem[ACC_SMEM_SIZE];
 #define ACC_SM(K, SI) acc_smem[(K) * MAX_SMEM_CH * int(WG_SIZE) + (SI) * int(WG_SIZE) + int(tid)]
 /* Register-tier width of the per-thread dv cache (1 when the tier is empty). */
 const int DV_N = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;
+/* Bit K of mask M. Group membership (inA / inB) is a bitmask rather than
+ * bool[TILE_K]: NVIDIA 595.91 has read a stale inB[0] in the two-cell test
+ * (three samples in one subgroup, the leader's first sample in slot 1) and
+ * scattered a sample to another cell; as bitmasks the same code is exact. */
+#define MBIT(M, K) ((((M) >> uint(K)) & 1u) != 0u)
 
 /* Meta block ships as a std430 uniform buffer at set=0, binding=5.
  * v9 Phase 4: dropped `_unused_ndim` (NDIM was always a spec const)
@@ -454,14 +459,14 @@ void group_add(uint ia, float va, uint ib, float vb, bool two, uint lead_a, uint
  * ch_base (MAX_CACHED_CH in a full chunk, the tail otherwise). Every
  * argument that steers control flow is subgroup-uniform. */
 void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[TILE_K],
-                   int prim[TILE_K], bool inA[TILE_K], bool inB[TILE_K], bool two,
+                   int prim[TILE_K], uint inA, uint inB, bool two,
                    uint lead_a, uint lead_b, bool sg_full) {
     const uint tid = gl_LocalInvocationID.x;  /* ACC_SM */
     uint S = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
     uint pa = 0u, pb = 0u;
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
-        if (inA[k]) pa = uint(prim[k]);
-        if (inB[k]) pb = uint(prim[k]);
+        if (MBIT(inA, k)) pa = uint(prim[k]);
+        if (MBIT(inB, k)) pb = uint(prim[k]);
     }
     pa = subgroupShuffle(pa, lead_a) + ch_base;
     if (two) pb = subgroupShuffle(pb, lead_b) + ch_base;
@@ -473,7 +478,7 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
         [[unroll]] for (int c = 0; c < 4; c++) {
             a[c] = 0.0;
             [[unroll]] for (int k = 0; k < TILE_K; k++)
-                if (inA[k]) a[c] += dv[k][4 * q + c] * weight[k];
+                if (MBIT(inA, k)) a[c] += dv[k][4 * q + c] * weight[k];
         }
         uint slot;
         if (two) {
@@ -481,7 +486,7 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
             [[unroll]] for (int c = 0; c < 4; c++) {
                 b[c] = 0.0;
                 [[unroll]] for (int k = 0; k < TILE_K; k++)
-                    if (inB[k]) b[c] += dv[k][4 * q + c] * weight[k];
+                    if (MBIT(inB, k)) b[c] += dv[k][4 * q + c] * weight[k];
             }
             float t = tree8(a, b, slot);
             if ((lane & ((S >> 3) - 1u)) == 0u)
@@ -498,8 +503,8 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
             float va = 0.0, vb = 0.0;
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 float v = dv[k][ci] * weight[k];
-                if (inA[k]) va += v;
-                if (inB[k]) vb += v;
+                if (MBIT(inA, k)) va += v;
+                if (MBIT(inB, k)) vb += v;
             }
             group_add(pa + uint(ci), va, pb + uint(ci), vb, two, lead_a, lead_b);
         }
@@ -510,8 +515,8 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
             float va = 0.0, vb = 0.0;
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 float v = ACC_SM(k, si) * weight[k];
-                if (inA[k]) va += v;
-                if (inB[k]) vb += v;
+                if (MBIT(inA, k)) va += v;
+                if (MBIT(inB, k)) vb += v;
             }
             uint c = uint(MAX_REGISTER_CH + si);
             group_add(pa + c, va, pb + c, vb, two, lead_a, lead_b);
@@ -913,8 +918,8 @@ void main() {
          * for every combo. */
         int  grp    = GRP_MIXED;
         uint lead_a = 0u, lead_b = 0u;
-        bool inA[TILE_K], inB[TILE_K];
-        [[unroll]] for (int k = 0; k < TILE_K; k++) { inA[k] = valid[k]; inB[k] = false; }
+        uint inA = 0u, inB = 0u;
+        [[unroll]] for (int k = 0; k < TILE_K; k++) if (valid[k]) inA |= 1u << uint(k);
         if (CLUSTER_ADD != 0) {
             bool any_valid = false;
             [[unroll]] for (int k = 0; k < TILE_K; k++) any_valid = any_valid || valid[k];
@@ -939,18 +944,18 @@ void main() {
                         int ixl = 0;
                         [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kf) ixl = ix_int[k][d];
                         int ixa = subgroupShuffle(ixl, lead_a);
-                        [[unroll]] for (int k = 0; k < TILE_K; k++) if (ix_int[k][d] != ixa) inA[k] = false;
+                        [[unroll]] for (int k = 0; k < TILE_K; k++) if (ix_int[k][d] != ixa) inA &= ~(1u << uint(k));
                     }
                     bool any_b = false;
                     [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                        inB[k] = valid[k] && !inA[k];
-                        any_b = any_b || inB[k];
+                        if (valid[k] && !MBIT(inA, k)) inB |= 1u << uint(k);
+                        any_b = any_b || MBIT(inB, k);
                     }
                     bool two = true;
                     [[unroll]] for (int d = 0; d < NDIM; d++) {
                         int mn = 0x7fffffff, mx = -0x7fffffff - 1;
                         [[unroll]] for (int k = 0; k < TILE_K; k++)
-                            if (inB[k]) { mn = min(mn, ix_int[k][d]); mx = max(mx, ix_int[k][d]); }
+                            if (MBIT(inB, k)) { mn = min(mn, ix_int[k][d]); mx = max(mx, ix_int[k][d]); }
                         bool eq = subgroupMin(mn) == subgroupMax(mx);
                         two = two && eq;
                     }

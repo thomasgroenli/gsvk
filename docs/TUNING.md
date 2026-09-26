@@ -503,6 +503,25 @@ exact in 2,160 fuzz cases, and TILE_K = 1 up to WG 1024 in 1,080.
 Skipped samples (NaN rows, the buffer tail) now also carry defined values
 everywhere, because undefined ones changed results between identical calls.
 
+The fault also reached a default shape: TILE_K 2, WG 96, with an unrelated
+shared array added to the adjoint pipeline. It was minimised to three
+samples in one subgroup, a well-defined input:
+- the leader's only sample is in slot 1, at cell −56;
+- a second slot-1 sample is at cell −55;
+- a slot-0 sample on a higher lane is at cell −58.
+
+NVIDIA classified that group as two cells and moved the slot-0 sample to
+the −55 cell. The group-membership flags `inA` / `inB` had been
+`bool[TILE_K]` arrays, and the two-cell test read a stale `inB[0]`. The
+same input is exact on llvmpipe at 4, 8 and 16 lanes.
+
+Held as bitmasks, the grouped module was exact over TILE_K 2–3 × WG
+96–256 (540 fuzz cases; 5 failures with bool arrays). The bitmask tests
+cost 1.7–6% on the grouped adjoint.
+`tests/test_subgroups.py::test_boundary_group_across_slots` keeps the
+pattern. Full bitmasks, including `valid` / `in_range`, made the plain
+module worse, so those stay `bool` arrays, and the tile guard stays.
+
 **CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on when
 the average number of samples per primal cell reaches
 `CA_MIN_SAMPLES_PER_CELL` (`knobs.py`), with `n_channels ≤ 256`. The
