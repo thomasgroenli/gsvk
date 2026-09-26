@@ -28,6 +28,11 @@ class DeviceMismatchError(GsError, ValueError):
     """NTM_ERR_DEVICE_MISMATCH — tensors live on different devices."""
 
 
+class UnsupportedError(GsError, NotImplementedError):
+    """The device lacks a feature an operation needs (e.g. push descriptors
+    for encode / histogram / permute); gsvk.reference has host fallbacks."""
+
+
 class VulkanError(GsError, RuntimeError):
     """A Vulkan call returned something other than VK_SUCCESS."""
 

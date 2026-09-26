@@ -13,8 +13,9 @@
 
 from .basis import Axis, Basis1D, bucket_count, identity_table, upload_axis, upload_basis
 from .device import Device, Tensor, device, devices, shutdown
+from . import reference
 from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, ShapeError,
-                     VulkanError)
+                     UnsupportedError, VulkanError)
 from .kernel import apply, encode, flush, histogram, permute, release, wait_idle
 from .sortplan import SortPlan, sort_plan
 from .validate import MAX_NDIM
@@ -27,5 +28,5 @@ __all__ = [
     'identity_table', 'permute', 'release', 'shutdown', 'SortPlan', 'sort_plan',
     'upload_axis', 'upload_basis', 'wait_idle',
     'DeviceMismatchError', 'GsError', 'InvalidError', 'NdimError', 'ShapeError',
-    'VulkanError', 'MAX_NDIM',
+    'UnsupportedError', 'VulkanError', 'MAX_NDIM', 'reference',
 ]

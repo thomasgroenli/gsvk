@@ -84,7 +84,7 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
             self.probe()
             axes = [gsvk.upload_axis(self.dev, np.arange(5, dtype=np.float32))]
-            with self.assertRaises(NotImplementedError):
+            with self.assertRaises(gsvk.UnsupportedError):
                 gsvk.encode(axes, self.dev.zeros((3, 1)), self.dev.zeros((3, 1)))
 
     def test_async(self):

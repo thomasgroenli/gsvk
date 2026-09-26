@@ -409,6 +409,7 @@ class Device:
         #: cached validations recheck liveness only after it changes.
         self.free_epoch = 0
         self.kernel = None  # set lazily by gsvk.kernel
+        self._identity_tables: dict[int, 'Tensor'] = {}   # order -> shared LOOKBACK table
         # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
         # every tensor its own allocation, as before). Ranges return to it
         # when the graveyard reaps a tensor.
@@ -1110,6 +1111,7 @@ class Device:
             if self.kernel is not None:
                 self.kernel.release()
                 self.kernel = None
+            self._identity_tables.clear()
             for t in list(self._tensors):
                 t.free()
             with self._gy_lock:  # including allocations a finalizer is retiring elsewhere

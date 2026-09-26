@@ -103,6 +103,23 @@ class Tensors(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('ok', r.stdout)
 
+    def test_identity_tables_close_with_the_device(self):
+        """The shared tables live on their device (fresh process: closes it)."""
+        r = run_isolated('''
+            import gsvk
+            from tests.common import device_under_test
+            dev = device_under_test()
+            t = gsvk.identity_table(dev, 4)
+            assert gsvk.identity_table(dev, 4) is t
+            dev.close()
+            assert not dev._identity_tables
+            dev2 = gsvk.device(dev.index)
+            assert gsvk.identity_table(dev2, 4) is not t
+            print('ok')
+        ''', {})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('ok', r.stdout)
+
     def test_identity_table_is_read_only(self):
         t = gsvk.identity_table(self.dev, 4)
         self.assertTrue(t.identity)

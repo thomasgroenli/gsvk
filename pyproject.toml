@@ -12,7 +12,7 @@ authors = [{ name = "Thomas Grønli", email = "thomas.gronli@gmail.com" }]
 dependencies = ["volkano>=0.1", "numpy>=1.23"]
 
 [tool.setuptools]
-packages = ["gsvk"]
+packages = ["gsvk", "gsvk.shaders"]
 
 [tool.setuptools.package-data]
 gsvk = ["shaders/*.spv", "shaders/*.glsl"]

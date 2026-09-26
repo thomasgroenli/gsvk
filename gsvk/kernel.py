@@ -40,8 +40,8 @@ from . import knobs
 from ._vk import (UINT64_MAX, check, cstr, device_command, handle_value,
                   instance_command, void_ptr)
 from .basis import bucket_count
-from .device import Device, Tensor
-from .errors import InvalidError
+from .device import Device, Tensor, _devices
+from .errors import InvalidError, UnsupportedError
 from .validate import (MAX_NDIM, validate_apply_inputs, validate_encode_inputs,
                        validate_histogram_inputs, validate_permute_inputs)
 
@@ -1026,7 +1026,7 @@ class Kernel:
     def _require(self, name: str) -> PipelineSlot:
         slot = self.encode_slots.get(name)
         if slot is None:
-            raise NotImplementedError(
+            raise UnsupportedError(
                 f'{name}: needs VK_KHR_push_descriptor on {self.dev.name}; '
                 'use gsvk.reference for a host fallback')
         return slot
@@ -1624,7 +1624,6 @@ def flush(dev: Device | None = None) -> None:
     """Hand deferred submissions to the driver now (every device, or just
     ``dev``). Never needed for correctness: any wait flushes what it waits
     on. Useful before long host-side work, so the GPU is not left idle."""
-    from .device import _devices
     for d in ([dev] if dev is not None else list(_devices.values())):
         if d.closed:
             continue
@@ -1634,7 +1633,6 @@ def flush(dev: Device | None = None) -> None:
 
 def wait_idle(dev: Device | None = None) -> None:
     """Drain in-flight kernel work (every device, or just ``dev``)."""
-    from .device import _devices
     for d in ([dev] if dev is not None else list(_devices.values())):
         if d.closed:
             continue
@@ -1646,7 +1644,6 @@ def wait_idle(dev: Device | None = None) -> None:
 
 def release(dev: Device | None = None) -> None:
     """Free the kernel caches (pipelines, rings, pools); rebuilt on next use."""
-    from .device import _devices
     for d in ([dev] if dev is not None else list(_devices.values())):
         if d.closed:
             continue

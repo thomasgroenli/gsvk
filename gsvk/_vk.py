@@ -51,11 +51,6 @@ def ptr_to(array, elem_type, index: int = 0):
                        Pointer[elem_type])
 
 
-def array_of(elem_type, items):
-    items = list(items)
-    return (elem_type * len(items))(*items)
-
-
 def string_array(names):
     """``const char * const *`` for a list of bytes; returns (array, keepalive)."""
     bufs = [ctypes.create_string_buffer(n) for n in names]

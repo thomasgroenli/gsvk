@@ -57,18 +57,17 @@ class Basis1D:
         return self.coefficients.shape[2]
 
 
-_identity_tables: dict[tuple[int, int], Tensor] = {}
-
-
 def identity_table(device: Device, order: int) -> Tensor:
     """The shared ``(1, order)`` LOOKBACK table ``[0..order-1]`` on ``device``.
 
-    One tensor per ``(device, order)``, aliased by every basis that asks.
+    One tensor per ``(device, order)``, aliased by every basis that asks and
+    kept by the device until it closes. It is read-only; to release a basis
+    early, free its ``coefficients``, not its table.
     """
-    key = (id(device), order)
-    t = _identity_tables.get(key)
-    if t is None or t.device is not device or not t._finalizer.alive:
-        t = _identity_tables[key] = device.tensor(np.arange(order, dtype=np.int32)[None, :])
+    tables = device._identity_tables
+    t = tables.get(order)
+    if t is None or not t._finalizer.alive:
+        t = tables[order] = device.tensor(np.arange(order, dtype=np.int32)[None, :])
         # Shared by every basis that asks, and the apply kernel skips the
         # table load for it (identity mask), so its contents are fixed.
         t.identity = True
