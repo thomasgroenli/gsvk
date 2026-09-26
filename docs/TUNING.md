@@ -55,6 +55,17 @@ re-sweep on new hardware.
 
 `wg_size_value(ndim)` returns **64 uniformly across ndim** on Ampere.
 
+**gsvk:** `wg_size_value(ndim, adjoint, register_only)` picks 96 for
+register-only channel tiers in the adjoint and in 1D forward, and 64
+otherwise. Tiers with a shared-memory accumulator also stay at 64, since
+that accumulator grows with the workgroup.
+
+The sweep behind it: RTX 3090, 500k sorted samples, 4 channels, WG 32–256,
+with the directions in separate pipelines (§2.4). Against WG 64, the
+adjoint at 96 was 20% faster in 1D and 11–12% faster in 3D/4D; 1D forward
+was 4% faster. At WG 96 the adjoint pipelines spill 4–7 KB to shared
+memory and still measured faster.
+
 Override via `GS_VK_TUNED_WG_SIZE`.
 
 History: an earlier version returned 512 for ndim=2 (measured ~4% faster
@@ -87,7 +98,8 @@ Caveats:
 
 ### 1.3 `SMEM_FLOATS` — LDS cache for kv + coefs
 
-**Disabled by default.** `smem_floats_for_call(...)` returns 0 unless
+**Disabled by default.** `smem_floats_for_call(...)` returns 1 (the
+shader's "cache disabled" size; 0 would be a zero-length array) unless
 `GS_VK_TUNED_SMEM_CAP` is set to a non-zero tier ∈ {1024, 2048, 4096,
 8192}.
 
@@ -149,6 +161,20 @@ blocking wait. Picked so:
 `vkWaitSemaphores(timeout=0)` is a driver-side query on NVIDIA Linux
 (~0.1–0.2 µs per poll), so the spin itself is cheap.
 
+**gsvk:** a poll from Python costs about 2 µs and holds the GIL between
+polls, so gsvk first probes whether a short timed `vkWaitSemaphores`
+returns on time, which means the driver spins inside the call (NVIDIA
+does for timeouts up to about 500 µs).
+
+- Where it does, a wait is one timed call with the GIL released:
+  - 500 µs of in-driver spin by default;
+  - a wait expected (from recent waits) to run much longer sleeps first,
+    until shortly before its expected end.
+- Elsewhere, including CPU devices, gsvk polls from Python for up to
+  64 µs.
+
+`GS_VK_TUNED_SPIN_US` and `GS_VK_TUNED_WAIT_MODE` override (§5).
+
 ### 1.6 Pipeline variant cache — growing array
 
 Each `pipeline_slot` owns a heap-allocated array of `(ndim, n_channels,
@@ -163,14 +189,19 @@ eviction: a cache miss costs `vkCreateComputePipelines` (1–10 ms of
 SPIR-V → SASS), which dwarfs the few KB of host memory the array would
 ever grow to even in pathological sweeps.
 
+**gsvk:** a dict per PipelineSlot keyed by the full spec-constant tuple
+(16 fields for apply, see `gsvk._abi.APPLY_SPEC_FIELDS`), with the same
+no-eviction policy.
+
 ### 1.7 `MAX_NDIM = 16` (= `NTM_MAX_NDIM`)
 
 Per-call `ndim` ceiling, matched to the NTM-wide tensor cap. Sizes the
-per-dim arrays in both meta UBOs: apply meta is `8 + 7 × MAX_NDIM`
-int32 = 480 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes.
+per-dim arrays in both meta UBOs: apply meta is `4 + 9 × MAX_NDIM`
+int32 = 592 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes
+(gsvk; `gsvk/_abi.py`, checked against the SPIR-V by tests/test_abi.py).
 
 **Both metas ride std430 UBOs** — apply at set=0, binding=5; encode at
-set=0, binding=3. One persistently-mapped buffer per ring slot,
+set=0, binding=4. One persistently-mapped buffer per ring slot,
 refreshed via memcpy before each dispatch. std430 on a UBO needs the
 Vulkan 1.2 core `uniformBufferStandardLayout` feature (enabled by the
 platform at `vkCreateDevice`) plus the GLSL `GL_EXT_scalar_block_layout`
@@ -499,8 +530,9 @@ At order=2 nc=4: 7.9× speedup. At order=6 nc=4: 9.3×. The mechanism
 (same-cell saturation) depends only on the per-cell footprint
 determined by n_channels, not on order or ndim.
 
-**Default:** `cluster_add_for_channels` enables CLUSTER_ADD = 1 for
-`n_channels ≤ 256`. The crossover sits at ~384 (tied within noise);
+**Default (C kernel):** `cluster_add_for_channels` enables CLUSTER_ADD = 1 for
+`n_channels ≤ 256`. gsvk also requires enough samples per primal cell
+(`knobs.cluster_add_default`; the thresholds are below). The crossover sits at ~384 (tied within noise);
 256 is the conservative threshold that captures every measured ≥1.4×
 win without crossing the noisy region.
 
@@ -786,7 +818,26 @@ Implementation gotchas (see §3.2): vec4 typing is via inline construction,
 not buffer-block aliasing; all spec-const branching uses literal arithmetic
 inside `if` / loop-bound expressions, never `const bool` at module scope.
 
-### 2.4 IS_ADJOINT spec-const split — neutral
+### 2.4 IS_ADJOINT spec-const split — neutral in the C kernel, a win in gsvk
+
+**gsvk:** after the forward rework (two-level combo loop, unrolled Horner),
+the split paid off. One pipeline per direction lets each be compiled for
+its own register demand: at WG 64 every 4-channel variant compiles without
+spills (1D forward 47 registers instead of 61). It also lets each
+direction pick its own workgroup size (§1.2).
+
+RTX 3090, 200k samples, 4 channels, GPU minimum, against the combined
+pipeline:
+
+| Direction | ndim | Combined | Split |
+|---|---|---:|---:|
+| Forward | 1D | 10.8 µs | 9.9 µs |
+| Forward | 2D | 27.7 µs | 24.4 µs |
+| Adjoint | 1D | 44.4 µs | 37.3 µs |
+| Adjoint | 2D | 239–250 µs | 215 µs |
+| Adjoint | 3D | 978–990 µs | 945–960 µs |
+
+The C-kernel measurement follows.
 
 Tried splitting fwd / adj into separate pipelines via an `IS_ADJOINT`
 spec const. Theory: even with a uniform `if (meta.adjoint == 0) {...}`,
@@ -819,6 +870,12 @@ no wall-clock win → bottleneck isn't occupancy.
 ## 3. Driver / SPIR-V quirks
 
 ### 3.1 NVIDIA Windows WDDM workarounds
+
+**Owner's note (gsvk).** The DEVICE_LOST episodes below came from a
+failing card, not from the driver patterns they were attributed to. gsvk
+does not treat these workarounds as constraints. Where one cost
+performance, it was dropped: gsvk is asynchronous by default (§5 ASYNC),
+and a timed wait replaces the busy-poll. The history stays for reference.
 
 These workarounds are **required** to avoid silent `DEVICE_LOST` on
 discrete NVIDIA cards under Windows. Each was confirmed by stress-testing
@@ -925,7 +982,8 @@ down.
 
 ### 3.3 NVIDIA Linux driver version for `VK_KHR_performance_query`
 
-The extension is not exposed by NVIDIA Linux drivers below ~565. Driver
+The extension is not exposed by NVIDIA Linux drivers below ~565, and
+driver 595.91 (RTX 3090 / A6000, Linux) does not expose it either. Driver
 550 exposes 218 extensions on RTX 3090, **none** containing "performance"
 or "profile" in the name. The kernel's `probe_performance_query` returns
 0 in that case and the perf-query path is a no-op (zero overhead). On
@@ -985,8 +1043,9 @@ code changes.
 
 | GPU | Arch | Driver | OS | Status |
 |---|---|---|---|---|
-| RTX A6000 | Ampere GA102 | NVIDIA 550 | Linux | confirmed working; primary tuning target |
-| RTX 3090 | Ampere GA102 | NVIDIA 550 | Linux | confirmed working |
+| RTX A6000 | Ampere GA102 | NVIDIA 550, 595.91 | Linux | confirmed working; primary tuning target |
+| RTX 3090 | Ampere GA102 | NVIDIA 550, 595.91 | Linux | confirmed working; gsvk's tuning and fuzzing target |
+| llvmpipe (lavapipe) | CPU, AVX2 | Mesa, LLVM 21.1.8 | Linux | gsvk: full suite, VVL synchronization validation, subgroup widths 4/8/16 |
 | Quadro T2000 Max-Q | Turing | (legacy) | Windows | historical reference for original WDDM workarounds |
 | RTX 4070 Laptop | Ada AD106 | NVIDIA 581.80 | Windows | confirmed working; K-sweep confirms K=1 best for ndim≥3 (same as Ampere), no Ada-specific tuning needed |
 | RTX 4090 / L40S | Ada | — | Linux | not measured; defaults likely fine but unverified |
@@ -997,12 +1056,18 @@ code changes.
 
 ## 7. Open follow-ups
 
-- **IS_ADJOINT split**: re-evaluate with `VK_KHR_performance_query` HW
-  counters once a 565+ driver is available, or on AMD/Intel where the
-  extension is already exposed.
+- **IS_ADJOINT split**: landed in gsvk (§2.4).
 - **WG sweep at n_samples ≥ 1e7**: at that scale 1D fwd transitions from
   launch-overhead bound to compute bound, and WG choice gets real
-  leverage. The current uniform WG=64 was picked at n_samples=1e6.
+  leverage. gsvk's per-direction picks (§1.2) were swept at 5e5–1e6.
+- **Other architectures (gsvk)**: every gsvk default was measured on
+  GA102 only. The WG / TILE_K pickers, channel tiers, coalescing and
+  combo-split thresholds, and CLUSTER_ADD thresholds want a re-sweep on
+  Ada, Hopper, AMD and Intel. An autotuner that sweeps them on the user's
+  device is planned separately.
+- **NVIDIA subgroup-scatter miscompile (gsvk)**: §1.11 describes the fault
+  and its guard. Worth reporting to NVIDIA with the three-sample repro, and
+  re-checking on newer drivers so the guard can be relaxed.
 - **Multi-pass perf-query support**: would require save/restore of
   primal across passes (adj is non-idempotent under multi-submit).
   Currently the kernel only profiles the maximal single-pass counter

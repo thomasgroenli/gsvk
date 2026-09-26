@@ -20,12 +20,11 @@ UINT64_MAX = (1 << 64) - 1
 
 _DESCRIPTIONS = {
     'VK_ERROR_DEVICE_LOST': (
-        'DEVICE_LOST — a prior GPU command exceeded the OS watchdog timeout '
-        'and the driver reset the device; the VkDevice is unrecoverable for '
-        'this process. Re-running may help; reproducible failure means a '
-        'dispatch is genuinely too slow for the watchdog. See TUNING.md §3.1 '
-        'for driver-specific patterns that historically triggered silent '
-        'device loss.'),
+        'DEVICE_LOST — the driver reset the device (a GPU fault, a command '
+        'past the OS watchdog timeout, or failing hardware); the VkDevice is '
+        'unrecoverable for this process. Re-running may help; a reproducible '
+        'failure on healthy hardware means a dispatch is too slow for the '
+        'watchdog, or a driver fault.'),
 }
 
 
