@@ -1072,3 +1072,62 @@ code changes.
   primal across passes (adj is non-idempotent under multi-submit).
   Currently the kernel only profiles the maximal single-pass counter
   subset.
+
+## 8. gsvk after the 2026-09 audit, against the pristine port
+
+Measured on 2026-09-26 with `bench/bench_apply.py` (the pristine tree ran
+the same bench). Setup:
+- 1e6 sorted samples, order 4, min of repeats;
+- NVIDIA 595.91.07;
+- the contention probe showed other tenants' processes resident but idle (≤ 1% SM).
+
+The changes behind the numbers:
+- **Shaders:** the forward rework (two-level combo loop, Horner), the IS_ADJOINT and OVERWRITE splits (§2.4), grouped scatter for the adjoint (§1.11), channel tiers, coalescing, chunk and combo splits (§1.9), and the histogram modes (§1.12).
+- **Host:** lazy async (§5), the recording caches, the tensor pool, and the host fast path.
+
+**GPU time per call, µs** (pristine → final, speed-up):
+
+| | A6000 4 ch | A6000 32 ch | 3090 4 ch | 3090 32 ch |
+|---|---|---|---|---|
+| 1D fwd | 61.9 → 57.1 (1.08×) | 1406 → 534 (2.63×) | 53.6 → 47.7 (1.12×) | 1389 → 552 (2.52×) |
+| 1D adj | 155 → 41.6 (3.72×) | 3746 → 303 (12.4×) | 152 → 39.6 (3.84×) | 3722 → 296 (12.6×) |
+| 2D fwd | 204 → 94.8 (2.15×) | 2765 → 652 (4.24×) | 199 → 91.1 (2.18×) | 2749 → 643 (4.27×) |
+| 2D adj | 647 → 134 (4.82×) | 14270 → 791 (18.0×) | 649 → 131 (4.95×) | 14205 → 780 (18.2×) |
+| 3D fwd | 1008 → 343 (2.94×) | 5531 → 1444 (3.83×) | 986 → 337 (2.93×) | 5490 → 1425 (3.85×) |
+| 3D adj | 2410 → 648 (3.72×) | 30108 → 3446 (8.74×) | 2380 → 640 (3.72×) | 29783 → 3427 (8.69×) |
+| 4D fwd | 5042 → 1430 (3.53×) | 22327 → 5440 (4.10×) | 4925 → 1388 (3.55×) | 22096 → 5328 (4.15×) |
+| 4D adj | 11546 → 2830 (4.08×) | 123262 → 14322 (8.61×) | 11439 → 2618 (4.37×) | 120518 → 14792 (8.15×) |
+
+Two things to note about the GPU-time table:
+- 1D forward at 4 channels is close to launch-bound, so it gains least.
+- The 32-channel adjoint gains most, because the channel-tier cliff (§1.9) is gone.
+
+**Wall time per call on the A6000 at 4 channels, µs**: a loop of calls on one input, drained at the end.
+- **Default** is sync for pristine and async for final; this is what an unconfigured caller sees.
+- **Sync** is `GS_VK_TUNED_ASYNC=0` on the final tree: the latency of one blocking call.
+
+| | pristine sync → final async (default) | pristine sync → final sync | pristine async → final async |
+|---|---|---|---|
+| 1D fwd | 113 → 65.3 (1.73×) | 113 → 76.3 (1.48×) | 80.9 → 65.3 (1.24×) |
+| 1D adj | 225 → 52.6 (4.27×) | 225 → 62.4 (3.60×) | 178 → 52.6 (3.38×) |
+| 2D fwd | 272 → 114 (2.39×) | 272 → 122 (2.22×) | 238 → 114 (2.09×) |
+| 2D adj | 754 → 159 (4.75×) | 754 → 167 (4.51×) | 722 → 159 (4.55×) |
+| 4D fwd | 5505 → 1587 (3.47×) | 5505 → 1579 (3.49×) | 5641 → 1587 (3.56×) |
+| 4D adj | 11760 → 3016 (3.90×) | 11760 → 2916 (4.03×) | 12124 → 3016 (4.02×) |
+
+The 3090 shows the same wall-time pattern.
+
+**Host cost per `apply` call, µs**: from `bench/bench_host.py` on llvmpipe with the submit stubbed out, 256 samples, 4 channels.
+
+| | 1D | 2D | 4D |
+|---|---|---|---|
+| Cache hit, call period 1–2 | 8.2 → 1.5 | 11.4 → 2.7 | 15.5 → 2.8 |
+| Call period 3–5 (pristine re-recorded every call) | 30 → 1.5 | 55 → 2.9 | 69 → 3.0 |
+| Call period 9 (beyond the 8-recording LRU; records every call) | — → 10.0 | — → 12.2 | — → 13.0 |
+| Of which input validation | 2.2 → 0.9 | 3.3 → 1.1 | 5.2 → 1.7 |
+
+The final tree passed the following gates:
+- the unit suite on the A6000, the 3090 and llvmpipe, in both the async and sync modes;
+- VVL synchronization validation on llvmpipe with no messages, in six configurations: default, sync, grouped scatter forced, UMA, pool off, and transfer queue;
+- the seeded stress test at 4 × 1500 ops on both GPUs;
+- an 8-thread correctness run on both GPUs, in both modes.
