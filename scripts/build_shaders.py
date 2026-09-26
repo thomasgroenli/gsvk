@@ -7,8 +7,9 @@ wheel needs no shader compiler. Re-run this after editing any GLSL:
                                                # or next to the running interpreter
     GLSLANG=/path/to/glslangValidator python scripts/build_shaders.py
 
-glslang >= 15.1 reproduces the committed bytes exactly (14.0 does not);
-tests/test_shaders.py checks that the committed .spv match their GLSL.
+glslang 16.5 (conda-forge) reproduces the committed bytes exactly; 15.1
+builds kernel_scan_add differently and 14.0 most modules. tests/test_shaders.py
+checks that the committed .spv match their GLSL.
 
 Variants mirror the CMake `gs_add_shader_variant` calls in the original
 C build: every shader once with no defines, plus the apply shader again

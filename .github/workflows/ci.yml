@@ -1,0 +1,33 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # lavapipe is the only Vulkan device on the runner, so GSVK_TEST_DEVICE=0
+      # is it. tests/test_subgroups.py also runs it at 4/8/16 lanes
+      # (LP_NATIVE_VECTOR_WIDTH 128/256/512) in fresh processes.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      # glslang 16.5 (conda-forge) reproduces the committed .spv byte for byte
+      # (tests/test_shaders.py); Ubuntu's 15.1 builds kernel_scan_add differently.
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: glslang
+          create-args: -c conda-forge glslang=16.5.0
+          init-shell: bash
+      - name: Point the tests at glslang 16.5
+        shell: bash -el {0}
+        run: echo "GLSLANG=$(which glslangValidator)" >> "$GITHUB_ENV"
+      - run: pip install numpy volkano ruff
+      - run: ruff check --select F,E9 .
+      - run: python -m unittest discover tests -v
+        env:
+          LP_NUM_THREADS: '4'

@@ -207,7 +207,7 @@ gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
 gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
 gsvk/shaders/      GLSL sources + committed .spv (plain, _af, _nosg, _grp builds)
-scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator ≥ 15.1 from $GLSLANG or PATH)
+scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG or PATH)
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
 bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)
 bench/bench_host.py        per-call host cost with the GPU stubbed out
@@ -224,6 +224,10 @@ python bench/bench_apply.py --device 0 --ndim 4 --mode sync async   # wall + GPU
 python bench/bench_host.py --device 0                              # host cost only
 ```
 
-Shaders compile with `-V --target-env vulkan1.2`, plus `-DUSE_ATOMIC_FLOAT`
-for `kernel_apply_tuned_af.spv`. glslang must know
-`GL_EXT_shader_atomic_float` (16.x is fine).
+Shaders compile with `-V --target-env vulkan1.2`. The apply shader also
+builds with `-DUSE_ATOMIC_FLOAT` (`_af`), `-DNO_SUBGROUP` (`_nosg`) and
+`-DSG_GROUP` (`_grp`), and in their combinations; `scripts/build_shaders.py`
+lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
+committed SPIR-V byte for byte, which `tests/test_shaders.py` checks; 15.1
+builds `kernel_scan_add` differently. CI (`.github/workflows/ci.yml`) runs
+ruff and the suite on lavapipe with Python 3.10 and 3.14.

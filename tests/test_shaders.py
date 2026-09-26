@@ -1,7 +1,8 @@
 """Committed SPIR-V matches a fresh glslang build of the committed GLSL.
 
 Skipped when glslangValidator is not found ($GLSLANG, PATH, or next to the
-interpreter). glslang >= 15.1 reproduces the committed bytes exactly.
+interpreter). glslang 16.5 reproduces the committed bytes exactly (15.1
+differs in kernel_scan_add).
 """
 
 from __future__ import annotations
