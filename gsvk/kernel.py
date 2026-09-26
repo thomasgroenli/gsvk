@@ -455,6 +455,7 @@ class _ApplyPrep:
 
 #: Validated-call cache size per kernel (cleared when full).
 PREP_CACHE_MAX = 256
+_CA_REFUSED: set = set()  # (TILE_K, WG_SIZE) shapes already warned about
 
 
 class _Concat:
@@ -515,17 +516,28 @@ class Kernel:
                  int(props.limits.maxComputeSharedMemorySize), self.max_smem_floats_per_wg)
 
         self.use_atomic_float = dev.has_atomic_float and not knobs.force_cas()
-        self.apply_spv_name = 'kernel_apply_tuned_af' if self.use_atomic_float else 'kernel_apply_tuned'
-        self.subgroup_ops_needed = required_subgroup_ops(_load_spv(self.apply_spv_name))
-        self.subgroup_caps_ok = (self._probe_subgroup_caps(self.subgroup_ops_needed)
-                                 and not knobs.force_no_subgroup())
+        base = 'kernel_apply_tuned_af' if self.use_atomic_float else 'kernel_apply_tuned'
+        # Loading a module whose capabilities the device lacks is invalid even
+        # if CLUSTER_ADD=0 strips the code, so the module is chosen by the
+        # subgroup ops it declares: _grp (grouped adjoint scatter, adds
+        # shuffle + ballot), plain, or _nosg (none).
+        self.subgroup_size, supported = self._subgroup_props()
+        if knobs.force_no_subgroup():
+            supported = 0
+        names = [base, base + '_nosg']
+        if knobs.group_reduce(dev.type):
+            names.insert(0, base + '_grp')
+        for name in names:
+            need = required_subgroup_ops(_load_spv(name))
+            if need & supported == need:
+                break
+        self.apply_spv_name = name
+        self.group_reduce = name.endswith('_grp')
+        self.subgroup_caps_ok = not name.endswith('_nosg')
         if not self.subgroup_caps_ok:
-            # Loading a module whose capabilities the device lacks is invalid
-            # even if CLUSTER_ADD=0 strips the code, so switch modules.
-            self.apply_spv_name += '_nosg'
             log.warning('[vk_tuned] device %d: subgroup ops %#x not all supported on compute; '
                         'CLUSTER_ADD disabled, adjoint apply uses plain per-lane atomics.',
-                        dev.index, self.subgroup_ops_needed)
+                        dev.index, required_subgroup_ops(_load_spv(base)))
         limits = props.limits
         self.max_wg_invocations = int(limits.maxComputeWorkGroupInvocations)
         self.max_wg_size_x = int(limits.maxComputeWorkGroupSize[0])
@@ -632,15 +644,16 @@ class Kernel:
         self._region = vk.VkBufferCopy()
         self._emeta = np.zeros(ENCODE_META_INTS, np.int32)
 
-    def _probe_subgroup_caps(self, need: int) -> bool:
-        """Every subgroup op the apply module declares, on compute. §1.11."""
+    def _subgroup_props(self) -> tuple[int, int]:
+        """(subgroupSize, subgroup ops supported on compute; 0 if compute
+        has none). §1.11."""
         sg = vk.VkPhysicalDeviceSubgroupProperties(
             sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)
         p2 = vk.VkPhysicalDeviceProperties2(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                             pNext=void_ptr(sg))
         vk.vkGetPhysicalDeviceProperties2(self.dev.phys, p2.ref)
-        return need == 0 or ((int(sg.supportedOperations) & need) == need
-                             and bool(int(sg.supportedStages) & vk.VK_SHADER_STAGE_COMPUTE_BIT))
+        compute = bool(int(sg.supportedStages) & vk.VK_SHADER_STAGE_COMPUTE_BIT)
+        return int(sg.subgroupSize), int(sg.supportedOperations) if compute else 0
 
     def _check_apply_resources(self, spec: tuple) -> None:
         """A variant must fit the device's workgroup and shared-memory limits.
@@ -832,10 +845,18 @@ class Kernel:
         wg_size = knobs.wg_size_value(ndim, adjoint, max_register_ch >= max_cached_ch)
         cluster_add = knobs.cluster_add_env_decision(n_channels)
         if cluster_add is None:
-            cluster_add = (knobs.cluster_add_default(n_channels, n_samples, primal.shape[:ndim])
+            cluster_add = (knobs.cluster_add_default(n_channels, n_samples, primal.shape[:ndim],
+                                                     self.group_reduce, self.subgroup_size)
                            if adjoint else 0)
-        if not self.subgroup_caps_ok:
+        if not (adjoint and self.subgroup_caps_ok):
             cluster_add = 0
+        elif cluster_add and not knobs.cluster_add_allowed(tile_k, wg_size):
+            cluster_add = 0
+            if (tile_k, wg_size) not in _CA_REFUSED:
+                _CA_REFUSED.add((tile_k, wg_size))
+                log.warning('[vk_tuned] CLUSTER_ADD off at TILE_K=%d, WG_SIZE=%d: the adjoint '
+                            'scatter is only trusted at TILE_K 1, or 2 with WG <= 128 (§1.11)',
+                            tile_k, wg_size)
         # v5-addressing fold (spec ids 7, 8): bake a table_period / stride
         # shared by every dim; 0 / INT32_MAX select the general UBO path.
         periods = {b.table.shape[0] for b in tpb}

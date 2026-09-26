@@ -14,7 +14,10 @@ Variants mirror the CMake `gs_add_shader_variant` calls in the original
 C build: every shader once with no defines, plus the apply shader again
 with -DUSE_ATOMIC_FLOAT as `kernel_apply_tuned_af.spv`. The `_nosg`
 apply builds (-DNO_SUBGROUP) declare no GroupNonUniform capability, for
-devices without the subgroup operations CLUSTER_ADD needs.
+devices without the subgroup operations CLUSTER_ADD needs; the `_grp`
+builds (-DSG_GROUP) add the grouped adjoint scatter, which also needs
+subgroup shuffle and ballot. The host loads the first of _grp, plain,
+_nosg whose declared subgroup operations the device supports.
 """
 
 from __future__ import annotations
@@ -34,6 +37,9 @@ VARIANTS = [
     ('kernel_apply_tuned',       'kernel_apply_tuned_nosg',  ['-DNO_SUBGROUP']),
     ('kernel_apply_tuned',       'kernel_apply_tuned_af_nosg', ['-DUSE_ATOMIC_FLOAT',
                                                              '-DNO_SUBGROUP']),
+    ('kernel_apply_tuned',       'kernel_apply_tuned_grp',   ['-DSG_GROUP']),
+    ('kernel_apply_tuned',       'kernel_apply_tuned_af_grp', ['-DUSE_ATOMIC_FLOAT',
+                                                            '-DSG_GROUP']),
     ('kernel_encode_tuned',      'kernel_encode_tuned',      []),
     ('kernel_count_tuned',       'kernel_count_tuned',       []),
     ('kernel_scan_tuned',        'kernel_scan_tuned',        []),

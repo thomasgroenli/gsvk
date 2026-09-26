@@ -95,7 +95,7 @@ def _kinds(types) -> dict:
 
 
 APPLY_SPVS = ('kernel_apply_tuned', 'kernel_apply_tuned_af', 'kernel_apply_tuned_nosg',
-              'kernel_apply_tuned_af_nosg')
+              'kernel_apply_tuned_af_nosg', 'kernel_apply_tuned_grp', 'kernel_apply_tuned_af_grp')
 ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
                'kernel_scan_reduce_tuned', 'kernel_scan_add_tuned', 'kernel_indices_tuned',
                'kernel_permute_tuned', 'kernel_unpermute_tuned')
@@ -167,12 +167,13 @@ class ShaderAbi(unittest.TestCase):
                 self.assertEqual(reflect(spv)['local_size'], K.LOCAL_SIZE_X)
 
     def test_subgroup_capabilities(self):
-        """The default apply modules declare exactly the subgroup ops the
-        probe checks; the _nosg builds declare none (C11)."""
+        """Each apply build declares the subgroup ops its fallback rung
+        promises (C11): _grp basic|vote|arith|ballot|shuffle, plain
+        basic|vote|arith, _nosg none."""
         for spv in APPLY_SPVS:
             with self.subTest(spv=spv):
                 need = K.required_subgroup_ops(K._load_spv(spv))
-                self.assertEqual(need, 0 if spv.endswith('_nosg') else 0x7)  # basic|vote|arith
+                self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[1], 0x7))
 
     def test_scan_tile(self):
         # A #define folded into literals: only visible in the GLSL.

@@ -178,17 +178,71 @@ def cluster_add_env_decision(n_channels: int) -> int | None:
     return 1 if n_channels <= thr else 0
 
 
-def cluster_add_default(n_channels: int, n_samples: int, primal_extent) -> int:
+# Samples per primal cell from which CLUSTER_ADD pays, by ndim, for the
+# grouped (_grp) adjoint. Measured on sorted input, 4 channels, 32-lane
+# subgroups (RTX 3090): 3D at 24/cell runs 830 -> 242 us with it; 2D costs
+# +33% at 40/cell below 32; 1D breaks even near 48. The per-atomic probe of
+# the plain module pays from about one subgroup's worth (32).
+CA_MIN_SAMPLES_PER_CELL = {1: 48, 2: 32, 3: 16}
+CA_MIN_SAMPLES_PER_CELL_PLAIN = 32
+
+
+@cache
+def _ca_min_spc_env() -> int | None:
+    v = _int_env('GS_VK_TUNED_CA_MIN_SPC')
+    return None if v is None else max(0, v)
+
+
+def cluster_add_default(n_channels: int, n_samples: int, primal_extent,
+                        grouped: bool = False, subgroup_size: int = 32) -> int:
     """Occupancy-aware CLUSTER_ADD default: on when average samples per
-    primal cell reach the subgroup size (32), n_channels <= 256. §1.11."""
+    primal cell reach CA_MIN_SAMPLES_PER_CELL (grouped module; subgroups
+    wider than 32 need at least one subgroup's worth) or 32 (plain module),
+    n_channels <= 256. GS_VK_TUNED_CA_MIN_SPC overrides. §1.11."""
     if n_channels > 256:
         return 0
+    thr = _ca_min_spc_env()
+    if thr is None and grouped:
+        thr = CA_MIN_SAMPLES_PER_CELL[min(max(len(primal_extent), 1), 3)]
+        if subgroup_size > 32:
+            thr = max(thr, subgroup_size)
+    elif thr is None:
+        thr = CA_MIN_SAMPLES_PER_CELL_PLAIN
+    if thr == 0:
+        return 1
     cells = 1
     for e in primal_extent:
         cells *= int(e)
         if cells > n_samples:
             return 0
-    return 1 if n_samples >= 32 * cells else 0
+    return 1 if n_samples >= thr * cells else 0
+
+
+def cluster_add_allowed(tile_k: int, wg_size: int) -> bool:
+    """Per-thread tile shapes whose CLUSTER_ADD scatter compiles correctly:
+    TILE_K 1 (any workgroup size), or 2 up to 128 invocations. Outside them
+    NVIDIA 595.91 has returned wrong adjoints (TILE_K >= 3 with either
+    module, TILE_K 2 from WG 160 with the grouped one). The same SPIR-V is
+    exact on llvmpipe and with CLUSTER_ADD=0, and unrelated code changes
+    move the failing shapes (the pre-audit shader fails too), so this is a
+    driver fault; only TILE_K / WG overrides reach it. §1.11."""
+    return tile_k == 1 or (tile_k == 2 and wg_size <= 128)
+
+
+@cache
+def _group_reduce_env() -> bool | None:
+    v = _int_env('GS_VK_TUNED_GROUP_REDUCE')
+    return None if v is None else v != 0
+
+
+def group_reduce(device_type: str) -> bool:
+    """Load the grouped-adjoint apply module (_grp) where the device supports
+    it. Default: GPUs only. On llvmpipe its shuffles are slow at widths
+    other than the native one (Zen 2, 3D adjoint: -41% at 8 lanes, +28% at
+    4, +78% at 16), so CPU devices keep the per-atomic probe.
+    GS_VK_TUNED_GROUP_REDUCE=1 / 0 forces it on / off. §1.11."""
+    env = _group_reduce_env()
+    return (device_type != 'cpu') if env is None else env
 
 
 @cache

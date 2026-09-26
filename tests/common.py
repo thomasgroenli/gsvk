@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 import gsvk
+from gsvk import knobs
 from gsvk import reference as ref
 
 REPO = Path(__file__).resolve().parent.parent
@@ -68,3 +71,26 @@ def run_isolated(code: str, env: dict[str, str]) -> subprocess.CompletedProcess:
                 'PYTHONPATH': os.pathsep.join([str(REPO), os.environ.get('PYTHONPATH', '')])}
     return subprocess.run([sys.executable, '-c', textwrap.dedent(code)], env=full_env,
                           capture_output=True, text=True, timeout=300)
+
+
+def reset_knobs() -> None:
+    for f in vars(knobs).values():
+        if hasattr(f, 'cache_clear'):
+            f.cache_clear()
+
+
+@contextlib.contextmanager
+def knob_env(dev, env: dict[str, str]):
+    """Env knobs in-process: knobs are read once per process (functools.cache)
+    and some when the kernel is built, so clear the caches and drop the
+    device's kernel on the way in and out."""
+    try:
+        with mock.patch.dict(os.environ, env):
+            reset_knobs()
+            gsvk.release(dev)
+            try:
+                yield
+            finally:
+                gsvk.release(dev)   # also saves a GS_VK_TUNED_CACHE_DIR blob
+    finally:
+        reset_knobs()           # even when the body raised: no knob leaks out

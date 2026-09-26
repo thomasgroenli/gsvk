@@ -15,31 +15,16 @@ from unittest import mock
 import numpy as np
 
 import gsvk
-from gsvk import knobs
-from tests.common import (device_under_test, expected, random_problem, rel_err,
-                          run_isolated, upload_tpb)
-
-
-def _reset_knobs() -> None:
-    for f in vars(knobs).values():
-        if hasattr(f, 'cache_clear'):
-            f.cache_clear()
+from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
+                          reset_knobs, run_isolated, upload_tpb)
 
 
 class Knobs(unittest.TestCase):
     def setUp(self):
         self.dev = device_under_test()
 
-    @contextlib.contextmanager
     def knob_env(self, env):
-        with mock.patch.dict(os.environ, env):
-            _reset_knobs()
-            gsvk.release(self.dev)
-            try:
-                yield
-            finally:
-                gsvk.release(self.dev)   # also saves a GS_VK_TUNED_CACHE_DIR blob
-        _reset_knobs()
+        return knob_env(self.dev, env)
 
     def probe(self):
         dev = self.dev
@@ -61,7 +46,8 @@ class Knobs(unittest.TestCase):
                     {'GS_VK_TUNED_MAX_CACHED_CH': '2', 'GS_VK_TUNED_MAX_REGISTER_CH': '1'},
                     {'GS_VK_TUNED_MAX_REGISTER_CH': '0'}, {'GS_VK_TUNED_MAX_WGS': '3'},
                     {'GS_VK_TUNED_SMEM_CAP': '4096'}, {'GS_VK_TUNED_CA_MAX_NCH': '100000'},
-                    {'GS_VK_TUNED_CA_MAX_NCH': '0'}):
+                    {'GS_VK_TUNED_CA_MAX_NCH': '0'}, {'GS_VK_TUNED_CA_MIN_SPC': '0'},
+                    {'GS_VK_TUNED_GROUP_REDUCE': '0', 'GS_VK_TUNED_CA_MIN_SPC': '0'}):
             with self.subTest(env=env), self.knob_env(env):
                 self.probe()
 
@@ -140,9 +126,9 @@ class Knobs(unittest.TestCase):
         dev = self.dev
         saved = dev._timed_wait, dev._spin_ns, dev._wait_ema
         with mock.patch.dict(os.environ, {'GS_VK_TUNED_WAIT_MODE': 'poll'}):
-            _reset_knobs()
+            reset_knobs()
             self.assertFalse(dev._probe_timed_wait())
-        _reset_knobs()
+        reset_knobs()
         try:
             with self.knob_env({'GS_VK_TUNED_ASYNC': '0'}):
                 for timed in (True, False):

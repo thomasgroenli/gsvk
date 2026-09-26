@@ -59,6 +59,9 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 #endif
+#ifdef SG_GROUP      /* the *_grp.spv build: grouped adjoint scatter, see scatter_group */
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 #define MAX_NDIM 16   /* per-call ndim cap; sizes the per-dim arrays in the meta UBO below */
 
@@ -191,6 +194,8 @@ const int ACC_SMEM_SIZE = (MAX_SMEM_CH > 0)
     : 1;
 shared float acc_smem[ACC_SMEM_SIZE];
 #define ACC_SM(K, SI) acc_smem[(K) * MAX_SMEM_CH * int(WG_SIZE) + (SI) * int(WG_SIZE) + int(tid)]
+/* Register-tier width of the per-thread dv cache (1 when the tier is empty). */
+const int DV_N = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;
 
 /* Meta block ships as a std430 uniform buffer at set=0, binding=5.
  * v9 Phase 4: dropped `_unused_ndim` (NDIM was always a spec const)
@@ -377,6 +382,154 @@ void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
     }
 }
 
+#ifdef SG_GROUP
+/* Grouped adjoint scatter (the *_grp builds, which need subgroup shuffle).
+ * Whether a subgroup's samples share addresses is a property of the whole
+ * sample group, not of each (combo, channel), so with CLUSTER_ADD the group
+ * is classified once per grid-stride step instead of probing min/max/any
+ * around every atomic:
+ *
+ *   GRP_ONE    every valid sample is in one cell: each combo has one
+ *              subgroup-uniform address;
+ *   GRP_TWO    two cells (a subgroup across one sort boundary): A = the
+ *              leader's cell, B = every other valid sample;
+ *   GRP_MIXED  anything else: per-lane atomics (an address probe would
+ *              fail for every combo).
+ *
+ * One- and two-cell groups reduce four channels at once in a transposed
+ * tree: exchanges over the top lane bits leave each (address, channel)
+ * partial sum on one aligned cluster of lanes and a cluster sum finishes
+ * it, so four channels cost about log2(S) shuffles instead of 4 x log2(S).
+ * The trees read every lane, so they run only in full subgroups; other
+ * channels (and partial subgroups) take one subgroupAdd per channel and
+ * address. Tree shapes follow gl_SubgroupSize. */
+const int GRP_MIXED = 0, GRP_ONE = 1, GRP_TWO = 2;
+const int QUADS = MAX_REGISTER_CH / 4;
+
+/* Butterfly sum over aligned clusters of `cs` lanes (a power of two). */
+float cluster_sum(float v, uint cs) {
+    for (uint m = 1u; m < cs; m <<= 1) v += subgroupShuffleXor(v, m);
+    return v;
+}
+
+/* One address, four channels. Returns the sum of channel `ch` =
+ * 2*h1 + h2 on every lane, h1/h2 = lane bits S/2 and S/4. Needs S >= 4. */
+float tree4(float v[4], out uint ch) {
+    uint S = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
+    bool h1 = (lane & (S >> 1)) != 0u, h2 = (lane & (S >> 2)) != 0u;
+    float a0 = (h1 ? v[2] : v[0]) + subgroupShuffleXor(h1 ? v[0] : v[2], S >> 1);
+    float a1 = (h1 ? v[3] : v[1]) + subgroupShuffleXor(h1 ? v[1] : v[3], S >> 1);
+    float b  = (h2 ? a1 : a0) + subgroupShuffleXor(h2 ? a0 : a1, S >> 2);
+    ch = (h1 ? 2u : 0u) + (h2 ? 1u : 0u);
+    return cluster_sum(b, S >> 2);
+}
+
+/* Two addresses, four channels each. Returns the sum for `slot` =
+ * 4*h1 + 2*h2 + h3 (h1 = address B, then the channel). Needs S >= 8. */
+float tree8(float a[4], float b[4], out uint slot) {
+    uint S = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
+    bool h1 = (lane & (S >> 1)) != 0u, h2 = (lane & (S >> 2)) != 0u, h3 = (lane & (S >> 3)) != 0u;
+    float k1[4];
+    [[unroll]] for (int c = 0; c < 4; c++)
+        k1[c] = (h1 ? b[c] : a[c]) + subgroupShuffleXor(h1 ? a[c] : b[c], S >> 1);
+    float k2[2];
+    [[unroll]] for (int j = 0; j < 2; j++)
+        k2[j] = (h2 ? k1[2 + j] : k1[j]) + subgroupShuffleXor(h2 ? k1[j] : k1[2 + j], S >> 2);
+    float k3 = (h3 ? k2[1] : k2[0]) + subgroupShuffleXor(h3 ? k2[0] : k2[1], S >> 3);
+    slot = (h1 ? 4u : 0u) + (h2 ? 2u : 0u) + (h3 ? 1u : 0u);
+    return cluster_sum(k3, S >> 3);
+}
+
+/* One channel: the group sums for address A (and B), issued by the leaders. */
+void group_add(uint ia, float va, uint ib, float vb, bool two, uint lead_a, uint lead_b) {
+    float ta = subgroupAdd(va);
+    if (gl_SubgroupInvocationID == lead_a) atomic_add_primal(ia, ta);
+    if (two) {
+        float tb = subgroupAdd(vb);
+        if (gl_SubgroupInvocationID == lead_b) atomic_add_primal(ib, tb);
+    }
+}
+
+/* One combo's scatter for a GRP_ONE / GRP_TWO group: `nch` channels from
+ * ch_base (MAX_CACHED_CH in a full chunk, the tail otherwise). Every
+ * argument that steers control flow is subgroup-uniform. */
+void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[TILE_K],
+                   int prim[TILE_K], bool inA[TILE_K], bool inB[TILE_K], bool two,
+                   uint lead_a, uint lead_b, bool sg_full) {
+    const uint tid = gl_LocalInvocationID.x;  /* ACC_SM */
+    uint S = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
+    uint pa = 0u, pb = 0u;
+    [[unroll]] for (int k = 0; k < TILE_K; k++) {
+        if (inA[k]) pa = uint(prim[k]);
+        if (inB[k]) pb = uint(prim[k]);
+    }
+    pa = subgroupShuffle(pa, lead_a) + ch_base;
+    if (two) pb = subgroupShuffle(pb, lead_b) + ch_base;
+
+    int nq = (sg_full && S >= (two ? 8u : 4u)) ? min(QUADS, nch / 4) : 0;
+    [[unroll]] for (int q = 0; q < QUADS; q++) {
+        if (q >= nq) break;
+        float a[4];
+        [[unroll]] for (int c = 0; c < 4; c++) {
+            a[c] = 0.0;
+            [[unroll]] for (int k = 0; k < TILE_K; k++)
+                if (inA[k]) a[c] += dv[k][4 * q + c] * weight[k];
+        }
+        uint slot;
+        if (two) {
+            float b[4];
+            [[unroll]] for (int c = 0; c < 4; c++) {
+                b[c] = 0.0;
+                [[unroll]] for (int k = 0; k < TILE_K; k++)
+                    if (inB[k]) b[c] += dv[k][4 * q + c] * weight[k];
+            }
+            float t = tree8(a, b, slot);
+            if ((lane & ((S >> 3) - 1u)) == 0u)
+                atomic_add_primal(((slot & 4u) != 0u ? pb : pa) + uint(4 * q) + (slot & 3u), t);
+        } else {
+            float t = tree4(a, slot);
+            if ((lane & ((S >> 2) - 1u)) == 0u) atomic_add_primal(pa + uint(4 * q) + slot, t);
+        }
+    }
+    if (MAX_REGISTER_CH > 0) {
+        [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
+            if (ci >= nch) break;
+            if (ci < 4 * nq) continue;
+            float va = 0.0, vb = 0.0;
+            [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                float v = dv[k][ci] * weight[k];
+                if (inA[k]) va += v;
+                if (inB[k]) vb += v;
+            }
+            group_add(pa + uint(ci), va, pb + uint(ci), vb, two, lead_a, lead_b);
+        }
+    }
+    if (MAX_SMEM_CH > 0) {
+        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
+            if (MAX_REGISTER_CH + si >= nch) break;
+            float va = 0.0, vb = 0.0;
+            [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                float v = ACC_SM(k, si) * weight[k];
+                if (inA[k]) va += v;
+                if (inB[k]) vb += v;
+            }
+            uint c = uint(MAX_REGISTER_CH + si);
+            group_add(pa + c, va, pb + c, vb, two, lead_a, lead_b);
+        }
+    }
+}
+#endif
+
+/* Per-lane adjoint scatter outside a classified group: the grouped builds
+ * already know the addresses differ, the others probe per atomic. */
+void lane_add(uint idx, float val, bool lane_active) {
+#ifdef SG_GROUP
+    if (lane_active) atomic_add_primal(idx, val);
+#else
+    atomic_add_primal_warp(idx, val, lane_active);
+#endif
+}
+
 /* Channel-row register cache. Sized `acc[TILE_K][MAX_CACHED_CH]` for
  * forward, `dv[TILE_K][MAX_CACHED_CH]` for adjoint — MAX_CACHED_CH is
  * a spec const that bounds per-thread register pressure to a known
@@ -396,6 +549,13 @@ void main() {
     const uint chunk_size  = WG_SIZE * uint(TILE_K);
     const uint grid_stride = gl_NumWorkGroups.x * chunk_size;
     const uint tid         = gl_LocalInvocationID.x;
+#ifdef SG_GROUP
+    /* Full subgroup (every lane present): the transposed trees need it. A
+     * workgroup size that is not a multiple of the subgroup size leaves a
+     * partial last subgroup. Evaluated here, in uniform control flow. */
+    bool sg_full = (IS_ADJOINT != 0 && CLUSTER_ADD != 0)
+                && subgroupBallotBitCount(subgroupBallot(true)) == gl_SubgroupSize;
+#endif
     /* Compute total coefs size for the LDS layout. NDIM is a spec
      * const so the loop is fully unrolled; coef_period/order/degp1
      * come from the meta UBO but the multiplications are cheap and
@@ -434,9 +594,13 @@ void main() {
     int   ix_int [TILE_K][NDIM];
     float ix_frac[TILE_K][NDIM];
 
+    /* Every per-sample value below is defined for every k, valid or not:
+     * NVIDIA's compiler has produced wrong adjoints from undefined values in
+     * masked-off samples (reachable with TILE_K 3-5, or 2 at WG 256). */
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
         sn_k[k]  = chunk_base + uint(k) * WG_SIZE + tid;
         valid[k] = in_range[k] = (int(sn_k[k]) < meta.n_samples);
+        [[unroll]] for (int d = 0; d < NDIM; d++) { ix_int[k][d] = 0; ix_frac[k][d] = 0.0; }
     }
 
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -471,7 +635,6 @@ void main() {
             int co_d     = meta.coef_offset[d];
             int cper_d   = meta.coef_period[d];
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (!valid[k]) continue;
                 int coef_row = positive_modulo(ix_int[k][d], cper_d);
                 p_off_base[k][d] = co_d + coef_row * order_d * degp1_d;
             }
@@ -498,7 +661,13 @@ void main() {
                     }
                     continue;
                 }
-                if (!valid[k]) continue;
+                if (!valid[k]) {
+                    [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) acc[k][ci] = 0.0;
+                    if (MAX_SMEM_CH > 0) {
+                        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
+                    }
+                    continue;
+                }
                 uint dual_base = sn_k[k] * uint(meta.n_channels) + uint(ch_base);
                 if (MAX_REGISTER_CH > 0) {
                     [[unroll]] for (int q = 0; q < MAX_REGISTER_CH / 4; q++) {
@@ -617,12 +786,18 @@ void main() {
                     }
                     continue;
                 }
-                if (!valid[k]) continue;
+                if (!valid[k]) {
+                    [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) acc[k][ci] = 0.0;
+                    if (MAX_SMEM_CH > 0) {
+                        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
+                    }
+                    continue;
+                }
                 uint dual_base = sn_k[k] * uint(meta.n_channels);
                 if (MAX_REGISTER_CH > 0) {
                     [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
-                        if (ci >= tail) break;
-                        acc[k][ci] = dual[dual_base + uint(ch_base + ci)];
+                        acc[k][ci] = 0.0;
+                        if (ci < tail) acc[k][ci] = dual[dual_base + uint(ch_base + ci)];
                     }
                 }
                 if (MAX_SMEM_CH > 0) {
@@ -726,11 +901,65 @@ void main() {
             int co_d     = meta.coef_offset[d];
             int cper_d   = meta.coef_period[d];
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (!valid[k]) continue;
                 int coef_row = positive_modulo(ix_int[k][d], cper_d);
                 p_off_base[k][d] = co_d + coef_row * order_d * degp1_d;
             }
         }
+
+#ifdef SG_GROUP
+        /* Classify the group (see scatter_group). Every input is a subgroup
+         * reduction, so `grp` is subgroup-uniform. Addresses depend on a
+         * sample only through its cell, so equal cells mean equal addresses
+         * for every combo. */
+        int  grp    = GRP_MIXED;
+        uint lead_a = 0u, lead_b = 0u;
+        bool inA[TILE_K], inB[TILE_K];
+        [[unroll]] for (int k = 0; k < TILE_K; k++) { inA[k] = valid[k]; inB[k] = false; }
+        if (CLUSTER_ADD != 0) {
+            bool any_valid = false;
+            [[unroll]] for (int k = 0; k < TILE_K; k++) any_valid = any_valid || valid[k];
+            bool one = subgroupAny(any_valid);
+            if (one) {
+                [[unroll]] for (int d = 0; d < NDIM; d++) {
+                    int mn = 0x7fffffff, mx = -0x7fffffff - 1;
+                    [[unroll]] for (int k = 0; k < TILE_K; k++)
+                        if (valid[k]) { mn = min(mn, ix_int[k][d]); mx = max(mx, ix_int[k][d]); }
+                    bool eq = subgroupMin(mn) == subgroupMax(mx);
+                    one = one && eq;
+                }
+                /* Leader: the lowest lane holding a valid sample. A is its
+                 * first valid sample's cell. */
+                lead_a = subgroupBallotFindLSB(subgroupBallot(any_valid));
+                if (one) {
+                    grp = GRP_ONE;
+                } else {
+                    int kf = -1;
+                    [[unroll]] for (int k = TILE_K - 1; k >= 0; k--) if (valid[k]) kf = k;
+                    [[unroll]] for (int d = 0; d < NDIM; d++) {
+                        int ixl = 0;
+                        [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kf) ixl = ix_int[k][d];
+                        int ixa = subgroupShuffle(ixl, lead_a);
+                        [[unroll]] for (int k = 0; k < TILE_K; k++) if (ix_int[k][d] != ixa) inA[k] = false;
+                    }
+                    bool any_b = false;
+                    [[unroll]] for (int k = 0; k < TILE_K; k++) {
+                        inB[k] = valid[k] && !inA[k];
+                        any_b = any_b || inB[k];
+                    }
+                    bool two = true;
+                    [[unroll]] for (int d = 0; d < NDIM; d++) {
+                        int mn = 0x7fffffff, mx = -0x7fffffff - 1;
+                        [[unroll]] for (int k = 0; k < TILE_K; k++)
+                            if (inB[k]) { mn = min(mn, ix_int[k][d]); mx = max(mx, ix_int[k][d]); }
+                        bool eq = subgroupMin(mn) == subgroupMax(mx);
+                        two = two && eq;
+                    }
+                    lead_b = subgroupBallotFindLSB(subgroupBallot(any_b));
+                    if (two) grp = GRP_TWO;
+                }
+            }
+        }
+#endif
 
         int n_full_chunks = meta.n_channels / MAX_CACHED_CH;
         int tail_start    = n_full_chunks * MAX_CACHED_CH;
@@ -741,10 +970,16 @@ void main() {
          * MAX_REGISTER_CH channels; the SMEM tier picks up the rest. */
         [[loop]] for (int chunk = 0; chunk < n_full_chunks; chunk++) {
             int ch_base = chunk * MAX_CACHED_CH;
-            float dv[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
+            float dv[TILE_K][DV_N];
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (!valid[k]) continue;
+                if (!valid[k]) {
+                    [[unroll]] for (int ci = 0; ci < DV_N; ci++) dv[k][ci] = 0.0;
+                    if (MAX_SMEM_CH > 0) {
+                        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
+                    }
+                    continue;
+                }
                 uint dual_base = sn_k[k] * uint(meta.n_channels) + uint(ch_base);
                 if (MAX_REGISTER_CH > 0) {
                     [[unroll]] for (int q = 0; q < MAX_REGISTER_CH / 4; q++) {
@@ -804,23 +1039,29 @@ void main() {
                     prim[k]   = pd + prest[k];
                 }
 
-                /* No `continue` for invalid lanes: atomic_add_primal_warp
-                 * runs subgroup ops in uniform control flow and takes
-                 * `active` to mask inactive lanes. prim[k]/weight[k]/dv[k]
-                 * are harmless garbage when !valid[k] — the callee neutralizes
-                 * them via `active`. */
+                /* No `continue` for invalid lanes: lane_add may run subgroup
+                 * ops (uniform control flow) and takes `active` to mask
+                 * inactive lanes. prim[k]/weight[k]/dv[k] are harmless
+                 * garbage when !valid[k] — the callee neutralizes them via
+                 * `active`. */
+#ifdef SG_GROUP
+                if (grp != GRP_MIXED) {
+                    scatter_group(uint(ch_base), MAX_CACHED_CH, dv, weight, prim, inA, inB,
+                                  grp == GRP_TWO, lead_a, lead_b, sg_full);
+                } else
+#endif
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
                     bool active_k    = valid[k];
                     uint primal_base = uint(prim[k]) + uint(ch_base);
                     if (MAX_REGISTER_CH > 0) {
                         [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
-                            atomic_add_primal_warp(primal_base + uint(ci), dv[k][ci] * weight[k], active_k);
+                            lane_add(primal_base + uint(ci), dv[k][ci] * weight[k], active_k);
                         }
                     }
                     if (MAX_SMEM_CH > 0) {
                         [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
-                            atomic_add_primal_warp(primal_base + uint(MAX_REGISTER_CH + si),
-                                                   ACC_SM(k, si) * weight[k], active_k);
+                            lane_add(primal_base + uint(MAX_REGISTER_CH + si),
+                                     ACC_SM(k, si) * weight[k], active_k);
                         }
                     }
                 }
@@ -837,21 +1078,20 @@ void main() {
         /* --- EPILOGUE: at most one partial chunk, with break at `tail`. */
         if (tail > 0) {
             int ch_base = tail_start;
-            float dv[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
+            float dv[TILE_K][DV_N];
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (!valid[k]) continue;
-                uint dual_base = sn_k[k] * uint(meta.n_channels);
-                if (MAX_REGISTER_CH > 0) {
-                    [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
-                        if (ci >= tail) break;
-                        dv[k][ci] = dual[dual_base + uint(ch_base + ci)];
-                    }
+                uint dual_base = sn_k[k] * uint(meta.n_channels) + uint(ch_base);
+                [[unroll]] for (int ci = 0; ci < DV_N; ci++) {
+                    dv[k][ci] = 0.0;
+                    if (valid[k] && ci < MAX_REGISTER_CH && ci < tail)
+                        dv[k][ci] = dual[dual_base + uint(ci)];
                 }
                 if (MAX_SMEM_CH > 0) {
                     [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
-                        if (MAX_REGISTER_CH + si >= tail) break;
-                        ACC_SM(k, si) = dual[dual_base + uint(ch_base + MAX_REGISTER_CH + si)];
+                        ACC_SM(k, si) = 0.0;
+                        if (valid[k] && MAX_REGISTER_CH + si < tail)
+                            ACC_SM(k, si) = dual[dual_base + uint(MAX_REGISTER_CH + si)];
                     }
                 }
             }
@@ -894,20 +1134,26 @@ void main() {
                 /* As above: uniform-control-flow scatter. The `ci >= tail`
                  * breaks are subgroup-uniform (tail = n_channels - tail_start
                  * is uniform), so they stay convergent across the warp. */
+#ifdef SG_GROUP
+                if (grp != GRP_MIXED) {
+                    scatter_group(uint(ch_base), tail, dv, weight, prim, inA, inB,
+                                  grp == GRP_TWO, lead_a, lead_b, sg_full);
+                } else
+#endif
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
                     bool active_k    = valid[k];
                     uint primal_base = uint(prim[k]) + uint(ch_base);
                     if (MAX_REGISTER_CH > 0) {
                         [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
                             if (ci >= tail) break;
-                            atomic_add_primal_warp(primal_base + uint(ci), dv[k][ci] * weight[k], active_k);
+                            lane_add(primal_base + uint(ci), dv[k][ci] * weight[k], active_k);
                         }
                     }
                     if (MAX_SMEM_CH > 0) {
                         [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
                             if (MAX_REGISTER_CH + si >= tail) break;
-                            atomic_add_primal_warp(primal_base + uint(MAX_REGISTER_CH + si),
-                                                   ACC_SM(k, si) * weight[k], active_k);
+                            lane_add(primal_base + uint(MAX_REGISTER_CH + si),
+                                     ACC_SM(k, si) * weight[k], active_k);
                         }
                     }
                 }

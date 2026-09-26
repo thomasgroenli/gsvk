@@ -11,7 +11,7 @@ Name mapping for the C identifiers used below: `do_apply` →
 `Kernel.apply`, `ensure_device_cache` → `Kernel.__init__`, `tile_k_value`
 / `wg_size_value` / `smem_floats_for_call` / `cluster_add_default` / … →
 the same names in `gsvk/knobs.py`, `probe_subgroup_caps` →
-`Kernel._probe_subgroup_caps`, `alloc_host_visible_ubo` →
+`Kernel._subgroup_props` (module choice in `Kernel.__init__`), `alloc_host_visible_ubo` →
 `Device.create_host_visible`, `slot->meta_ubo_mapped` →
 `RingSlot.meta_view`, `do_profile_pass` → `_PerfQuery.maybe_profile`.
 
@@ -394,15 +394,16 @@ determined by n_channels, not on order or ndim.
 256 is the conservative threshold that captures every measured ≥1.4×
 win without crossing the noisy region.
 
-**Disabled when subgroup features are missing.** `probe_subgroup_caps`
-queries the device's `VkPhysicalDeviceSubgroupProperties` for the
-required feature bits (basic + vote + ballot + arithmetic on compute
-stage). If any are missing, the picker forces CLUSTER_ADD = 0 — the
-apply shader falls back to plain per-lane atomic_add and the
-spec-const-folded subgroup branches are dead-stripped at pipeline-
-create time. Vulkan 1.1+ guarantees basic subgroup support on
-compute, but the specific feature bits are device-optional per the
-spec; modern discrete GPUs have them universally.
+**Disabled when subgroup features are missing.** SPIR-V capabilities
+are module-wide, so gsvk picks the apply module by the subgroup
+operations it declares (`required_subgroup_ops`) against the device's
+`VkPhysicalDeviceSubgroupProperties` on the compute stage: `_grp`
+(basic + vote + arithmetic + ballot + shuffle), then the plain module
+(basic + vote + arithmetic), then `_nosg`, which declares none. Under
+`_nosg` CLUSTER_ADD is forced to 0 and the adjoint uses plain per-lane
+atomic_add. Vulkan 1.1+ guarantees basic subgroup support on compute,
+but the other feature bits are device-optional; modern discrete GPUs
+have them all.
 
 **Knobs:**
 - `GS_VK_TUNED_CA_MAX_NCH` (integer ≥ 0): threshold below which
@@ -411,6 +412,84 @@ spec; modern discrete GPUs have them universally.
 - `GS_VK_TUNED_FORCE_NO_SUBGROUP=1`: artificially fail the subgroup
   probe even on capable hardware. Lets us exercise the fallback path
   on any device for testing.
+
+**Grouped scatter (gsvk, the `_grp` apply modules).** Whether a
+subgroup's samples share addresses is a property of the whole sample
+group, so with CLUSTER_ADD = 1 the grouped modules classify each group
+once per grid-stride step, instead of probing min/max/any around every
+(k, combo, channel) atomic. The classes:
+
+- **one cell:** every combo has one subgroup-uniform address;
+- **two cells:** the subgroup straddles one sort boundary;
+- **mixed:** per-lane atomics.
+
+One- and two-cell groups reduce four channels at once in a transposed
+shuffle tree, whose shape comes from `gl_SubgroupSize`. Channels outside
+a full group of four, and partial subgroups (a workgroup size that is not
+a multiple of the subgroup size), take one `subgroupAdd` per channel and
+address.
+
+The grouped modules also need subgroup shuffle and ballot. The host loads
+the first build whose declared subgroup operations the device supports:
+`_grp`, then plain, then `_nosg`.
+
+Measured on an RTX 3090, sorted input, 1e6 samples, order 4, adjoint,
+4 channels, GPU minimum:
+
+| ndim | per-atomic probe | grouped | change |
+|---|---:|---:|---:|
+| 1 | 135.6 µs | 43.0 µs | −68% |
+| 2 | 566 µs | 141 µs | −75% |
+| 3 | 1838 µs | 679 µs | −63% |
+| 4 | 6205 µs | 2567 µs | −59% |
+
+At 2e5 samples, 16 channels are 52–63% faster in 1D and 3D, and 64
+channels 56% (1D) and 12% (3D). Unsorted input with CLUSTER_ADD forced on
+costs the same as the probe.
+
+The cluster sum is a `subgroupShuffleXor` butterfly. It is 3–13% faster
+than switching over literal-size `subgroupClusteredAdd`, and it does not
+need the clustered capability.
+
+On llvmpipe (Zen 2, AVX2) the grouped module is 27–49% faster at the
+native 8 lanes. At 4 lanes it is 21–30% faster in 1D/2D but 28% slower in
+3D, and at 16 lanes it is about 78% slower in 3D/4D. For that reason it is
+a GPU default only.
+
+**Tile shapes CLUSTER_ADD is trusted with.** On NVIDIA 595.91 (RTX 3090 /
+A6000) the adjoint returns wrong results with CLUSTER_ADD = 1 at TILE_K ≥ 3
+(plain or grouped module), and with the grouped module at TILE_K = 2 from
+WG 160. That was found by fuzzing both modules over TILE_K × WG × channel
+tiers against `gsvk.reference`.
+
+The same SPIR-V is exact on llvmpipe and with CLUSTER_ADD = 0. The
+pre-audit shader fails the same way at other shapes (for example TILE_K 5,
+WG 48, 20 channels), and unrelated code changes move the failing shapes
+around. So it is treated as a compiler fault: `knobs.cluster_add_allowed`
+turns CLUSTER_ADD off outside TILE_K = 1 (any workgroup size) and
+TILE_K = 2 with WG ≤ 128.
+
+Only `GS_VK_TUNED_TILE_K` / `GS_VK_TUNED_WG_SIZE` overrides reach those
+shapes. The defaults and the channel tiers (TILE_K 1–2, WG 32–96) were
+exact in 2,160 fuzz cases, and TILE_K = 1 up to WG 1024 in 1,080.
+Skipped samples (NaN rows, the buffer tail) now also carry defined values
+everywhere, because undefined ones changed results between identical calls.
+
+**CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on when
+the average number of samples per primal cell reaches
+`CA_MIN_SAMPLES_PER_CELL` (`knobs.py`), with `n_channels ≤ 256`. The
+threshold is 48 in 1D, 32 in 2D and 16 in 3D and above; subgroups wider
+than 32 lanes need at least one subgroup's worth. The plain module keeps
+32.
+
+Sweep on an RTX 3090, sorted, 4 channels (CLUSTER_ADD = 1 vs 0):
+
+| ndim | below the threshold | at or above the threshold |
+|---|---|---|
+| 1 | +6% at 16/cell, +3% at 32 | −8% at 48 |
+| 2 | +3% at 8, +0..3% at 16 | −1% at 32 |
+| 3 | +0.5% at 8 | −15% at 16, −66% at 24 |
+| 4 | −1% at 8 | −12% at 16, −86% at 32 |
 
 **Rejected alternatives:**
 
@@ -718,6 +797,8 @@ code changes.
 | `GS_VK_TUNED_MAX_CACHED_CH` | tiered: 4 / 16 / 64 for `n_channels` ≤ 4 / ≤ 16 / else | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
 | `GS_VK_TUNED_MAX_REGISTER_CH` | 4 (clamped to `MAX_CACHED_CH`) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
+| `GS_VK_TUNED_CA_MIN_SPC` | 48 / 32 / 16 (1D / 2D / ≥3D) with the grouped module, 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
+| `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Take the allocated-descriptor-set apply path even when `VK_KHR_push_descriptor` is present. Like a device without the extension, this also makes encode / histogram / permute unavailable. |
 
