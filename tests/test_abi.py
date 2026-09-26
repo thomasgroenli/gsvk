@@ -105,7 +105,7 @@ APPLY_SPEC = ('NDIM', 'MAX_CACHED_CH', 'TILE_K', 'WG_SIZE', 'SMEM_FLOATS',
               'SPEC_IDENTITY_MASK', 'IS_ADJOINT', 'OVERWRITE', 'COALESCE_DUAL',
               'COMBO_SPLIT0', 'COMBO_SPLIT1')
 # Encode family: spec tuples are (ndim,) or ().
-ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 1, 'kernel_indices_tuned': 1}
+ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 3, 'kernel_indices_tuned': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
 LOCAL_SIZE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_indices_tuned',
                    'kernel_permute_tuned', 'kernel_unpermute_tuned')

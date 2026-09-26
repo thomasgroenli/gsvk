@@ -638,6 +638,49 @@ Sweep on an RTX 3090, sorted, 4 channels (CLUSTER_ADD = 1 vs 0):
   silently corrupt under this mode. Replaced by CLUSTER_ADD which
   adds the runtime check.
 
+### 1.12 Histogram (sort pipeline)
+
+`histogram` runs count → exclusive scan → indices in one recording.
+
+**Count and indices strategy** (`knobs.histogram_mode`):
+- `smem`: a workgroup-shared histogram when B ≤ min(8192, shared
+  memory / 4) and n ≥ 64·B. The count pass runs grid-stride, 4096 samples
+  per workgroup, and flushes one atomic per nonzero bucket. Global atomics
+  on few addresses serialize. The indices pass takes per-bucket cursors.
+- `rank`: the default otherwise. The count pass keeps its per-sample
+  atomic but stores the returned rank, so the indices pass writes
+  `sample_indices[offsets[b] + rank[sn]]` with no atomics.
+- `atomic`: the original pair, kept as `GS_VK_TUNED_HIST_MODE=atomic`.
+  `GS_VK_TUNED_HIST_MODE` forces any of the three.
+
+**Scan.** With one scan tile (B ≤ 4096) the reduce and scan passes are
+skipped: their only output was `partials[0] = 0`, now a 4-byte fill.
+Every fill (counts, cursors, partials) sits in front of one barrier.
+`scan_add` loads its 4096-count tile coalesced into a 16 KiB swizzled
+shared tile, scans 16 contiguous counts per invocation (raking) plus one
+256-wide scan, and stores coalesced. The old blocked scan ran 16 serial
+Hillis-Steele blocks; it took 21 µs at B = 4096 and now takes 4 µs
+(RTX 3090).
+
+**Scratch.** Cursors, ranks and scan partials are kernel-wide buffers,
+not per recording slot. Submissions run in timeline order, so one buffer
+serves every recording. A regrow retires the old buffer through the
+graveyard and changes the recording keys.
+
+RTX 3090, uniform x, wall time per call in sync mode (host included),
+against the previous pipeline:
+
+| Case | Before (µs) | After (µs) |
+|---|---:|---:|
+| 1D, B = 1000, n = 1e6 | 265–290 | 163 |
+| 1D, B = 1000, n = 1e5 | 62–67 | 47 |
+| 1D, B = 8000 | 138–150 | 117 |
+| 2D, B = 4096, n = 1e6 | 169–185 | 124 |
+| 2D, B = 4096, n = 16384 | 53–56 | 35 |
+| 3D, B = 4096 | 169–186 | 130 |
+| 4D, B = 4096 | 171–186 | 137 |
+| 2D, B = 5.29M | 873–879 | 519 |
+
 ## 2. Shader-level tuning lessons
 
 ### 2.1 `[[unroll]]` hints — big win
@@ -925,6 +968,7 @@ code changes.
 | `GS_VK_TUNED_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |
 | `GS_VK_TUNED_MAX_CACHED_CH` | tiered by `knobs.channel_tier`: 4 for ≤ 4 channels, else 8 (GPU, ndim ≤ 2 or ≤ 8 channels) or 16 | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
 | `GS_VK_TUNED_MAX_REGISTER_CH` | `MAX_CACHED_CH` (register-only) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
+| `GS_VK_TUNED_HIST_MODE` | `smem` for small dense B, else `rank` | `smem`, `rank`, `atomic` | *New in gsvk.* Histogram count / indices strategy. See §1.12 |
 | `GS_VK_TUNED_COMBO_SPLIT` | aim for 32k forward threads at small n on GPUs, 1 on CPU | power of two ≤ 64 | *New in gsvk.* Invocations per sample in the forward combo loop (dims 0 and 1); 1 disables. See §1.9 |
 | `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |

@@ -13,7 +13,9 @@
  * the caller's responsibility via the `permute` ABI entry, using
  * these sample_indices.
  *
- * Caller pre-zeroes `cursors` before this dispatch.
+ * Caller pre-zeroes `cursors` before this dispatch. With USE_RANK (spec
+ * constant 1) the slot is the rank the count pass recorded instead, and
+ * binding 2 holds those ranks: no atomics.
  *
  * Dispatch shape: ceil(n_samples / LOCAL_SIZE_X) workgroups.
  *
@@ -34,6 +36,7 @@
 layout(local_size_x = 256) in;
 
 layout(constant_id = 0) const int NDIM = 1;
+layout(constant_id = 1) const int USE_RANK = 0;
 
 layout(set = 0, binding = 4, std430) uniform Meta {
     int   n_samples;
@@ -81,7 +84,9 @@ void main() {
     if (int(sn) >= meta.n_samples) return;
 
     int b          = composite_bucket(sn);
-    int slot       = atomicAdd(cursors[b], 1);
+    int slot;
+    if (USE_RANK != 0) slot = cursors[sn];
+    else               slot = atomicAdd(cursors[b], 1);
     int sorted_pos = offsets[b] + slot;
     sample_indices[sorted_pos] = int(sn);
 }

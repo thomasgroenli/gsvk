@@ -8,7 +8,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import (device_under_test, expected, random_problem, rel_err,
+from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           tent_coefficients, upload_tpb)
 
 
@@ -102,6 +102,42 @@ class Histogram(unittest.TestCase):
         x = self.rng.uniform(0, 8, (500, 1)).astype(np.float32)
         x[::7] = np.nan
         self.check([kv], x)
+
+    def test_modes(self):
+        """Each count / indices strategy (shared-memory histogram, recorded
+        ranks, cursor atomics) across the one-tile scan boundary (4096 /
+        4097 buckets) and the shared-memory limit (8192 buckets at n = 64 B),
+        with NaN rows and a partial last workgroup."""
+        cases = ((4096, 64 * 4096 + 77), (4097, 30001), (8192, 64 * 8192), (100, 999))
+        for mode in ('smem', 'rank', 'atomic'):
+            for B, n in cases:
+                with self.subTest(mode=mode, B=B, n=n), \
+                        knob_env(self.dev, {'GS_VK_TUNED_HIST_MODE': mode}):
+                    kv = np.arange(B + 1, dtype=np.float32)
+                    x = self.rng.uniform(0, B, (n, 1)).astype(np.float32)
+                    x[::97] = np.nan
+                    self.check([kv], x)
+
+    def test_scratch_regrow(self):
+        """Kernel-wide scratch grows under cached recordings: a small call,
+        a larger one (regrow), then the small one again (re-recorded
+        against the new buffer, not replayed against the retired one)."""
+        small = (np.arange(51, dtype=np.float32), self.rng.uniform(0, 50, (5000, 1)))
+        large = (np.arange(20001, dtype=np.float32), self.rng.uniform(0, 20000, (300000, 1)))
+        tensors = {}
+        for kv, x in (small, large, small, large):
+            key = len(kv)
+            if key not in tensors:
+                axes = [gsvk.upload_axis(self.dev, kv)]
+                B = gsvk.bucket_count(axes)
+                tensors[key] = (axes, self.dev.tensor(x.astype(np.float32)),
+                                self.dev.zeros((len(x),), np.int32), self.dev.zeros((B + 1,), np.int32))
+            axes, xe, si, bo = tensors[key]
+            gsvk.histogram(axes, xe, si, bo)
+            keys = ref.bucket_keys([kv], x.astype(np.float32))
+            np.testing.assert_array_equal(bo.numpy(), np.concatenate(
+                ([0], np.cumsum(np.bincount(keys, minlength=len(kv) - 1)))))
+            self.assertTrue((np.diff(keys[si.numpy()]) >= 0).all())
 
     def test_oversized_sample_indices(self):
         axes = [gsvk.upload_axis(self.dev, np.arange(5, dtype=np.float32))]

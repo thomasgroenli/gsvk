@@ -16,11 +16,21 @@
  *
  * Caller pre-zeroes `bucket_offsets` before this dispatch.
  *
- * Dispatch shape: ceil(n_samples / LOCAL_SIZE_X) workgroups.
+ * COUNT_MODE (spec constant 1):
+ *   0  one global atomic per sample (the original pass);
+ *   1  the same, and the atomic's return value, the sample's rank within
+ *      its bucket, goes to rank[sn] so the indices pass needs no second
+ *      round of atomics (kernel_indices_tuned USE_RANK);
+ *   2  a workgroup-shared histogram of SMEM_B (>= B) ints over a
+ *      grid-stride loop, flushed with one atomic per nonzero bucket: for
+ *      small, dense B, where global atomics serialize on few addresses.
+ *
+ * Dispatch shape: ceil(n_samples / LOCAL_SIZE_X) workgroups (modes 0, 1),
+ * any count (mode 2).
  *
  * Shared descriptor-set layout (4 SSBO + 1 UBO; encode-pipeline DSL):
  *
- *   binding 0 SSBO : (unused — dummy bound; encode-pipeline DSL)
+ *   binding 0 SSBO : rank          (int out, n_samples; COUNT_MODE 1, else dummy)
  *   binding 1 SSBO : x_encoded     (float in, n_samples × NDIM)
  *   binding 2 SSBO : (unused — encode-pipeline DSL)
  *   binding 3 SSBO : bucket_offsets (int rw, size B+1; used as counts)
@@ -35,6 +45,8 @@
 layout(local_size_x = 256) in;
 
 layout(constant_id = 0) const int NDIM = 1;
+layout(constant_id = 1) const int COUNT_MODE = 0;
+layout(constant_id = 2) const int SMEM_B = 1;
 
 layout(set = 0, binding = 4, std430) uniform Meta {
     int   n_samples;
@@ -47,6 +59,9 @@ layout(set = 0, binding = 4, std430) uniform Meta {
 
 layout(set = 0, binding = 1, std430) readonly buffer XEncoded { float x_encoded[]; };
 layout(set = 0, binding = 3, std430)          buffer Counts   { int   counts   []; };
+layout(set = 0, binding = 0, std430) writeonly buffer Rank     { int   rank     []; };
+
+shared int s_hist[COUNT_MODE == 2 ? SMEM_B : 1];
 
 /* Non-negative remainder for signed `a`, positive `b`. `%` on a negative
  * operand is undefined in SPIR-V; see positive_modulo in
@@ -82,8 +97,23 @@ int composite_bucket(uint sn) {
 }
 
 void main() {
+    if (COUNT_MODE == 2) {
+        const uint lid = gl_LocalInvocationID.x;
+        for (int i = int(lid); i < meta.B; i += int(gl_WorkGroupSize.x)) s_hist[i] = 0;
+        barrier();
+        const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+        for (uint sn = gl_GlobalInvocationID.x; sn < uint(meta.n_samples); sn += stride)
+            atomicAdd(s_hist[composite_bucket(sn)], 1);
+        barrier();
+        for (int i = int(lid); i < meta.B; i += int(gl_WorkGroupSize.x)) {
+            int c = s_hist[i];
+            if (c != 0) atomicAdd(counts[i], c);
+        }
+        return;
+    }
     uint sn = gl_GlobalInvocationID.x;
     if (int(sn) >= meta.n_samples) return;
 
-    atomicAdd(counts[composite_bucket(sn)], 1);
+    int r = atomicAdd(counts[composite_bucket(sn)], 1);
+    if (COUNT_MODE == 1) rank[sn] = r;
 }

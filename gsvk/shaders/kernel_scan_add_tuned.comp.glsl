@@ -3,17 +3,24 @@
  *
  * One workgroup per SCAN_TILE-wide tile. The tile's global base offset is
  * `partials[tile]` (the exclusive prefix pass B computed over the tile
- * sums). This pass does a blocked Hillis-Steele exclusive scan of the
- * tile's `counts`, seeds the running offset with that base, and writes the
- * final `bucket_offsets`. The single tile that ends at B also writes the
- * sentinel total offsets[B] (== n_samples).
+ * sums). The tile is loaded coalesced into shared memory; each invocation
+ * then scans its PER_THREAD contiguous counts serially (raking), one
+ * WG_SIZE-wide Hillis-Steele scan combines the invocation sums, and the
+ * offsets go back out coalesced. The prior blocked scan ran 16 serial
+ * Hillis-Steele blocks (~305 barriers; RTX 3090 21 us at B = 4096, now 4).
+ * The single tile that ends at B also writes the sentinel total
+ * offsets[B] (== n_samples).
+ *
+ * The shared tile is SCAN_TILE ints (16 KiB, the Vulkan minimum for
+ * maxComputeSharedMemorySize), indexed through the XOR swizzle SW(), which
+ * is bank-conflict free for both the coalesced (j * WG_SIZE + tid) and the
+ * per-invocation contiguous (tid * PER_THREAD + k) patterns on 32 banks.
  *
  * SCAN_TILE MUST match kernel_scan_reduce / kernel_scan_tuned / the host.
  *
- * In-place safe (counts and bucket_offsets alias the same buffer): each
- * block reads its counts into shared memory and barriers before any thread
- * writes its offsets slot, and tiles cover disjoint index ranges across
- * workgroups — so no thread overwrites a count another still needs.
+ * In-place safe (counts and bucket_offsets alias the same buffer): the
+ * whole tile is read into shared memory and barriered before any offset is
+ * written, and tiles cover disjoint index ranges across workgroups.
  *
  * Dispatch shape: ceil(meta.B / SCAN_TILE) workgroups, WG_SIZE threads.
  *
@@ -26,11 +33,14 @@
  */
 #version 460
 
+#extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_scalar_block_layout : enable
 
 #define MAX_NDIM 16
 #define WG_SIZE  256
 #define SCAN_TILE 4096          /* MUST match scan_reduce / scan / host */
+#define PER_THREAD (SCAN_TILE / WG_SIZE)
+#define SW(i) ((i) ^ (((i) >> 5) & 15))
 layout(local_size_x = WG_SIZE) in;
 
 layout(set = 0, binding = 4, std430) uniform Meta {
@@ -46,8 +56,7 @@ layout(set = 0, binding = 0, std430) readonly buffer Counts   { int counts  []; 
 layout(set = 0, binding = 1, std430)          buffer Offsets  { int offsets []; };
 layout(set = 0, binding = 2, std430) readonly buffer Partials { int partials[]; };
 
-shared int s_data[WG_SIZE];   /* per-block scan scratch */
-shared int s_running;         /* exclusive offset of the current block's first element */
+shared int s_tile[SCAN_TILE];
 
 void main() {
     uint tid  = gl_LocalInvocationID.x;
@@ -56,37 +65,47 @@ void main() {
     int  base     = int(tile) * SCAN_TILE;
     int  tile_end = min(base + SCAN_TILE, B);
 
-    /* Seed the running offset with this tile's global base (pass B output),
-     * not 0 — that is the only difference from a plain per-tile scan. */
-    if (tid == 0u) s_running = partials[tile];
+    /* Coalesced load of the whole tile before any write (in-place safe). */
+    [[unroll]] for (int j = 0; j < PER_THREAD; j++) {
+        int li = j * WG_SIZE + int(tid);
+        int v = 0;
+        if (base + li < tile_end) v = counts[base + li];
+        s_tile[SW(li)] = v;
+    }
     barrier();
 
-    for (int blk = base; blk < tile_end; blk += WG_SIZE) {
-        int  i = blk + int(tid);
-        int  v = (i < tile_end) ? counts[i] : 0;   /* read before any write (in-place safe) */
-        s_data[tid] = v;
+    /* Raking: this invocation's PER_THREAD contiguous counts, serially. */
+    int my0 = int(tid) * PER_THREAD;
+    int ex[PER_THREAD];
+    int sum = 0;
+    [[unroll]] for (int k = 0; k < PER_THREAD; k++) {
+        int c = s_tile[SW(my0 + k)];
+        ex[k] = sum;
+        sum += c;
+    }
+    barrier();                       /* tile free: [0, WG_SIZE) holds the sums */
+    s_tile[tid] = sum;
+    barrier();
+    for (uint off = 1u; off < uint(WG_SIZE); off <<= 1u) {
+        int add = (tid >= off) ? s_tile[tid - off] : 0;
         barrier();
-
-        /* Hillis-Steele inclusive scan within the block. */
-        for (uint off = 1u; off < uint(WG_SIZE); off <<= 1u) {
-            int add = (tid >= off) ? s_data[tid - off] : 0;
-            barrier();
-            s_data[tid] += add;
-            barrier();
-        }
-
-        int inclusive   = s_data[tid];
-        int block_total = s_data[WG_SIZE - 1];
-
-        if (i < tile_end) offsets[i] = s_running + (inclusive - v);
-        barrier();
-
-        if (tid == 0u) s_running += block_total;
+        s_tile[tid] += add;
         barrier();
     }
+    int tbase = partials[tile];
+    int pre   = tbase + s_tile[tid] - sum;
+    int total = s_tile[WG_SIZE - 1];
+    barrier();
+    [[unroll]] for (int k = 0; k < PER_THREAD; k++) s_tile[SW(my0 + k)] = pre + ex[k];
+    barrier();
 
-    /* Exactly one workgroup — the tile that ends at B — writes the sentinel
-     * total. After its loop s_running == partials[last] + sum(last tile) ==
-     * Σ counts == n_samples. */
-    if (tid == 0u && tile_end == B) offsets[B] = s_running;
+    /* Coalesced store. */
+    [[unroll]] for (int j = 0; j < PER_THREAD; j++) {
+        int li = j * WG_SIZE + int(tid);
+        if (base + li < tile_end) offsets[base + li] = s_tile[SW(li)];
+    }
+
+    /* Exactly one workgroup, the tile that ends at B, writes the sentinel
+     * total: partials[last] + sum(last tile) == Σ counts == n_samples. */
+    if (tid == 0u && tile_end == B) offsets[B] = tbase + total;
 }

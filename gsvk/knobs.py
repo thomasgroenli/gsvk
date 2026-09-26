@@ -175,6 +175,33 @@ def channel_tier(n_channels: int, ndim: int, cpu: bool = False) -> tuple[int, in
 
 
 @cache
+def _histogram_mode_env() -> str | None:
+    v = os.environ.get('GS_VK_TUNED_HIST_MODE', '').strip().lower()
+    return v if v in ('rank', 'smem', 'atomic') else None
+
+
+HIST_SMEM_MAX_B = 8192
+
+
+def histogram_mode(B: int, n_samples: int, smem_floats_per_wg: int) -> str:
+    """Histogram count / indices strategy. §1.12.
+
+    'smem'   a workgroup-shared histogram for small, dense B
+             (B <= min(HIST_SMEM_MAX_B, shared memory), n >= 64 B): global
+             atomics on few addresses serialize;
+    'rank'   the count pass records each sample's rank in its bucket, so
+             the indices pass writes sample_indices without atomics;
+    'atomic' the original count + cursor atomics.
+    GS_VK_TUNED_HIST_MODE forces one (smem falls back to rank when B does
+    not fit shared memory)."""
+    fits = B <= min(HIST_SMEM_MAX_B, smem_floats_per_wg)
+    env = _histogram_mode_env()
+    if env is not None:
+        return 'rank' if env == 'smem' and not fits else env
+    return 'smem' if fits and n_samples >= 64 * B else 'rank'
+
+
+@cache
 def _chunk_split_env() -> int | None:
     v = _int_env('GS_VK_TUNED_CHUNK_SPLIT')
     return None if v is None else _clamp(v, 1, 65535)

@@ -52,6 +52,7 @@ RING_SIZE = 4        # recordings kept per encode-family op (encode, histogram, 
 APPLY_RECORDINGS = 8  # apply recordings kept (key-indexed LRU)
 CONCAT_ENTRIES = 8   # concatenated source sets kept (LRU)
 SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
+HIST_SMEM_SAMPLES_PER_WG = 4096   # shared-memory count: samples per workgroup (grid stride)
 
 INT32_MAX = 0x7FFFFFFF
 
@@ -311,24 +312,31 @@ def pipeline_stats_fns(dev: Device):
 # ---------------------------------------------------------------------------
 
 class _Scratch:
-    """A device-local buffer grown power-of-two on demand. The owning
-    slot's prior submission has retired before any regrow (sync mode, or
-    the async slot-reuse wait), so destroying the old buffer is safe."""
+    """A kernel-wide device-local scratch buffer (histogram cursors, ranks,
+    scan partials). Submissions run in timeline order, so one buffer serves
+    every recording. A regrow retires the old buffer through the graveyard
+    (queued work may still use it) and bumps ``generation``, which the
+    recording keys include, so no recording of the old buffer hits again."""
+
+    GRANULE = 64 * 1024
 
     def __init__(self, dev: Device):
         self.dev = dev
         self.buf = vk.VkBuffer()
         self.mem = vk.VkDeviceMemory()
         self.capacity = 0
+        self.generation = 0
 
     def ensure(self, need: int) -> None:
         if need == 0 or need <= self.capacity:
             return
-        self.destroy()
-        cap = _grow_capacity(need)
+        if self.capacity:
+            self.dev.retire_buffer(self.buf, self.mem)
+        cap = _align_up(need, self.GRANULE)
         self.buf, self.mem = self.dev.create_device_local(
             cap, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         self.capacity = cap
+        self.generation += 1
 
     def destroy(self) -> None:
         if self.capacity:
@@ -349,8 +357,6 @@ class RingSlot:
         self.cmd_handle = self.cmd.value   # raw handle for Device.enqueue
         self.ds = vk.VkDescriptorSet()          # non-push-descriptor apply path only
         self.signal_value = 0                   # 0 = never submitted
-        self.enc_counts = _Scratch(dev)         # histogram cursors
-        self.scan_partials = _Scratch(dev)      # 3-pass scan tile sums
         self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
         self.meta_ubo, self.meta_mem, raw, _ = dev.create_host_visible(
             4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
@@ -403,8 +409,6 @@ class RingSlot:
         self.dev.wait_value(self.signal_value, op)
 
     def destroy(self) -> None:
-        self.enc_counts.destroy()
-        self.scan_partials.destroy()
         self.dev.destroy_buffer(self.meta_ubo, self.meta_mem)
 
 
@@ -602,6 +606,11 @@ class Kernel:
                       'vkAllocateDescriptorSets')
         for s in self.apply_ring:
             s.preset(_APPLY_BINDINGS, 5)
+        # Histogram scratch, shared by every histogram recording (P4).
+        self.hist_cursors = _Scratch(dev)    # per-bucket cursors (indices, atomic mode)
+        self.hist_rank = _Scratch(dev)       # per-sample rank (rank mode)
+        self.hist_partials = _Scratch(dev)   # per-tile sums of the 3-pass scan
+
         # One recording cache per encode-family op: a sort iteration runs 5
         # ops, so a shared ring of 4 would evict on every call.
         self.enc_rings: dict[str, list] = {}
@@ -1085,7 +1094,14 @@ class Kernel:
 
     def histogram(self, axes, x_encoded: Tensor, sample_indices: Tensor,
                   bucket_offsets: Tensor) -> None:
-        """count → 3-pass multi-WG exclusive scan → indices, one cmd buffer."""
+        """count → exclusive scan → indices, one command buffer.
+
+        The count pass records each sample's rank in its bucket (the indices
+        pass then needs no atomics), or for small dense B counts in a
+        workgroup-shared histogram (the indices pass takes per-bucket
+        cursors); knobs.histogram_mode. One scan tile skips the reduce and
+        scan passes (their only output would be partials[0] = 0), and every
+        fill is hoisted in front of one barrier."""
         op = 'histogram'
         p_count = self._require('count')
         p_reduce, p_scan, p_add = (self._require(n) for n in ('scan_reduce', 'scan', 'scan_add'))
@@ -1101,65 +1117,78 @@ class Kernel:
         scan_tiles = -(-B // SCAN_TILE)
         groups = self._check_groups(-(-n_samples // LOCAL_SIZE_X), op)
         self._check_groups(scan_tiles, op)
+        mode = knobs.histogram_mode(B, n_samples, self.max_smem_floats_per_wg)
+        one_tile = scan_tiles == 1
+
+        partials = self.hist_partials
+        partials.ensure(4 * scan_tiles)
+        slots = self.hist_rank if mode == 'rank' else self.hist_cursors
+        slots.ensure(4 * (n_samples if mode == 'rank' else B))
 
         key = (x_encoded.uid, sample_indices.uid, bucket_offsets.uid,
-               tuple([a.kv.uid for a in axes]))
+               tuple([a.kv.uid for a in axes]), mode, partials.generation, slots.generation)
         slot, hit = self._claim_enc('histogram', key, op)
         sample_indices.version += 1
         bucket_offsets.version += 1
         if hit:
             slot.submit(op, wait=not knobs.async_dispatch())
             return
-        slot.scan_partials.ensure(4 * scan_tiles)
-        slot.enc_counts.ensure(4 * B)
         em = self._encode_meta(n_samples, B=B)
         em[_EM_N_KNOTS][:ndim] = [a.kv.shape[0] for a in axes]
         slot.write_meta(em)
-
-        pipe_count = p_count.get((ndim,))
-        pipe_reduce, pipe_scan, pipe_add = p_reduce.get(), p_scan.get(), p_add.get()
-        pipe_idx = p_idx.get((ndim,))
 
         cmd = slot.cmd
         flags = _record_flags()
         _begin(cmd, op, flags)
         xe, bo, si = x_encoded.buffer, bucket_offsets.buffer, sample_indices.buffer
         dummy = xe
-        partials = slot.scan_partials.buf
 
-        # Zero bucket_offsets (the counts scratch for pass 1).
+        # Every fill up front, one barrier: counts (bucket_offsets), the
+        # cursors, and partials[0] when the scan is a single tile.
         _vkCmdFillBuffer(cmd, bo, 0, 4 * (B + 1), 0)
+        if mode != 'rank':
+            _vkCmdFillBuffer(cmd, slots.buf, 0, 4 * B, 0)
+        if one_tile:
+            _vkCmdFillBuffer(cmd, partials.buf, 0, 4, 0)
         _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
 
-        # Pass 1: count — x_encoded(1) → counts == bucket_offsets(3).
-        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_count)
-        self._push5(cmd, slot, p_count.pll, dummy, xe, dummy, bo)
-        _vkCmdDispatch(cmd, groups, 1, 1)
+        # Pass 1: count — x_encoded(1) → counts == bucket_offsets(3) [+ ranks(0)].
+        if mode == 'smem':
+            smem_b = _align_up(B, LOCAL_SIZE_X)
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_count.get((ndim, 2, smem_b)))
+            self._push5(cmd, slot, p_count.pll, dummy, xe, dummy, bo)
+            _vkCmdDispatch(cmd, min(groups, -(-n_samples // HIST_SMEM_SAMPLES_PER_WG)), 1, 1)
+        else:
+            rank_mode = 1 if mode == 'rank' else 0
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_count.get((ndim, rank_mode, 1)))
+            self._push5(cmd, slot, p_count.pll, slots.buf if rank_mode else dummy, xe, dummy, bo)
+            _vkCmdDispatch(cmd, groups, 1, 1)
         _compute_to_compute(cmd)
 
-        # Pass 2a: reduce — counts(0) → per-tile partials(2).
-        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_reduce)
-        self._push5(cmd, slot, p_reduce.pll, bo, dummy, partials, dummy)
-        _vkCmdDispatch(cmd, scan_tiles, 1, 1)
-        _compute_to_compute(cmd)
-
-        # Pass 2b: scan partials in place, single WG.
-        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_scan)
-        self._push5(cmd, slot, p_scan.pll, partials, partials, dummy, dummy)
-        _vkCmdDispatch(cmd, 1, 1, 1)
-        _compute_to_compute(cmd)
+        if not one_tile:
+            # Pass 2a: reduce — counts(0) → per-tile partials(2).
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_reduce.get())
+            self._push5(cmd, slot, p_reduce.pll, bo, dummy, partials.buf, dummy)
+            _vkCmdDispatch(cmd, scan_tiles, 1, 1)
+            _compute_to_compute(cmd)
+            # Pass 2b: scan partials in place, single WG.
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_scan.get())
+            self._push5(cmd, slot, p_scan.pll, partials.buf, partials.buf, dummy, dummy)
+            _vkCmdDispatch(cmd, 1, 1, 1)
+            _compute_to_compute(cmd)
 
         # Pass 2c: scan-add — counts(0) + partials(2) → offsets(1), in place.
-        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_add)
-        self._push5(cmd, slot, p_add.pll, bo, bo, partials, dummy)
+        _vkCmdBindPipeline(cmd, _COMPUTE, p_add.get())
+        self._push5(cmd, slot, p_add.pll, bo, bo, partials.buf, dummy)
         _vkCmdDispatch(cmd, scan_tiles, 1, 1)
+        _compute_to_compute(cmd)
 
-        # Zero cursors, then pass 3: indices.
-        _barrier(cmd, _ST_COMPUTE, _ST_TRANSFER | _ST_COMPUTE, _MB_C2TC)
-        _vkCmdFillBuffer(cmd, slot.enc_counts.buf, 0, 4 * B, 0)
-        _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
-        _vkCmdBindPipeline(cmd, _COMPUTE, pipe_idx)
-        self._push5(cmd, slot, p_idx.pll, xe, bo, slot.enc_counts.buf, si, 4 * B)
+        # Pass 3: indices — sample_indices[offsets[b] + slot] = sn, the slot
+        # from the recorded rank or a per-bucket cursor.
+        use_rank = 1 if mode == 'rank' else 0
+        _vkCmdBindPipeline(cmd, _COMPUTE, p_idx.get((ndim, use_rank)))
+        self._push5(cmd, slot, p_idx.pll, xe, bo, slots.buf, si,
+                    4 * n_samples if use_rank else 4 * B)
         _vkCmdDispatch(cmd, groups, 1, 1)
         self._finish(slot, 'histogram', key, flags, op)
         slot.submit(op, wait=not knobs.async_dispatch())
@@ -1219,6 +1248,8 @@ class Kernel:
         for c in self._concat.values():
             self.dev.destroy_buffer(c.buf, c.mem)
         self._concat.clear()
+        for sc in (self.hist_cursors, self.hist_rank, self.hist_partials):
+            sc.destroy()
         self.apply_slot.destroy()
         for p in self.encode_slots.values():
             p.destroy()
