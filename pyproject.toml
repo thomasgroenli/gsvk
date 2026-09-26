@@ -15,4 +15,4 @@ dependencies = ["volkano>=0.1", "numpy>=1.23"]
 packages = ["gsvk", "gsvk.shaders"]
 
 [tool.setuptools.package-data]
-gsvk = ["shaders/*.spv", "shaders/*.glsl"]
+gsvk = ["shaders/*.glsl", "shaders/spirv/*.spv"]

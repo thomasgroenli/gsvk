@@ -1,4 +1,4 @@
-"""Compile gsvk/shaders/*.comp.glsl to SPIR-V next to the sources.
+"""Compile gsvk/shaders/*.comp.glsl to SPIR-V in gsvk/shaders/spirv/.
 
 The .spv outputs are committed and shipped as package data, so the
 wheel needs no shader compiler. Re-run this after editing any GLSL:
@@ -30,6 +30,7 @@ import sys
 from pathlib import Path
 
 SHADER_DIR = Path(__file__).resolve().parent.parent / 'gsvk' / 'shaders'
+SPIRV_DIR = SHADER_DIR / 'spirv'      # build output, committed
 
 # (glsl basename, spv basename, extra defines)
 VARIANTS = [
@@ -61,7 +62,7 @@ def find_glslang() -> str:
     return exe
 
 
-def compile_variant(exe: str, src: str, out: str, defines, dest: Path = SHADER_DIR) -> Path:
+def compile_variant(exe: str, src: str, out: str, defines, dest: Path = SPIRV_DIR) -> Path:
     """Compile one variant to ``dest/out.spv``; raises RuntimeError with glslang's output."""
     glsl = SHADER_DIR / f'{src}.comp.glsl'
     spv = dest / f'{out}.spv'

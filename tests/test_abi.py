@@ -19,6 +19,7 @@ from gsvk import knobs
 from gsvk.validate import MAX_NDIM
 
 SHADERS = files('gsvk') / 'shaders'
+SPIRV = SHADERS / 'spirv'
 
 # SPIR-V opcodes / enums used below.
 _OP_NAME, _OP_MEMBER_NAME, _OP_EXEC_MODE, _OP_CONSTANT = 5, 6, 16, 43
@@ -35,7 +36,7 @@ def _string(words) -> str:
 
 def reflect(spv_name: str) -> dict:
     """Bindings, meta-block layout, spec ids and local size of one .spv."""
-    data = (SHADERS / f'{spv_name}.spv').read_bytes()
+    data = (SPIRV / f'{spv_name}.spv').read_bytes()
     w = struct.unpack(f'<{len(data) // 4}I', data)
     names, member_names, consts, arrays, structs, ptrs, vars_ = {}, {}, {}, {}, {}, {}, {}
     deco, member_off, stride, composites, local_size = {}, {}, {}, {}, None

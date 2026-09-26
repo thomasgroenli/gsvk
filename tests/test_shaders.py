@@ -31,7 +31,7 @@ class CommittedSpirv(unittest.TestCase):
                 with self.subTest(out):
                     spv = build_shaders.compile_variant(exe, src, out, defines, Path(tmp))
                     self.assertEqual(spv.read_bytes(),
-                                     (build_shaders.SHADER_DIR / f'{out}.spv').read_bytes(),
+                                     (build_shaders.SPIRV_DIR / f'{out}.spv').read_bytes(),
                                      f'{out}.spv is stale: run scripts/build_shaders.py')
 
 

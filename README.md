@@ -206,7 +206,8 @@ gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
 gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
-gsvk/shaders/      GLSL sources + committed .spv (plain, _af, _nosg, _grp builds)
+gsvk/shaders/      GLSL sources
+gsvk/shaders/spirv/  committed SPIR-V builds (plain, _af, _nosg, _grp); scripts/build_shaders.py writes them
 scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG or PATH)
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
 bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)

@@ -20,7 +20,7 @@ from .device import Device
 log = logging.getLogger('gsvk')
 
 def _load_spv(name: str) -> bytes:
-    return (files('gsvk') / 'shaders' / f'{name}.spv').read_bytes()
+    return (files('gsvk') / 'shaders' / 'spirv' / f'{name}.spv').read_bytes()
 
 
 # OpCapability GroupNonUniform* (61..68) -> VkSubgroupFeatureFlagBits (bit i-61).
