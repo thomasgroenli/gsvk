@@ -10,7 +10,7 @@ from unittest import mock
 import numpy as np
 
 import gsvk
-from tests.common import (device_under_test, expected, random_problem, rel_err,
+from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           tent_coefficients, upload_tpb)
 
 TOL = 2e-5
@@ -226,6 +226,25 @@ class Randomized(unittest.TestCase):
                     if accumulate:
                         want = want + dual
                     self.assertLess(rel_err(D.numpy(), want), TOL)
+
+    def test_chunk_split(self):
+        """Channel chunks across gl_WorkGroupID.y: forced y of 1-3 moves the
+        tail chunk between workgroup rows; both directions, overwrite too."""
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [9, 7], 3, 700, 37)
+        x[::41, 1] = np.nan
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        X = self.dev.tensor(x)
+        for split in ('1', '2', '3'):
+            with self.subTest(split=split), knob_env(self.dev, {'GS_VK_TUNED_CHUNK_SPLIT': split}):
+                for accumulate in (True, False):
+                    D = self.dev.tensor(dual)
+                    gsvk.apply(tpb, X, self.dev.tensor(primal), D, accumulate=accumulate)
+                    want = expected(coefs, strides, tables, x, primal, dual, False)
+                    self.assertLess(rel_err(D.numpy(), want + dual if accumulate else want), TOL)
+                    P = self.dev.tensor(primal)
+                    gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True, accumulate=accumulate)
+                    want = expected(coefs, strides, tables, x, primal, dual, True)
+                    self.assertLess(rel_err(P.numpy(), want + primal if accumulate else want), TOL)
 
     def test_ndim_sweep(self):
         for ndim, order in ((1, 4), (2, 4), (3, 4), (4, 4), (2, 2), (3, 3), (1, 6)):

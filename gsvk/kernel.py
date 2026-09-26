@@ -449,7 +449,7 @@ def _compute_to_compute(cmd) -> None:
 class _ApplyPrep:
     """An apply call's derived state (Kernel.prepare). No tensor references:
     run() takes the call's tensors, which the cache key identifies."""
-    __slots__ = ('meta', 'lay', 'pipe', 'spec', 'group_x', 'ndim', 'n_samples', 'adjoint',
+    __slots__ = ('meta', 'lay', 'pipe', 'spec', 'groups', 'ndim', 'n_samples', 'adjoint',
                  'overwrite', 'rbase', 'concat_key', 'concat_offsets', 'concat_bytes', 'epoch')
 
 
@@ -510,6 +510,7 @@ class Kernel:
         props = dev.props
         self.max_smem_floats_per_wg = int(props.limits.maxComputeSharedMemorySize) // 4
         self.max_group_x = int(props.limits.maxComputeWorkGroupCount[0])
+        self.max_group_y = int(props.limits.maxComputeWorkGroupCount[1])
         self.ssbo_align = max(4, int(props.limits.minStorageBufferOffsetAlignment))
         log.info('[vk_tuned] device %d: %s (%s, vendor=0x%04x, max_smem=%d bytes / %d floats per WG)',
                  dev.index, dev.name, dev.type, int(props.vendorID),
@@ -885,13 +886,18 @@ class Kernel:
 
         prep = _ApplyPrep()
         prep.meta, prep.lay, prep.pipe, prep.spec = meta, lay, pipe, spec
-        prep.group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
+        group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
+        # Channel chunks across gl_WorkGroupID.y when the samples alone leave
+        # the GPU underfilled (small n, many channels).
+        group_y = min(knobs.chunk_split(n_channels, max_cached_ch, group_x, self.dev.type == 'cpu'),
+                      self.max_group_y)
+        prep.groups = (group_x, group_y)
         prep.ndim, prep.n_samples, prep.adjoint = ndim, n_samples, bool(adjoint)
         prep.overwrite = not accumulate
         # Recording-key base. Tensors are identified by uid (VkBuffer handles
         # can be recycled by the driver); the meta covers every shape and
         # offset. For ndim > 1, run() adds the concat entry holding the bases.
-        prep.rbase = (meta.tobytes(), handle_value(pipe), prep.group_x, prep.overwrite,
+        prep.rbase = (meta.tobytes(), handle_value(pipe), prep.groups, prep.overwrite,
                       x_encoded.uid, primal.uid, dual.uid,
                       (tpb[0].coefficients.uid, tpb[0].table.uid) if ndim == 1 else None)
         if ndim > 1:
@@ -936,7 +942,7 @@ class Kernel:
         # dispatching again would add the contribution twice.
         if self.perf is not None and self.perf.maybe_profile(
                 self, slot, tpb, x_encoded, primal, dual, adjoint, prep.meta, prep.pipe,
-                prep.group_x, lay, fill):
+                prep.groups, lay, fill):
             out.version += 1
             return
 
@@ -952,7 +958,7 @@ class Kernel:
             if do_ts:
                 _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
                 _vkCmdWriteTimestamp(cmd, _ST_TOP, self.query_pool, ts_lo)
-            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.group_x, lay, fill)
+            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.groups, lay, fill)
             if do_ts:
                 _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
             _end(cmd, op)
@@ -980,7 +986,7 @@ class Kernel:
             d3.buffer, d3.offset, d3.range = cb, 0, max(lay.coefs_bytes, 4)
             d4.buffer, d4.offset, d4.range = cb, lay.table_base, lay.table_bytes
 
-    def _record_apply_body(self, cmd, slot, tpb, pipe, group_x, lay, fill=None) -> None:
+    def _record_apply_body(self, cmd, slot, tpb, pipe, groups, lay, fill=None) -> None:
         """Output fill (``fill`` = (buffer, bytes): accumulate=False), bind,
         descriptors, dispatch. A concat fill is its own submission."""
         if fill is not None:
@@ -988,7 +994,7 @@ class Kernel:
             _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
         _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
         self._bind_descriptors(cmd, slot, self.apply_slot.pll, 6)
-        _vkCmdDispatch(cmd, group_x, 1, 1)
+        _vkCmdDispatch(cmd, groups[0], groups[1], 1)
 
     # ---- encode family -----------------------------------------------------------
 
@@ -1373,7 +1379,7 @@ class _PerfQuery:
               f'{k} in maximal single-pass subset', file=sys.stderr)
 
     def maybe_profile(self, kernel: 'Kernel', slot: RingSlot, tpb, x_encoded, primal, dual,
-                      adjoint: bool, meta, pipe, group_x, lay, fill=None) -> bool:
+                      adjoint: bool, meta, pipe, groups, lay, fill=None) -> bool:
         """Profile this apply on first use per (ndim, direction). Returns True
         once the profiled dispatch was submitted: it performed the call's
         accumulation, so the caller must not dispatch again."""
@@ -1419,7 +1425,7 @@ class _PerfQuery:
                 dev.submit(cmd, 'perf: reset', wait=True)
                 _begin(cmd, 'perf', _ONE_TIME)
                 vk.vkCmdBeginQuery(cmd, pool, 0, 0)
-                kernel._record_apply_body(cmd, slot, tpb, pipe, group_x, lay, fill)
+                kernel._record_apply_body(cmd, slot, tpb, pipe, groups, lay, fill)
                 vk.vkCmdEndQuery(cmd, pool, 0)
                 check(vk.vkEndCommandBuffer(cmd), 'perf: end')
                 dev.submit(cmd, 'perf: submit/wait', wait=True)

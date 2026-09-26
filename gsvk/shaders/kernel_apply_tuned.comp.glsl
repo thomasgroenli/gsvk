@@ -679,6 +679,9 @@ void main() {
             }
         }
 
+        /* Channel chunks go round-robin over gl_WorkGroupID.y (the host
+         * dispatches y > 1 only when samples alone underfill the GPU); the
+         * tail chunk belongs to the y it would come next to. */
         int n_full_chunks = meta.n_channels / MAX_CACHED_CH;
         int tail_start    = n_full_chunks * MAX_CACHED_CH;
         int tail          = meta.n_channels - tail_start;
@@ -688,7 +691,8 @@ void main() {
          * 128-bit LDG/STG); the SMEM tier overflow handles the next
          * MAX_SMEM_CH channels. Spec-const guards fold the empty tier
          * out at pipeline-compile time. */
-        [[loop]] for (int chunk = 0; chunk < n_full_chunks; chunk++) {
+        [[loop]] for (int chunk = int(gl_WorkGroupID.y); chunk < n_full_chunks;
+                     chunk += int(gl_NumWorkGroups.y)) {
             int ch_base = chunk * MAX_CACHED_CH;
             float acc[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
 
@@ -820,7 +824,7 @@ void main() {
         }
 
         /* --- EPILOGUE: at most one partial chunk, with break at `tail`. */
-        if (tail > 0) {
+        if (tail > 0 && int(gl_WorkGroupID.y) == n_full_chunks % int(gl_NumWorkGroups.y)) {
             int ch_base = tail_start;
             float acc[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
 
@@ -1021,7 +1025,8 @@ void main() {
         /* --- PROLOGUE: full chunks, layered reg+SMEM. dv now lives
          * in the register tier (`float dv[][]`) for the first
          * MAX_REGISTER_CH channels; the SMEM tier picks up the rest. */
-        [[loop]] for (int chunk = 0; chunk < n_full_chunks; chunk++) {
+        [[loop]] for (int chunk = int(gl_WorkGroupID.y); chunk < n_full_chunks;
+                     chunk += int(gl_NumWorkGroups.y)) {
             int ch_base = chunk * MAX_CACHED_CH;
             float dv[TILE_K][DV_N];
 
@@ -1129,7 +1134,7 @@ void main() {
         }
 
         /* --- EPILOGUE: at most one partial chunk, with break at `tail`. */
-        if (tail > 0) {
+        if (tail > 0 && int(gl_WorkGroupID.y) == n_full_chunks % int(gl_NumWorkGroups.y)) {
             int ch_base = tail_start;
             float dv[TILE_K][DV_N];
 

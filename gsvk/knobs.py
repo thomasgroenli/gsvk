@@ -175,6 +175,32 @@ def channel_tier(n_channels: int, ndim: int, cpu: bool = False) -> tuple[int, in
 
 
 @cache
+def _chunk_split_env() -> int | None:
+    v = _int_env('GS_VK_TUNED_CHUNK_SPLIT')
+    return None if v is None else _clamp(v, 1, 65535)
+
+
+RESIDENT_WG_TARGET = 1024
+
+
+def chunk_split(n_channels: int, max_cached_ch: int, group_x: int, cpu: bool = False) -> int:
+    """Apply grid y: channel chunks spread across workgroups (1 = the serial
+    chunk loop). Fills about RESIDENT_WG_TARGET workgroups (RTX 3090: 82 SMs
+    x 16 resident blocks = 1312) when the samples alone dispatch fewer, so
+    only small-n, many-channel calls split. Off on CPU devices.
+    GS_VK_TUNED_CHUNK_SPLIT caps y (1 disables). §1.9."""
+    n_chunks = -(-n_channels // max_cached_ch)
+    env = _chunk_split_env()
+    if env is not None:
+        cap = env
+    elif cpu:
+        return 1
+    else:
+        cap = max(1, RESIDENT_WG_TARGET // max(1, group_x))
+    return max(1, min(n_chunks, cap))
+
+
+@cache
 def _coalesce_env() -> int | None:
     v = _int_env('GS_VK_TUNED_COALESCE_DUAL')
     return None if v is None else int(v != 0)
