@@ -84,7 +84,7 @@ def _writable(t: 'Tensor', op: str) -> None:
 def _live(t: 'Tensor', op: str) -> None:
     """Refuse a freed tensor. The driver recycles VkBuffer handles, so a
     stale Tensor would otherwise hit whichever live tensor now owns its
-    handle. Call under ``dev.lock``: a free() racing in from another thread
+    handle. Call under ``dev._lock``: a free() racing in from another thread
     after the check keeps the buffer alive until the submission this
     thread is preparing has completed (see Device._retire)."""
     if not t._finalizer.alive:
@@ -204,7 +204,17 @@ class Device:
         self.instance = instance
         self.phys = phys
         self.closed = False
-        self.lock = threading.RLock()
+        # _lock guards submission state (timeline values, the deferred batch,
+        # recordings); _xfer_lock serializes transfers (staging buffers and
+        # the transfer command rings) and is always taken first. Transfer
+        # waits and wait_idle happen outside _lock, so another thread's calls
+        # are not stalled behind them; close() drains those waiters before
+        # tearing down.
+        self._lock = threading.RLock()
+        self._xfer_lock = threading.RLock()
+        self._outside = 0                                  # threads waiting outside _lock
+        self._outside_cv = threading.Condition(threading.Lock())
+        self._tls = threading.local()                      # per-thread VkSemaphoreWaitInfo
 
         self.props = vk.VkPhysicalDeviceProperties()
         vk.vkGetPhysicalDeviceProperties(phys, self.props.ref)
@@ -301,10 +311,7 @@ class Device:
         check(vk.vkCreateSemaphore(self.device, sci.ref, None, self.timeline.ref),
               'vkCreateSemaphore(timeline)')
         self.last_signal = 0
-        self._wait_value = vk.uint64(0)
-        self._wait_info = vk.VkSemaphoreWaitInfo(
-            sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, semaphoreCount=1,
-            pSemaphores=self.timeline.ptr, pValues=self._wait_value.ptr)
+
         self._counter = vk.uint64(0)
         # How to wait: one timed vkWaitSemaphores where the driver spins inside
         # it (NVIDIA: timeouts up to ~500 µs busy-wait in C with the GIL
@@ -647,18 +654,50 @@ class Device:
             return mode == 'timed'
         if self.type == 'cpu':
             return False
-        self._wait_value.value = 1
+        wv, wi = self._wait_ref()
+        wv.value = 1
         best = None
         for _ in range(3):
             t0 = _perf_ns()
-            r = self._raw_wait(self.device, self._wait_info.ref, 20_000)
+            r = self._raw_wait(self.device, wi, 20_000)
             dt = _perf_ns() - t0
             if r != RAW_TIMEOUT:
                 return False
             best = dt if best is None else min(best, dt)
         return best < 30_000
 
-    def wait_value(self, value: int, op: str) -> None:
+    def _wait_ref(self):
+        """This thread's (value holder, VkSemaphoreWaitInfo byref): waits
+        run concurrently outside the device lock."""
+        tl = self._tls
+        try:
+            return tl.wv, tl.wi
+        except AttributeError:
+            tl.wv = vk.uint64(0)
+            tl.info = vk.VkSemaphoreWaitInfo(
+                sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, semaphoreCount=1,
+                pSemaphores=self.timeline.ptr, pValues=tl.wv.ptr)
+            tl.wi = tl.info.ref
+            return tl.wv, tl.wi
+
+    def begin_outside(self) -> None:
+        """Under ``_lock``: this thread is about to wait outside it (close()
+        drains such waiters before destroying the semaphore)."""
+        with self._outside_cv:
+            self._outside += 1
+
+    def wait_outside(self, value: int, op: str) -> None:
+        """After begin_outside() and releasing ``_lock``: wait for a value
+        already handed to the driver."""
+        try:
+            self.wait_value(value, op, flushed=True)
+        finally:
+            with self._outside_cv:
+                self._outside -= 1
+                if not self._outside:
+                    self._outside_cv.notify_all()
+
+    def wait_value(self, value: int, op: str, flushed: bool = False) -> None:
         """Wait for the timeline to reach ``value``: spin up to the budget,
         then block. §1.5. ``value == 0`` is the "never submitted" sentinel.
 
@@ -669,10 +708,10 @@ class Device:
         """
         if value == 0:
             return
-        if value > self._flushed:
+        if not flushed and value > self._flushed:
             self.flush(op)
-        self._wait_value.value = value
-        wi = self._wait_info.ref
+        wv, wi = self._wait_ref()
+        wv.value = value
         d = self.device
         spin = self._spin_ns
         wait = self._raw_wait
@@ -710,12 +749,21 @@ class Device:
             self._reap(value)
 
     def wait_idle(self) -> None:
-        """Block until every submission on this device has retired."""
-        with self.lock:
-            self.wait_value(self.last_signal, 'Device.wait_idle')
-            # Holding the lock, nobody is between validation and submit, and
-            # everything submitted has completed: every retired buffer can go.
-            self._reap(self.last_signal + 1)
+        """Block until every submission made before the call has retired
+        (waiting outside the device lock, so other threads keep going)."""
+        op = 'Device.wait_idle'
+        with self._lock:
+            if self.closed:
+                return
+            self.flush(op)
+            v = self.last_signal
+            self.begin_outside()
+        self.wait_outside(v, op)
+        with self._lock:
+            if self.last_signal == v:
+                # Nothing submitted since, and nobody is between validation
+                # and submit: every retired buffer can go.
+                self._reap(v + 1)
 
     # ---- deferred destruction ---------------------------------------------
 
@@ -727,17 +775,17 @@ class Device:
         """Tensor finalizer: queue the allocation for destruction once no
         submission can still use it, and destroy whatever is already safe.
 
-        Never takes ``dev.lock``, so dropping a tensor does not wait for
+        Never takes ``dev._lock``, so dropping a tensor does not wait for
         another thread's GPU work. The stamp is the last timeline value
         that may still reference the buffer: ``last_signal`` if the device
         lock is free (nobody is between validation and submit), else one
         more, for the submission the lock holder may still make with it.
         """
-        if self.lock.acquire(blocking=False):
+        if self._lock.acquire(blocking=False):
             try:
                 stamp = self.last_signal
             finally:
-                self.lock.release()
+                self._lock.release()
         else:
             stamp = self.last_signal + 1
         with self._gy_lock:
@@ -751,7 +799,7 @@ class Device:
 
     def retire_buffer(self, buf, mem) -> None:
         """Destroy an internal buffer once every submission made so far has
-        completed. Call under ``dev.lock`` (no submission is being prepared)."""
+        completed. Call under ``dev._lock`` (no submission is being prepared)."""
         with self._gy_lock:
             self._graveyard.append((self.last_signal, buf, mem))
 
@@ -773,7 +821,7 @@ class Device:
     def trim(self) -> None:
         """Return the memory pool's cached, unused memory to the driver
         (after reaping whatever the GPU has finished with)."""
-        with self.lock:
+        with self._lock:
             self._reap(self.completed_value())
             if self._pool is not None:
                 self._pool.trim()
@@ -825,11 +873,12 @@ class Device:
             check(r, f'{op}: begin')
         return cmd
 
-    def _xfer_finish(self, cmd, op: str, wait: bool = True) -> None:
-        """End and queue behind every earlier submission; with ``wait``, flush
-        and block until done. The value is claimed before the call and given
-        back if the driver refuses the submit; a waited transfer records it
-        as pending before the wait (see _xfer_ready)."""
+    def _xfer_finish(self, cmd, op: str, wait: bool = True) -> int:
+        """End and queue behind every earlier submission; returns its value.
+        With ``wait`` it is also flushed and recorded as the pending transfer
+        (see _xfer_ready): the caller waits for it outside ``_lock``. The
+        value is claimed before the call and given back if the driver
+        refuses the submit."""
         if self.uma:  # tensors are read in place: make the writes host-visible
             _vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                                   vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
@@ -841,18 +890,16 @@ class Device:
         s = self.enqueue(self._xfer_handles[i], op, check_idle=not wait)
         self._xfer_sig[i] = s
         self._xfer_i = i ^ 1
-        if not wait:
-            return
-        self.flush(op)  # joins any deferred kernel work; gives the value back on failure
-        self._xfer_pending = s
-        self.wait_value(s, op)
-        self._xfer_pending = 0
+        if wait:
+            self.flush(op)  # joins any deferred kernel work; gives the value back on failure
+            self._xfer_pending = s
+        return s
 
     def _copy(self, src, dst, size: int, op: str, src_off: int = 0, dst_off: int = 0,
-              to_host: bool = False, wait: bool = True, xq: bool = False) -> None:
+              to_host: bool = False, wait: bool = True, xq: bool = False) -> int:
+        """Record and queue one buffer copy (see _xfer_finish); returns its value."""
         if xq and self.xfer_queue is not None:
-            self._xq_copy(src, dst, size, op, src_off, dst_off, to_host)
-            return
+            return self._xq_copy(src, dst, size, op, src_off, dst_off, to_host)
         cmd = self._xfer_begin(op)
         rg = self._x_region
         rg.srcOffset, rg.dstOffset, rg.size = src_off, dst_off, size
@@ -861,13 +908,13 @@ class Device:
             _vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                                   vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                                   self._x_host_barrier_ref, 0, None, 0, None)
-        self._xfer_finish(cmd, op, wait)
+        return self._xfer_finish(cmd, op, wait)
 
     def _xq_copy(self, src, dst, size: int, op: str, src_off: int, dst_off: int,
-                 to_host: bool) -> None:
-        """A waited copy on the copy-engine queue, in timeline order with
-        everything else (write / read only: zero and copy_ run 10-20x faster
-        on the compute queue)."""
+                 to_host: bool) -> int:
+        """A copy on the copy-engine queue, in timeline order with everything
+        else (write / read only: zero and copy_ run 10-20x faster on the
+        compute queue). Submitted and recorded as pending; the caller waits."""
         i = self._xq_i
         if self._xq_sig[i] > self.completed:
             self.wait_value(self._xq_sig[i], f'{op}: transfer reuse')
@@ -886,7 +933,12 @@ class Device:
         self._xq_sig[i] = s
         self._xq_i = i ^ 1
         self._xfer_pending = s
-        self.wait_value(s, op)
+        return s
+
+    def _xfer_wait(self, s: int, op: str) -> None:
+        """Wait (outside ``_lock``, after begin_outside) for a transfer that
+        uses staging or a transfer ring; clears the pending mark."""
+        self.wait_outside(s, op)
         self._xfer_pending = 0
 
     def write(self, tensor: 'Tensor', array) -> None:
@@ -896,59 +948,78 @@ class Device:
         if a.shape != tensor.shape:
             raise InvalidError(f'write: array shape {a.shape} != tensor shape {tensor.shape}')
         op = 'Tensor.write'
-        with self.lock:
-            _live(tensor, op)
-            _writable(tensor, op)
-            n = tensor.nbytes
-            if n == 0:
+        with self._xfer_lock:
+            with self._lock:
+                _live(tensor, op)
+                _writable(tensor, op)
+                n = tensor.nbytes
+                if n == 0:
+                    return
+                self._xfer_ready(op)
+                if tensor._host is not None:  # UMA: in place, once queued work is done
+                    self.flush(op)
+                    v = self.last_signal
+                    self.begin_outside()
+                else:
+                    buf, _, cap, view = self._staging_view(n)
+                    cap = min(cap, STAGING_CAP)  # chunk size
+            if tensor._host is not None:
+                self.wait_outside(v, op)
+                with self._lock:
+                    _live(tensor, op)
+                    np.copyto(tensor._host.view(tensor.dtype).reshape(tensor.shape), a,
+                              casting='unsafe')
+                    tensor.version += 1
                 return
-            if tensor._host is not None:  # UMA: in place, once queued work is done
-                self.flush(op)
-                self.wait_value(self.last_signal, op)
-                np.copyto(tensor._host.view(tensor.dtype).reshape(tensor.shape), a,
-                          casting='unsafe')
-                tensor.version += 1
-                return
-            self._xfer_ready(op)
-            buf, _, cap, view = self._staging_view(n)
-            cap = min(cap, STAGING_CAP)  # chunk size
+            # Staging is ours (_xfer_lock): fill it without the device lock.
             if a.dtype == tensor.dtype and a.flags.c_contiguous:
                 src = a.reshape(-1).view(np.uint8)
             elif n <= cap:  # cast / reorder straight into staging: one pass, no temporary
                 np.copyto(view[:n].view(tensor.dtype).reshape(tensor.shape), a, casting='unsafe')
-                tensor.version += 1
-                self._copy(buf, tensor.buffer, n, op, xq=True)
-                return
+                src = None
             else:
                 src = np.ascontiguousarray(a, dtype=tensor.dtype).reshape(-1).view(np.uint8)
-            tensor.version += 1
             for off in range(0, n, cap):
-                if off:
-                    _live(tensor, op)  # freed by another thread mid-transfer
                 k = min(cap, n - off)
-                view[:k] = src[off:off + k]
-                self._copy(buf, tensor.buffer, k, op, dst_off=off, xq=True)
+                if src is not None:
+                    view[:k] = src[off:off + k]
+                with self._lock:
+                    _live(tensor, op)  # freed by another thread mid-transfer
+                    if not off:
+                        tensor.version += 1
+                    s = self._copy(buf, tensor.buffer, k, op, dst_off=off, xq=True)
+                    self.begin_outside()
+                self._xfer_wait(s, op)
 
     def read(self, tensor: 'Tensor') -> np.ndarray:
         op = 'Tensor.numpy'
-        with self.lock:
-            _live(tensor, op)
-            n = tensor.nbytes
-            if n == 0:
-                return np.zeros(tensor.shape, tensor.dtype)
-            if tensor._host is not None:  # UMA: every recording ends with a host barrier
-                self.flush(op)
-                self.wait_value(self.last_signal, op)
-                return tensor._host.view(tensor.dtype).reshape(tensor.shape).copy()
-            self._xfer_ready(op)
-            buf, mem, cap, view, flags = self._readback_view(n)
-            cap = min(cap, STAGING_CAP)  # chunk size
+        with self._xfer_lock:
+            with self._lock:
+                _live(tensor, op)
+                n = tensor.nbytes
+                if n == 0:
+                    return np.zeros(tensor.shape, tensor.dtype)
+                self._xfer_ready(op)
+                if tensor._host is not None:  # UMA: every recording ends with a host barrier
+                    self.flush(op)
+                    v = self.last_signal
+                    self.begin_outside()
+                else:
+                    buf, mem, cap, view, flags = self._readback_view(n)
+                    cap = min(cap, STAGING_CAP)  # chunk size
+            if tensor._host is not None:
+                self.wait_outside(v, op)
+                with self._lock:
+                    _live(tensor, op)
+                    return tensor._host.view(tensor.dtype).reshape(tensor.shape).copy()
             out = np.empty(n, np.uint8)
             for off in range(0, n, cap):
-                if off:
-                    _live(tensor, op)  # freed by another thread mid-transfer
                 k = min(cap, n - off)
-                self._copy(tensor.buffer, buf, k, op, src_off=off, to_host=True, xq=True)
+                with self._lock:
+                    _live(tensor, op)  # freed by another thread mid-transfer
+                    s = self._copy(tensor.buffer, buf, k, op, src_off=off, to_host=True, xq=True)
+                    self.begin_outside()
+                self._xfer_wait(s, op)
                 if not flags & _HC:
                     rng = vk.VkMappedMemoryRange(sType=vk.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                                                  memory=mem, offset=0, size=vk.VK_WHOLE_SIZE)
@@ -959,32 +1030,44 @@ class Device:
 
     def fill_zero(self, tensor: 'Tensor') -> None:
         op = 'Tensor.zero'
-        with self.lock:
-            _live(tensor, op)
-            _writable(tensor, op)
-            if tensor.nbytes == 0:
-                return
-            self._xfer_ready(op)
-            tensor.version += 1
-            cmd = self._xfer_begin(op)
-            _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0)
-            # No host-visible result: under async it just queues (the timeline
-            # orders it before everything submitted later).
-            self._xfer_finish(cmd, op, wait=not knobs.async_dispatch())
+        sync = not knobs.async_dispatch()
+        with self._xfer_lock:
+            with self._lock:
+                _live(tensor, op)
+                _writable(tensor, op)
+                if tensor.nbytes == 0:
+                    return
+                self._xfer_ready(op)
+                tensor.version += 1
+                cmd = self._xfer_begin(op)
+                _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0)
+                # No host-visible result: under async it just queues (the
+                # timeline orders it before everything submitted later).
+                s = self._xfer_finish(cmd, op, wait=sync)
+                if sync:
+                    self.begin_outside()
+            if sync:
+                self._xfer_wait(s, op)
 
     def copy(self, src: 'Tensor', dst: 'Tensor') -> None:
         if src.nbytes != dst.nbytes:
             raise InvalidError(f'copy: {src.nbytes} bytes into {dst.nbytes}')
         op = 'Tensor.copy_'
-        with self.lock:
-            _live(src, f'{op} src')
-            _live(dst, f'{op} dst')
-            _writable(dst, op)
-            if src.nbytes == 0:
-                return
-            self._xfer_ready(op)
-            dst.version += 1
-            self._copy(src.buffer, dst.buffer, src.nbytes, op, wait=not knobs.async_dispatch())
+        sync = not knobs.async_dispatch()
+        with self._xfer_lock:
+            with self._lock:
+                _live(src, f'{op} src')
+                _live(dst, f'{op} dst')
+                _writable(dst, op)
+                if src.nbytes == 0:
+                    return
+                self._xfer_ready(op)
+                dst.version += 1
+                s = self._copy(src.buffer, dst.buffer, src.nbytes, op, wait=sync)
+                if sync:
+                    self.begin_outside()
+            if sync:
+                self._xfer_wait(s, op)
 
     # ---- tensor constructors ------------------------------------------------
 
@@ -1014,10 +1097,15 @@ class Device:
         Order matters: kernel objects and buffers must be gone before
         vkDestroyDevice (some drivers crash otherwise).
         """
-        with self.lock:
+        with self._xfer_lock, self._lock:
             if self.closed:
                 return
             self.flush('Device.close')
+            # Threads waiting outside the lock hold no resources but the
+            # timeline semaphore: let them finish before it goes.
+            with self._outside_cv:
+                while self._outside:
+                    self._outside_cv.wait()
             vk.vkDeviceWaitIdle(self.device)
             if self.kernel is not None:
                 self.kernel.release()

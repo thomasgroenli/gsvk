@@ -176,7 +176,7 @@ class FreedTensors(unittest.TestCase):
         held, release = threading.Event(), threading.Event()
 
         def hold():
-            with dev.lock:
+            with dev._lock:
                 held.set()
                 release.wait(5)
         th = threading.Thread(target=hold)
@@ -233,10 +233,10 @@ class FailurePaths(unittest.TestCase):
         real = type(dev).wait_value
         state = {'armed': True}
 
-        def interrupt_once(self_, value, op):
+        def interrupt_once(self_, value, op, **kw):
             if state.pop('armed', False):
                 raise KeyboardInterrupt
-            return real(self_, value, op)
+            return real(self_, value, op, **kw)
         with mock.patch.object(type(dev), 'wait_value', interrupt_once):
             with self.assertRaises(KeyboardInterrupt):
                 a.write(np.full(4096, 1, np.float32))

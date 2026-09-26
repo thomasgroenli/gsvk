@@ -397,15 +397,20 @@ class RingSlot:
         # HOST_COHERENT: the submission is the host-write → device-read sync point.
         self.meta_view[:len(meta)] = meta
 
-    def submit(self, op: str, wait: bool) -> None:
-        """Queue this slot's cmd buffer on the device (Device.enqueue);
-        with ``wait``, block until it completes. If the batch it joins is
-        refused, the device restores this slot's previous signal value."""
+    def submit(self, op: str, wait: bool) -> int:
+        """Queue this slot's cmd buffer on the device (Device.enqueue) and
+        return its timeline value; with ``wait`` (sync mode), block until it
+        completes. The wait stays under the device lock: with two threads
+        in sync mode, waiting outside it measured -0..-26% for 30-40 us calls
+        and a bimodal -30..+20% for 95-420 us calls (RTX 3090). If the batch
+        it joins is refused, the device restores this slot's previous
+        signal value."""
         dev = self.dev
         s = dev.enqueue(self.cmd_handle, op, undo=(self, self.signal_value), check_idle=not wait)
         self.signal_value = s
         if wait:
             dev.wait_value(s, op)
+        return s
 
     def wait(self, op: str) -> None:
         self.dev.wait_value(self.signal_value, op)
@@ -989,10 +994,8 @@ class Kernel:
         sync = not knobs.async_dispatch()
         out.version += 1
         slot.submit(op, wait=sync)
-        if do_ts:
+        if do_ts:  # read when the slot is reclaimed, or by wait_idle
             slot.ts_pending = (adjoint, prep.ndim, prep.n_samples)
-            if sync:
-                self._read_ts(slot)
 
     def _fill_apply_writes(self, slot, tpb, x_encoded, primal, dual, lay) -> None:
         """Bindings 0..4 (types and the meta binding 5 are preset)."""
@@ -1241,8 +1244,13 @@ class Kernel:
         rejected before recording, so none can replay against a freed tensor.
         """
         self.dev.wait_idle()
+        self.collect_timestamps()
+
+    def collect_timestamps(self) -> None:
+        """Read the timestamps of every retired apply still holding them."""
+        done = self.dev.completed_value()
         for s in sorted(self.apply_ring, key=lambda s: s.signal_value):
-            if s.ts_pending is not None:
+            if s.ts_pending is not None and s.signal_value <= done:
                 self._read_ts(s)
 
     def release(self) -> None:
@@ -1511,14 +1519,14 @@ def _lock_of(t, what: str):
     destroying a buffer between the liveness check and the recording."""
     if not isinstance(t, Tensor):
         raise InvalidError(f'{what}: expected gsvk.Tensor, got {type(t).__name__}')
-    return t.device.lock
+    return t.device._lock
 
 
 def kernel_for(dev: Device) -> Kernel:
     """The device's kernel cache, built on first use."""
     k = dev.kernel
     if k is None:
-        with dev.lock:
+        with dev._lock:
             if dev.kernel is None:
                 dev.kernel = Kernel(dev)
             k = dev.kernel
@@ -1555,21 +1563,22 @@ def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = 
             epoch = dev.free_epoch
             if prep.epoch != epoch and _all_alive(tpb, x_encoded, primal, dual):
                 prep.epoch = epoch
-            if prep.epoch == epoch:
+            if prep.epoch != epoch:
+                prep = None
+            else:
                 k.run(prep, tpb, x_encoded, primal, dual)
-                return
-        epoch = dev.free_epoch  # snapshot before the liveness checks
-        dev = validate_apply_inputs(tpb, x_encoded, primal, dual)
-        k = kernel_for(dev)
-        prep = k.prepare(tpb, x_encoded, primal, dual, adjoint, accumulate)
         if prep is None:
-            return
-        if key is not None:
-            if len(k.preps) >= PREP_CACHE_MAX:
-                k.preps.clear()
-            prep.epoch = epoch
-            k.preps[key] = prep
-        k.run(prep, tpb, x_encoded, primal, dual)
+            epoch = dev.free_epoch  # snapshot before the liveness checks
+            dev = validate_apply_inputs(tpb, x_encoded, primal, dual)
+            k = kernel_for(dev)
+            prep = k.prepare(tpb, x_encoded, primal, dual, adjoint, accumulate)
+            if prep is not None:
+                if key is not None:
+                    if len(k.preps) >= PREP_CACHE_MAX:
+                        k.preps.clear()
+                    prep.epoch = epoch
+                    k.preps[key] = prep
+                k.run(prep, tpb, x_encoded, primal, dual)
 
 
 def _all_alive(tpb, x_encoded, primal, dual) -> bool:
@@ -1588,6 +1597,7 @@ def encode(axes, x_world: Tensor, x_encoded: Tensor) -> None:
         kernel_for(dev).encode(axes, x_world, x_encoded)
 
 
+
 def histogram(axes, x_encoded: Tensor, sample_indices: Tensor, bucket_offsets: Tensor) -> None:
     """Counting-sort metadata over the composite (row-major) bucket key.
 
@@ -1600,12 +1610,14 @@ def histogram(axes, x_encoded: Tensor, sample_indices: Tensor, bucket_offsets: T
         kernel_for(dev).histogram(axes, x_encoded, sample_indices, bucket_offsets)
 
 
+
 def permute(src: Tensor, dst: Tensor, sample_indices: Tensor, inverse: bool = False) -> None:
     """Gather (``dst[i] = src[si[i]]``) or, with ``inverse``, scatter
     (``dst[si[i]] = src[i]``) whole rows. ``src`` and ``dst`` must not alias."""
     with _lock_of(src, 'permute: src'):
         dev, lanes = validate_permute_inputs(src, dst, sample_indices)
         kernel_for(dev).permute(src, dst, sample_indices, lanes, inverse)
+
 
 
 def flush(dev: Device | None = None) -> None:
@@ -1616,7 +1628,7 @@ def flush(dev: Device | None = None) -> None:
     for d in ([dev] if dev is not None else list(_devices.values())):
         if d.closed:
             continue
-        with d.lock:
+        with d._lock:
             d.flush()
 
 
@@ -1626,11 +1638,10 @@ def wait_idle(dev: Device | None = None) -> None:
     for d in ([dev] if dev is not None else list(_devices.values())):
         if d.closed:
             continue
-        with d.lock:
-            if d.kernel is not None:
-                d.kernel.wait_idle()
-            else:
-                d.wait_idle()
+        d.wait_idle()  # outside the device lock
+        with d._lock:
+            if not d.closed and d.kernel is not None:
+                d.kernel.collect_timestamps()
 
 
 def release(dev: Device | None = None) -> None:
@@ -1639,7 +1650,7 @@ def release(dev: Device | None = None) -> None:
     for d in ([dev] if dev is not None else list(_devices.values())):
         if d.closed:
             continue
-        with d.lock:
+        with d._lock:
             if d.kernel is not None:
                 d.kernel.release()
                 d.kernel = None

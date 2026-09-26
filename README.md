@@ -74,6 +74,29 @@ with the same default except `GS_VK_TUNED_ASYNC` (on here; see below).
 [docs/TUNING.md](docs/TUNING.md) has the table, the measurements behind
 each default, and the driver-quirk notes.
 
+## Threads and multiple GPUs
+
+- **One device, several threads.** Calls from any thread are safe. Each
+  device serializes its host-side work under one lock, and the GPU runs
+  everything in submission order on one timeline.
+- **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`,
+  `copy_`) and `wait_idle` wait outside the device lock, so a large
+  `numpy()` in one thread does not stall another thread's kernel calls. On
+  an RTX 3090, an async `apply` loop went from 25–28k to 56–60k calls/s
+  next to a thread reading 16 MB in a loop.
+- **Sync mode.** With `GS_VK_TUNED_ASYNC=0`, kernel calls wait under the
+  lock. With two threads, waiting outside it measured 0–26% slower for
+  30–40 µs calls, and neither reliably better nor worse for longer ones.
+- **Freeing tensors.** Dropping or freeing a tensor never waits for the
+  device lock or the GPU. Its memory is reclaimed once the GPU has finished
+  with it.
+- **Several GPUs.** Use one thread per device and call `gsvk.wait_idle(dev)`
+  with the device: `gsvk.wait_idle()` with no argument drains every device.
+- **The GIL.** A CPU-bound Python thread in the same process holds the GIL
+  for up to the switch interval (5 ms) between the submitting thread's
+  calls. That made sync calls 31–73× slower in the audit.
+  `sys.setswitchinterval(1e-4)` restores most of the rate.
+
 ## Differences from the C kernel
 
 - **Asynchronous by default, no `stream` argument.** Kernel calls return once
