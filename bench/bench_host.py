@@ -22,7 +22,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run from a checkout
 
 import gsvk  # noqa: E402
-from gsvk import kernel as K  # noqa: E402
+from gsvk import _kernel as K  # noqa: E402
+from gsvk import _ring  # noqa: E402
+from gsvk.validate import validate_apply_inputs  # noqa: E402
 
 PERIODS = (1, 2, 3, 5, 9)
 
@@ -67,7 +69,7 @@ def main():
         records[0] += 1
         return record_body(self, *a, **kw)
 
-    K.RingSlot.submit, K.Kernel._record_apply_body = _stub_submit, counting
+    _ring.RingSlot.submit, K.Kernel._record_apply_body = _stub_submit, counting
     print(f'{dev}  host only (submit stubbed)  n_samples={n} channels={nch} order={order}')
     print('  µs per call, min / median of repeats; rec = recordings per call')
     for ndim in args.ndim:
@@ -88,7 +90,7 @@ def main():
             lo, med = time_us(fn, args.iters, args.repeat)
             rate = records[0] / (i[0] or 1)
             print(f'  {ndim}D apply period {period}: {lo:7.1f} / {med:7.1f}   rec {rate:4.2f}')
-        lo, med = time_us(lambda: K.validate_apply_inputs(tpb, x, primal, duals[0]),
+        lo, med = time_us(lambda: validate_apply_inputs(tpb, x, primal, duals[0]),
                           args.iters, args.repeat)
         print(f'  {ndim}D   of which validate_apply_inputs: {lo:5.1f} / {med:5.1f}')
 

@@ -1,0 +1,907 @@
+"""The per-device kernel (the C ``device_cache``): apply / encode /
+histogram / permute recording, the recording and concat caches, and the
+validated-call preps. Public entry points are in gsvk.kernel."""
+
+from __future__ import annotations
+
+import collections
+import ctypes
+import itertools
+import logging
+import sys
+
+import numpy as np
+import volkano as vk
+
+from . import knobs
+from ._abi import (
+    _AM,
+    _APPLY_BINDINGS,
+    _EM_KV_OFFSET,
+    _EM_N_KNOTS,
+    _ENCODE_BINDINGS,
+    _SSBO,
+    _UBO,
+    APPLY_META_INTS,
+    ENCODE_META_INTS,
+    INT32_MAX,
+    LOCAL_SIZE_X,
+    SCAN_TILE,
+)
+from ._perf import _PerfQuery
+from ._pipeline import (
+    PipelineSlot,
+    _load_pipeline_cache,
+    _load_spv,
+    _save_pipeline_cache,
+    pipeline_stats_fns,
+    required_subgroup_ops,
+)
+from ._ring import (
+    _COMPUTE,
+    _MB_T2C_RW,
+    _SIMULTANEOUS,
+    _ST_BOTTOM,
+    _ST_COMPUTE,
+    _ST_TOP,
+    _ST_TRANSFER,
+    _WHOLE,
+    RingSlot,
+    _align_up,
+    _barrier,
+    _begin,
+    _compute_to_compute,
+    _end,
+    _last_use,
+    _record_flags,
+    _Scratch,
+    _vkCmdBindDescriptorSets,
+    _vkCmdBindPipeline,
+    _vkCmdCopyBuffer,
+    _vkCmdDispatch,
+    _vkCmdFillBuffer,
+    _vkCmdResetQueryPool,
+    _vkCmdWriteTimestamp,
+    _vkUpdateDescriptorSets,
+)
+from ._vk import check, device_command, handle_value, void_ptr
+from .basis import bucket_count
+from .device import Device, Tensor
+from .errors import InvalidError, UnsupportedError
+
+log = logging.getLogger('gsvk')
+
+RING_SIZE = 4        # recordings kept per encode-family op (encode, histogram, permute)
+APPLY_RECORDINGS = 8  # apply recordings kept (key-indexed LRU)
+CONCAT_ENTRIES = 8   # concatenated source sets kept (LRU)
+HIST_SMEM_SAMPLES_PER_WG = 4096   # shared-memory count: samples per workgroup (grid stride)
+
+
+class _ApplyPrep:
+    """An apply call's derived state (Kernel.prepare). No tensor references:
+    run() takes the call's tensors, which the cache key identifies."""
+    __slots__ = ('meta', 'lay', 'pipe', 'spec', 'groups', 'ndim', 'n_samples', 'adjoint',
+                 'overwrite', 'rbase', 'concat_key', 'concat_offsets', 'concat_bytes', 'epoch')
+
+
+#: Validated-call cache size per kernel (cleared when full).
+PREP_CACHE_MAX = 256
+_CA_REFUSED: set = set()  # (TILE_K, WG_SIZE) shapes already warned about
+
+
+class _Concat:
+    """Per-dim source tensors concatenated into one device buffer (the
+    shaders take one coefficient, one table and one knot binding).
+
+    Keyed by the sources' uids, so the fill copies never change: they are
+    recorded once and resubmitted, ahead of the consumer, only when a
+    source's version differs from what the buffer holds. The timeline
+    orders the refill after every earlier reader.
+    """
+    __slots__ = ('id', 'buf', 'mem', 'cmd', 'cmd_handle', 'versions', 'signal',
+                 'simultaneous')
+
+
+class _ApplyLayout:
+    """Where each dim's coefs / table live for one apply call.
+
+    ndim == 1 binds the basis tensors directly. ndim > 1 binds a concat
+    buffer (``concat``): coefs at 0, tables from ``table_base``, rounded up
+    to minStorageBufferOffsetAlignment so the table descriptor sub-range is
+    legal (offsets below are in elements).
+    """
+    __slots__ = ('coef_offsets', 'table_offsets', 'coef_floats', 'coefs_bytes',
+                 'table_base', 'table_bytes', 'concat')
+
+    def __init__(self, tpb, align: int):
+        self.coef_offsets, self.table_offsets = [], []
+        nc = nt = 0
+        for b in tpb:
+            self.coef_offsets.append(nc)
+            self.table_offsets.append(nt)
+            nc += b.coefficients.nbytes // 4
+            nt += b.table.nbytes // 4
+        self.coef_floats = nc
+        self.coefs_bytes = 4 * nc
+        self.table_base = _align_up(self.coefs_bytes, align)
+        self.table_bytes = 4 * nt
+        self.concat = None
+
+
+# ---------------------------------------------------------------------------
+# Kernel (device cache)
+# ---------------------------------------------------------------------------
+
+class Kernel:
+    """Per-device kernel state — the C ``device_cache``."""
+
+    def __init__(self, dev: Device):
+        self.dev = dev
+        d = dev.device
+        props = dev.props
+        self.max_smem_floats_per_wg = int(props.limits.maxComputeSharedMemorySize) // 4
+        self.max_group_x = int(props.limits.maxComputeWorkGroupCount[0])
+        self.max_group_y = int(props.limits.maxComputeWorkGroupCount[1])
+        self.ssbo_align = max(4, int(props.limits.minStorageBufferOffsetAlignment))
+        log.info('[vk_tuned] device %d: %s (%s, vendor=0x%04x, max_smem=%d bytes / %d floats per WG)',
+                 dev.index, dev.name, dev.type, int(props.vendorID),
+                 int(props.limits.maxComputeSharedMemorySize), self.max_smem_floats_per_wg)
+
+        self.use_atomic_float = dev.has_atomic_float and not knobs.force_cas()
+        base = 'kernel_apply_tuned_af' if self.use_atomic_float else 'kernel_apply_tuned'
+        # Loading a module whose capabilities the device lacks is invalid even
+        # if CLUSTER_ADD=0 strips the code, so the module is chosen by the
+        # subgroup ops it declares: _grp (grouped adjoint scatter, adds
+        # shuffle + ballot), plain, or _nosg (none).
+        self.subgroup_size, supported = self._subgroup_props()
+        if knobs.force_no_subgroup():
+            supported = 0
+        names = [base, base + '_nosg']
+        if knobs.group_reduce(dev.type):
+            names.insert(0, base + '_grp')
+        for name in names:
+            need = required_subgroup_ops(_load_spv(name))
+            if need & supported == need:
+                break
+        self.apply_spv_name = name
+        self.group_reduce = name.endswith('_grp')
+        self.subgroup_caps_ok = not name.endswith('_nosg')
+        if not self.subgroup_caps_ok:
+            log.warning('[vk_tuned] device %d: subgroup ops %#x not all supported on compute; '
+                        'CLUSTER_ADD disabled, adjoint apply uses plain per-lane atomics.',
+                        dev.index, required_subgroup_ops(_load_spv(base)))
+        limits = props.limits
+        self.max_wg_invocations = int(limits.maxComputeWorkGroupInvocations)
+        self.max_wg_size_x = int(limits.maxComputeWorkGroupSize[0])
+        self.max_smem_bytes = int(limits.maxComputeSharedMemorySize)
+        self.push_descriptor = None
+        if dev.has_push_descriptor and not knobs.force_no_push_descriptor():
+            self.push_descriptor = device_command(d, 'vkCmdPushDescriptorSetKHR')
+        use_push = self.push_descriptor is not None
+
+        self.perf = _PerfQuery.create(self) if knobs.perf_enabled() else None
+
+        cpci = vk.VkCommandPoolCreateInfo(
+            sType=vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            flags=vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            queueFamilyIndex=dev.queue_family)
+        self.cmd_pool = vk.VkCommandPool()
+        check(vk.vkCreateCommandPool(d, cpci.ref, None, self.cmd_pool.ref), 'vkCreateCommandPool')
+
+        # Descriptor pool only for the non-push-descriptor apply path.
+        self.desc_pool = vk.VkDescriptorPool()
+        if not use_push:
+            sizes = (vk.VkDescriptorPoolSize * 2)()
+            sizes[0].type, sizes[0].descriptorCount = _SSBO, APPLY_RECORDINGS * 5 + 4
+            sizes[1].type, sizes[1].descriptorCount = _UBO, APPLY_RECORDINGS
+            dpci = vk.VkDescriptorPoolCreateInfo(
+                sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=APPLY_RECORDINGS,
+                poolSizeCount=2, pPoolSizes=sizes)
+            check(vk.vkCreateDescriptorPool(d, dpci.ref, None, self.desc_pool.ref),
+                  'vkCreateDescriptorPool')
+
+        self.pipeline_cache = _load_pipeline_cache(dev)
+        stats_fns = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
+
+        self.apply_slot = PipelineSlot(
+            dev, self.apply_spv_name, _APPLY_BINDINGS, use_push, self.pipeline_cache, stats_fns)
+
+        # Encode/histogram/permute pipelines use push descriptors exclusively;
+        # without the extension they stay unavailable (host fallback:
+        # gsvk.reference.encode). §4.
+        self.encode_slots: dict[str, PipelineSlot] = {}
+        if use_push:
+            for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',
+                         'indices', 'permute', 'unpermute'):
+                self.encode_slots[name] = PipelineSlot(
+                    dev, f'kernel_{name}_tuned', _ENCODE_BINDINGS, True, self.pipeline_cache,
+                    stats_fns)
+
+        self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 6, i)
+                           for i in range(APPLY_RECORDINGS)]
+        self._apply_index: dict = {}   # recording key -> slot
+        self.preps: dict = {}          # call identity -> _ApplyPrep (validated-call cache)
+        self._tick = 0
+        if not use_push:
+            for s in self.apply_ring:
+                dsai = vk.VkDescriptorSetAllocateInfo(
+                    sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    descriptorPool=self.desc_pool, descriptorSetCount=1,
+                    pSetLayouts=self.apply_slot.dsl.ptr)
+                check(vk.vkAllocateDescriptorSets(d, dsai.ref, s.ds.ref),
+                      'vkAllocateDescriptorSets')
+        for s in self.apply_ring:
+            s.preset(_APPLY_BINDINGS, 5)
+        # Histogram scratch, shared by every histogram recording (P4).
+        self.hist_cursors = _Scratch(dev)    # per-bucket cursors (indices, atomic mode)
+        self.hist_rank = _Scratch(dev)       # per-sample rank (rank mode)
+        self.hist_partials = _Scratch(dev)   # per-tile sums of the 3-pass scan
+
+        # One recording cache per encode-family op: a sort iteration runs 5
+        # ops, so a shared ring of 4 would evict on every call.
+        self.enc_rings: dict[str, list] = {}
+        self._enc_index: dict[str, dict] = {}
+        if self.encode_slots:
+            for name in ('encode', 'histogram', 'permute'):
+                ring = [RingSlot(dev, self.cmd_pool, ENCODE_META_INTS, 5, i)
+                        for i in range(RING_SIZE)]
+                for s in ring:
+                    s.preset(_ENCODE_BINDINGS, 4)
+                self.enc_rings[name] = ring
+                self._enc_index[name] = {}
+
+        # Timestamp query pool: 2 per apply slot. §5 (GS_VK_TUNED_DEBUG).
+        self.ts_period_ns = float(props.limits.timestampPeriod)
+        self.query_pool = vk.VkQueryPool()
+        self.ts_supported = False
+        n = vk.uint32()
+        vk.vkGetPhysicalDeviceQueueFamilyProperties(dev.phys, n.ref, None)
+        qfp = (vk.VkQueueFamilyProperties * n.value)()
+        vk.vkGetPhysicalDeviceQueueFamilyProperties(dev.phys, n.ref, qfp)
+        if int(qfp[dev.queue_family].timestampValidBits) > 0:
+            qpci = vk.VkQueryPoolCreateInfo(sType=vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                            queryType=vk.VK_QUERY_TYPE_TIMESTAMP,
+                                            queryCount=2 * APPLY_RECORDINGS)
+            if vk.vkCreateQueryPool(d, qpci.ref, None, self.query_pool.ref) is vk.VK_SUCCESS:
+                self.ts_supported = True
+        self._ts = (ctypes.c_uint64 * 2)()
+        # Timestamps on/off (re-records on change: do_ts is in the signature);
+        # stderr print stays tied to the env knob. Bench reads gpu_times.
+        self.timestamps = self.ts_supported and knobs.debug_enabled()
+        self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, slot, gpu_ns)
+        self.last_apply_spec: tuple = ()  # spec tuple of the latest apply (bench provenance)
+
+        self._concat: collections.OrderedDict = collections.OrderedDict()
+        self._concat_cmds = [dev.allocate_command_buffer(self.cmd_pool)
+                             for _ in range(CONCAT_ENTRIES)]
+        self._concat_ids = itertools.count(1)
+
+        # Reusable scratch for apply metas and recorded copy regions.
+        self._meta = np.zeros(APPLY_META_INTS, np.int32)
+        self._region = vk.VkBufferCopy()
+        self._emeta = np.zeros(ENCODE_META_INTS, np.int32)
+
+    def _subgroup_props(self) -> tuple[int, int]:
+        """(subgroupSize, subgroup ops supported on compute; 0 if compute
+        has none). §1.11."""
+        sg = vk.VkPhysicalDeviceSubgroupProperties(
+            sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)
+        p2 = vk.VkPhysicalDeviceProperties2(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                            pNext=void_ptr(sg))
+        vk.vkGetPhysicalDeviceProperties2(self.dev.phys, p2.ref)
+        compute = bool(int(sg.supportedStages) & vk.VK_SHADER_STAGE_COMPUTE_BIT)
+        return int(sg.subgroupSize), int(sg.supportedOperations) if compute else 0
+
+    def _check_apply_resources(self, spec: tuple) -> None:
+        """A variant must fit the device's workgroup and shared-memory limits.
+        Knob overrides can exceed them (MAX_CACHED_CH=64 with WG_SIZE=256
+        needs 120 KiB), and the driver then fails or hangs instead of
+        refusing the pipeline."""
+        _, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch = spec[:6]
+        coalesce = spec[13] if len(spec) > 13 else 0
+        split = spec[14] * spec[15] if len(spec) > 15 else 1
+        if wg_size > min(self.max_wg_invocations, self.max_wg_size_x):
+            raise InvalidError(f'apply: WG_SIZE={wg_size} exceeds the device limit '
+                               f'{min(self.max_wg_invocations, self.max_wg_size_x)}')
+        smem_ch = max_cached_ch - max_register_ch
+        acc_floats = tile_k * smem_ch * wg_size if smem_ch > 0 else 1
+        stage_floats = (tile_k * wg_size * (max_cached_ch + 1)
+                        if (coalesce or split > 1) and smem_ch <= 0 else 1)
+        need = 4 * (smem_floats + acc_floats + stage_floats)
+        if need > self.max_smem_bytes:
+            raise InvalidError(
+                f'apply: variant needs {need} bytes of shared memory, device has '
+                f'{self.max_smem_bytes} (TILE_K={tile_k}, WG_SIZE={wg_size}, '
+                f'MAX_CACHED_CH={max_cached_ch}, MAX_REGISTER_CH={max_register_ch}, '
+                f'SMEM_FLOATS={smem_floats}, COALESCE_DUAL={coalesce}); '
+                f'lower the GS_VK_TUNED_* overrides')
+
+    def _check_groups(self, groups: int, op: str) -> int:
+        if groups > self.max_group_x:
+            raise InvalidError(f'{op}: {groups} workgroups exceeds device '
+                               f'maxComputeWorkGroupCount[0]={self.max_group_x}')
+        return groups
+
+    def _claim(self, ring, index: dict, key, op: str):
+        """The recording for ``key`` in ``ring`` (a key-indexed LRU); returns
+        ``(slot, hit)``.
+
+        Hit: the slot already holds key's recording and is resubmitted as-is.
+        A hit writes no meta or descriptors, so a recording made with
+        SIMULTANEOUS_USE may be resubmitted while its previous run is still
+        pending; the timeline orders the GPU side. Otherwise (sync
+        recordings, or timestamps still to be read) it waits first.
+        Miss: the least-recently-used slot that has retired is cleared for
+        re-recording (known completed value first, then one counter read;
+        only if every slot is in flight does it wait for the LRU one).
+        """
+        self._tick += 1
+        dev = self.dev
+        slot = index.get(key)
+        if slot is not None:
+            if slot.signal_value > dev.completed and (
+                    not slot.simultaneous or slot.ts_pending is not None):
+                slot.wait(f'{op}: slot reuse')
+            if slot.ts_pending is not None and slot.signal_value <= dev.completed:
+                self._read_ts(slot)
+            slot.last_use = self._tick
+            return slot, True
+        victim = None
+        for done in (dev.completed, None):
+            if done is None:
+                done = dev.completed_value()
+            for s in ring:
+                if s.signal_value <= done and (victim is None or s.last_use < victim.last_use):
+                    victim = s
+            if victim is not None:
+                break
+        if victim is None:
+            victim = min(ring, key=_last_use)
+            victim.wait(f'{op}: slot reuse')
+        if victim.ts_pending is not None:
+            self._read_ts(victim)
+        self._forget(victim, index)
+        victim.last_use = self._tick
+        return victim, False
+
+    @staticmethod
+    def _forget(slot: RingSlot, index: dict) -> None:
+        """Drop ``slot``'s recording from the cache (before any slot mutation)."""
+        if slot.key is not None and index.get(slot.key) is slot:
+            del index[slot.key]
+        slot.key = None
+
+    @staticmethod
+    def _commit(slot: RingSlot, index: dict, key, flags: int) -> None:
+        """``slot`` now holds a complete recording for ``key``."""
+        slot.key = key
+        slot.simultaneous = flags == _SIMULTANEOUS
+        index[key] = slot
+
+    def _read_ts(self, slot: RingSlot) -> None:
+        """Read a retired apply submission's timestamps. Only valid once the
+        slot's signal has been waited on: until the recorded vkCmdResetQueryPool
+        executes, the queries still hold the previous submission's values."""
+        adjoint, ndim, n_samples = slot.ts_pending
+        idx = slot.index
+        slot.ts_pending = None
+        r = vk.vkGetQueryPoolResults(self.dev.device, self.query_pool, 2 * idx, 2,
+                                     ctypes.sizeof(self._ts), self._ts, 8,
+                                     vk.VK_QUERY_RESULT_64_BIT)
+        if r is not vk.VK_SUCCESS:
+            return
+        gpu_ns = (self._ts[1] - self._ts[0]) * self.ts_period_ns
+        self.gpu_times.append((adjoint, ndim, n_samples, idx, gpu_ns))
+        if knobs.debug_enabled():
+            print(f'[vk_tuned] apply  GPU={gpu_ns / 1000.0:7.2f} us  (adjoint={int(adjoint)} '
+                  f'ndim={ndim} n={n_samples} slot={idx})', file=sys.stderr)
+
+    def _concat_for(self, key, parts, nbytes: int, op: str) -> _Concat:
+        """The concat buffer holding ``parts`` ([(tensor, byte offset)]) at
+        their current versions: a cached entry, refilled if a source changed,
+        or a new one. A (re)fill is queued before the caller's submission."""
+        c = self._concat.get(key)
+        if c is None:
+            c = self._new_concat(key, parts, nbytes, op)
+        else:
+            self._concat.move_to_end(key)
+        versions = tuple([t.version for t, _ in parts])
+        if c.versions != versions:
+            dev = self.dev
+            if c.signal > dev.completed and not c.simultaneous:
+                dev.wait_value(c.signal, f'{op}: concat refill')
+            c.signal = dev.enqueue(c.cmd_handle, f'{op}: concat fill', check_idle=False)
+            c.versions = versions
+        return c
+
+    def _new_concat(self, key, parts, nbytes: int, op: str) -> _Concat:
+        dev = self.dev
+        if len(self._concat) >= CONCAT_ENTRIES:
+            _, old = self._concat.popitem(last=False)
+            if old.signal > dev.completed:  # its fill cmd buffer is reused below
+                dev.wait_value(old.signal, f'{op}: concat evict')
+            dev.retire_buffer(old.buf, old.mem)
+            cmd = old.cmd
+        else:
+            cmd = self._concat_cmds.pop()
+        c = _Concat()
+        c.id = next(self._concat_ids)
+        c.buf, c.mem = dev.create_device_local(
+            nbytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+        c.cmd, c.cmd_handle = cmd, cmd.value
+        flags = _record_flags()
+        _begin(cmd, f'{op}: concat', flags)
+        region = self._region
+        rref = region.ref
+        region.srcOffset = 0
+        for t, off in parts:
+            region.dstOffset, region.size = off, t.nbytes
+            _vkCmdCopyBuffer(cmd, t.buffer, c.buf, 1, rref)
+        _end(cmd, f'{op}: concat', self.dev.uma)
+        c.versions, c.signal, c.simultaneous = None, 0, flags == _SIMULTANEOUS
+        self._concat[key] = c
+        return c
+
+    def _bind_descriptors(self, cmd, slot: RingSlot, pll, count: int) -> None:
+        if self.push_descriptor is not None:
+            self.push_descriptor(cmd, _COMPUTE, pll, 0, count, slot.writes)
+        else:
+            _vkCmdBindDescriptorSets(cmd, _COMPUTE, pll, 0, 1, slot.ds.ptr, 0, None)
+
+    # ---- apply ---------------------------------------------------------------
+
+    def prepare(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor,
+                adjoint: bool, accumulate: bool = True) -> _ApplyPrep | None:
+        """Everything an apply derives from its (validated) inputs' immutable
+        properties: meta, variant, dispatch size, recording-key base. None
+        for an empty call. Cached per call identity by the module-level apply."""
+        ndim = len(tpb)
+        n_samples = x_encoded.shape[0]
+        n_channels = dual.shape[1]
+        if n_samples == 0:
+            return None
+
+        lay = _ApplyLayout(tpb, self.ssbo_align)
+        meta = np.zeros(APPLY_META_INTS, np.int32)
+        meta[0], meta[1], meta[3] = n_samples, n_channels, 1 if adjoint else 0
+        num_combos = 1
+        for d, b in enumerate(tpb):
+            cp, order, degp1 = b.coefficients.shape
+            meta[_AM['coef_period'].start + d] = cp
+            meta[_AM['order'].start + d] = order
+            meta[_AM['degp1'].start + d] = degp1
+            meta[_AM['stride'].start + d] = b.stride
+            meta[_AM['table_period'].start + d] = b.table.shape[0]
+            meta[_AM['primal_extent'].start + d] = primal.shape[d]
+            meta[_AM['pstride'].start + d] = primal.strides[d]
+            if ndim > 1:
+                meta[_AM['coef_offset'].start + d] = lay.coef_offsets[d]
+                meta[_AM['table_offset'].start + d] = lay.table_offsets[d]
+            num_combos *= order
+        meta[2] = num_combos
+
+        tile_k = knobs.tile_k_value(ndim)
+        smem_floats = knobs.smem_floats_for_call(0, lay.coef_floats, self.max_smem_floats_per_wg)
+        max_cached_ch, max_register_ch = knobs.channel_tier(n_channels, ndim,
+                                                            self.dev.type == 'cpu')
+        wg_size = knobs.wg_size_value(ndim, adjoint, max_register_ch >= max_cached_ch)
+        cluster_add = knobs.cluster_add_env_decision(n_channels)
+        if cluster_add is None:
+            cluster_add = (knobs.cluster_add_default(n_channels, n_samples, primal.shape[:ndim],
+                                                     self.group_reduce, self.subgroup_size)
+                           if adjoint else 0)
+        if not (adjoint and self.subgroup_caps_ok):
+            cluster_add = 0
+        elif cluster_add and not knobs.cluster_add_allowed(tile_k, wg_size):
+            cluster_add = 0
+            if (tile_k, wg_size) not in _CA_REFUSED:
+                _CA_REFUSED.add((tile_k, wg_size))
+                log.warning('[vk_tuned] CLUSTER_ADD off at TILE_K=%d, WG_SIZE=%d: the adjoint '
+                            'scatter is only trusted at TILE_K 1, or 2 with WG <= 128 (§1.11)',
+                            tile_k, wg_size)
+        # v5-addressing fold (spec ids 7, 8): bake a table_period / stride
+        # shared by every dim; 0 / INT32_MAX select the general UBO path.
+        periods = {b.table.shape[0] for b in tpb}
+        strides = {b.stride for b in tpb}
+        spec_table_period = periods.pop() if len(periods) == 1 else 0
+        spec_stride = strides.pop() if len(strides) == 1 else INT32_MAX
+        # Spec id 9: a polynomial degree shared by every dim unrolls Horner.
+        degp1s = {b.coefficients.shape[2] for b in tpb}
+        spec_degp1 = degp1s.pop() if len(degp1s) == 1 else 0
+        # Spec id 10: dims whose table is the shared identity table (tagged
+        # and read-only, so the mask cannot go stale) skip the table load.
+        identity_mask = sum(1 << d for d, b in enumerate(tpb) if b.table.identity)
+
+        coalesce = knobs.coalesce_dual(n_channels, ndim, adjoint, max_cached_ch,
+                                       max_register_ch, self.dev.type == 'cpu')
+        cs0, cs1 = knobs.combo_split(ndim, adjoint, n_samples, [b.coefficients.shape[1] for b in tpb],
+                                     tile_k, wg_size, max_cached_ch, max_register_ch,
+                                     self.dev.type == 'cpu')
+        spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
+                cluster_add, spec_table_period, spec_stride, spec_degp1, identity_mask,
+                int(bool(adjoint)), int(not accumulate and not adjoint), coalesce, cs0, cs1)
+        if spec not in self.apply_slot.variants:
+            self._check_apply_resources(spec)
+        pipe = self.apply_slot.get(spec)
+        chunk = wg_size // (cs0 * cs1) * tile_k   # samples per workgroup per grid step
+
+        prep = _ApplyPrep()
+        prep.meta, prep.lay, prep.pipe, prep.spec = meta, lay, pipe, spec
+        group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
+        # Channel chunks across gl_WorkGroupID.y when the samples alone leave
+        # the GPU underfilled (small n, many channels).
+        group_y = min(knobs.chunk_split(n_channels, max_cached_ch, group_x, self.dev.type == 'cpu'),
+                      self.max_group_y)
+        prep.groups = (group_x, group_y)
+        prep.ndim, prep.n_samples, prep.adjoint = ndim, n_samples, bool(adjoint)
+        prep.overwrite = not accumulate
+        # Recording-key base. Tensors are identified by uid (VkBuffer handles
+        # can be recycled by the driver); the meta covers every shape and
+        # offset. For ndim > 1, run() adds the concat entry holding the bases.
+        prep.rbase = (meta.tobytes(), handle_value(pipe), prep.groups, prep.overwrite,
+                      x_encoded.uid, primal.uid, dual.uid,
+                      (tpb[0].coefficients.uid, tpb[0].table.uid) if ndim == 1 else None)
+        if ndim > 1:
+            prep.concat_key = ('apply', tuple([(b.coefficients.uid, b.table.uid) for b in tpb]))
+            prep.concat_offsets = ([4 * o for o in lay.coef_offsets]
+                                   + [lay.table_base + 4 * o for o in lay.table_offsets])
+            prep.concat_bytes = lay.table_base + lay.table_bytes
+        prep.epoch = 0
+        return prep
+
+    def apply(self, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool,
+              accumulate: bool = True) -> None:
+        """Validated inputs, no cached preparation (see the module-level apply)."""
+        prep = self.prepare(tpb, x_encoded, primal, dual, adjoint, accumulate)
+        if prep is not None:
+            self.run(prep, tpb, x_encoded, primal, dual)
+
+    def run(self, prep: _ApplyPrep, tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor) -> None:
+        """Submit a prepared apply: refresh the concat buffer (ndim > 1),
+        replay or record the recording, submit."""
+        op = 'apply'
+        dev = self.dev
+        lay = prep.lay
+        do_ts = self.timestamps
+        if prep.ndim > 1:
+            srcs = [b.coefficients for b in tpb] + [b.table for b in tpb]
+            lay.concat = self._concat_for(prep.concat_key, list(zip(srcs, prep.concat_offsets)),
+                                          prep.concat_bytes, op)
+            key = (prep.rbase, lay.concat.id, do_ts)
+        else:
+            key = (prep.rbase, do_ts)
+        self.last_apply_spec = prep.spec
+        index = self._apply_index
+        slot, hit = self._claim(self.apply_ring, index, key, op)
+        adjoint = prep.adjoint
+        out = primal if adjoint else dual
+        # Forward overwrite is spec constant 12 (no fill); the adjoint scatters
+        # with atomics, so its output is cleared by a fill in the recording.
+        fill = (out.buffer, out.nbytes) if (prep.overwrite and adjoint) else None
+
+        # The profiled dispatch is this call's apply (it accumulates);
+        # dispatching again would add the contribution twice.
+        if self.perf is not None and self.perf.maybe_profile(
+                self, slot, tpb, x_encoded, primal, dual, adjoint, prep.meta, prep.pipe,
+                prep.groups, lay, fill):
+            out.version += 1
+            return
+
+        if not hit:
+            slot.write_meta(prep.meta)
+            self._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
+            if self.push_descriptor is None:
+                _vkUpdateDescriptorSets(dev.device, 6, slot.writes, 0, None)
+            cmd = slot.cmd
+            flags = _record_flags()
+            _begin(cmd, op, flags)  # re-submittable on cache hits
+            ts_lo = 2 * slot.index
+            if do_ts:
+                _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
+                _vkCmdWriteTimestamp(cmd, _ST_TOP, self.query_pool, ts_lo)
+            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.groups, lay, fill)
+            if do_ts:
+                _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
+            _end(cmd, op, self.dev.uma)
+            self._commit(slot, index, key, flags)
+
+        sync = not knobs.async_dispatch()
+        out.version += 1
+        slot.submit(op, wait=sync)
+        if do_ts:  # read when the slot is reclaimed, or by wait_idle
+            slot.ts_pending = (adjoint, prep.ndim, prep.n_samples)
+
+    def _fill_apply_writes(self, slot, tpb, x_encoded, primal, dual, lay) -> None:
+        """Bindings 0..4 (types and the meta binding 5 are preset)."""
+        d0, d1, d2, d3, d4, _ = slot.dbi_items
+        d0.buffer = x_encoded.buffer
+        d1.buffer = primal.buffer
+        d2.buffer = dual.buffer
+        if len(tpb) == 1:
+            d3.buffer, d3.offset, d3.range = tpb[0].coefficients.buffer, 0, _WHOLE
+            d4.buffer, d4.offset, d4.range = tpb[0].table.buffer, 0, _WHOLE
+        else:
+            cb = lay.concat.buf
+            d3.buffer, d3.offset, d3.range = cb, 0, max(lay.coefs_bytes, 4)
+            d4.buffer, d4.offset, d4.range = cb, lay.table_base, lay.table_bytes
+
+    def _record_apply_body(self, cmd, slot, tpb, pipe, groups, lay, fill=None) -> None:
+        """Output fill (``fill`` = (buffer, bytes): accumulate=False), bind,
+        descriptors, dispatch. A concat fill is its own submission."""
+        if fill is not None:
+            _vkCmdFillBuffer(cmd, fill[0], 0, fill[1], 0)
+            _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
+        self._bind_descriptors(cmd, slot, self.apply_slot.pll, 6)
+        _vkCmdDispatch(cmd, groups[0], groups[1], 1)
+
+    # ---- encode family -----------------------------------------------------------
+
+    def _require(self, name: str) -> PipelineSlot:
+        slot = self.encode_slots.get(name)
+        if slot is None:
+            raise UnsupportedError(
+                f'{name}: needs VK_KHR_push_descriptor on {self.dev.name}; '
+                'use gsvk.reference for a host fallback')
+        return slot
+
+    def _push5(self, cmd, slot: RingSlot, pll, b0, b1, b2, b3, r2: int = _WHOLE) -> None:
+        """Push 4 SSBOs (bindings 0..3, offset 0; binding 2's range is ``r2``)
+        plus the slot's meta UBO (binding 4, preset)."""
+        d0, d1, d2, d3, _ = slot.dbi_items
+        d0.buffer = b0
+        d1.buffer = b1
+        d2.buffer, d2.range = b2, r2
+        d3.buffer = b3
+        self.push_descriptor(cmd, _COMPUTE, pll, 0, 5, slot.writes)
+
+    def _encode_meta(self, n_samples: int, B: int = 0, stride: int = 0) -> np.ndarray:
+        em = self._emeta
+        em[:] = 0
+        em[0], em[1], em[3] = n_samples, B, stride
+        return em
+
+    def _claim_enc(self, name: str, key, op: str):
+        return self._claim(self.enc_rings[name], self._enc_index[name], key, op)
+
+    def _finish(self, slot: RingSlot, name: str, key, flags: int, op: str) -> None:
+        """End a new encode-family recording and cache it under ``key``."""
+        _end(slot.cmd, op, self.dev.uma)
+        self._commit(slot, self._enc_index[name], key, flags)
+
+    def encode(self, axes, x_world: Tensor, x_encoded: Tensor) -> None:
+        """Per-sample world → encoded; no sort. One dispatch."""
+        op = 'encode'
+        pslot = self._require('encode')
+        ndim = len(axes)
+        n_samples = x_world.shape[0]
+        if n_samples == 0:
+            return
+        kv_counts = [a.kv.shape[0] for a in axes]
+        kv_offsets = [sum(kv_counts[:d]) for d in range(ndim)]
+        kv_bytes = 4 * sum(kv_counts)
+        groups = self._check_groups(-(-n_samples // LOCAL_SIZE_X), op)
+
+        # The meta and every binding follow from these tensors' shapes.
+        if ndim > 1:
+            concat = self._concat_for(('encode', tuple([a.kv.uid for a in axes])),
+                                      [(a.kv, 4 * kv_offsets[d]) for d, a in enumerate(axes)],
+                                      kv_bytes, op)
+            key = (x_world.uid, x_encoded.uid, concat.id)
+        else:
+            key = (x_world.uid, x_encoded.uid, axes[0].kv.uid)
+        slot, hit = self._claim_enc('encode', key, op)
+        x_encoded.version += 1
+        if hit:
+            slot.submit(op, wait=not knobs.async_dispatch())
+            return
+        em = self._encode_meta(n_samples, B=axes[0].kv.shape[0] - 1)
+        em[_EM_N_KNOTS][:ndim] = kv_counts
+        if ndim > 1:
+            em[_EM_KV_OFFSET][:ndim] = kv_offsets
+        slot.write_meta(em)
+        pipe = pslot.get((ndim,))
+
+        cmd = slot.cmd
+        flags = _record_flags()
+        _begin(cmd, op, flags)
+        if ndim > 1:
+            kv, kv_range = concat.buf, kv_bytes
+        else:
+            kv, kv_range = axes[0].kv.buffer, _WHOLE
+        _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
+        self._push5(cmd, slot, pslot.pll, x_world.buffer, x_encoded.buffer, kv, x_world.buffer,
+                    kv_range)
+        _vkCmdDispatch(cmd, groups, 1, 1)
+        self._finish(slot, 'encode', key, flags, op)
+        slot.submit(op, wait=not knobs.async_dispatch())
+
+    def histogram(self, axes, x_encoded: Tensor, sample_indices: Tensor,
+                  bucket_offsets: Tensor) -> None:
+        """count → exclusive scan → indices, one command buffer.
+
+        The count pass records each sample's rank in its bucket (the indices
+        pass then needs no atomics), or for small dense B counts in a
+        workgroup-shared histogram (the indices pass takes per-bucket
+        cursors); knobs.histogram_mode. One scan tile skips the reduce and
+        scan passes (their only output would be partials[0] = 0), and every
+        fill is hoisted in front of one barrier."""
+        op = 'histogram'
+        p_count = self._require('count')
+        p_reduce, p_scan, p_add = (self._require(n) for n in ('scan_reduce', 'scan', 'scan_add'))
+        p_idx = self._require('indices')
+        ndim = len(axes)
+        n_samples = x_encoded.shape[0]
+        if n_samples == 0:
+            return
+        B = bucket_count(axes)
+        if B <= 0 or B > INT32_MAX:
+            raise InvalidError(f'{op}: bucket count {B} out of range (ndim={ndim}); '
+                               'composite-key counting sort needs Π(intervals) ≤ INT_MAX')
+        scan_tiles = -(-B // SCAN_TILE)
+        groups = self._check_groups(-(-n_samples // LOCAL_SIZE_X), op)
+        self._check_groups(scan_tiles, op)
+        mode = knobs.histogram_mode(B, n_samples, self.max_smem_floats_per_wg)
+        one_tile = scan_tiles == 1
+
+        partials = self.hist_partials
+        partials.ensure(4 * scan_tiles)
+        slots = self.hist_rank if mode == 'rank' else self.hist_cursors
+        slots.ensure(4 * (n_samples if mode == 'rank' else B))
+
+        key = (x_encoded.uid, sample_indices.uid, bucket_offsets.uid,
+               tuple([a.kv.uid for a in axes]), mode, partials.generation, slots.generation)
+        slot, hit = self._claim_enc('histogram', key, op)
+        sample_indices.version += 1
+        bucket_offsets.version += 1
+        if hit:
+            slot.submit(op, wait=not knobs.async_dispatch())
+            return
+        em = self._encode_meta(n_samples, B=B)
+        em[_EM_N_KNOTS][:ndim] = [a.kv.shape[0] for a in axes]
+        slot.write_meta(em)
+
+        cmd = slot.cmd
+        flags = _record_flags()
+        _begin(cmd, op, flags)
+        xe, bo, si = x_encoded.buffer, bucket_offsets.buffer, sample_indices.buffer
+        dummy = xe
+
+        # Every fill up front, one barrier: counts (bucket_offsets), the
+        # cursors, and partials[0] when the scan is a single tile.
+        _vkCmdFillBuffer(cmd, bo, 0, 4 * (B + 1), 0)
+        if mode != 'rank':
+            _vkCmdFillBuffer(cmd, slots.buf, 0, 4 * B, 0)
+        if one_tile:
+            _vkCmdFillBuffer(cmd, partials.buf, 0, 4, 0)
+        _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+
+        # Pass 1: count — x_encoded(1) → counts == bucket_offsets(3) [+ ranks(0)].
+        if mode == 'smem':
+            smem_b = _align_up(B, LOCAL_SIZE_X)
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_count.get((ndim, 2, smem_b)))
+            self._push5(cmd, slot, p_count.pll, dummy, xe, dummy, bo)
+            _vkCmdDispatch(cmd, min(groups, -(-n_samples // HIST_SMEM_SAMPLES_PER_WG)), 1, 1)
+        else:
+            rank_mode = 1 if mode == 'rank' else 0
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_count.get((ndim, rank_mode, 1)))
+            self._push5(cmd, slot, p_count.pll, slots.buf if rank_mode else dummy, xe, dummy, bo)
+            _vkCmdDispatch(cmd, groups, 1, 1)
+        _compute_to_compute(cmd)
+
+        if not one_tile:
+            # Pass 2a: reduce — counts(0) → per-tile partials(2).
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_reduce.get())
+            self._push5(cmd, slot, p_reduce.pll, bo, dummy, partials.buf, dummy)
+            _vkCmdDispatch(cmd, scan_tiles, 1, 1)
+            _compute_to_compute(cmd)
+            # Pass 2b: scan partials in place, single WG.
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_scan.get())
+            self._push5(cmd, slot, p_scan.pll, partials.buf, partials.buf, dummy, dummy)
+            _vkCmdDispatch(cmd, 1, 1, 1)
+            _compute_to_compute(cmd)
+
+        # Pass 2c: scan-add — counts(0) + partials(2) → offsets(1), in place.
+        _vkCmdBindPipeline(cmd, _COMPUTE, p_add.get())
+        self._push5(cmd, slot, p_add.pll, bo, bo, partials.buf, dummy)
+        _vkCmdDispatch(cmd, scan_tiles, 1, 1)
+        _compute_to_compute(cmd)
+
+        # Pass 3: indices — sample_indices[offsets[b] + slot] = sn, the slot
+        # from the recorded rank or a per-bucket cursor.
+        use_rank = 1 if mode == 'rank' else 0
+        _vkCmdBindPipeline(cmd, _COMPUTE, p_idx.get((ndim, use_rank)))
+        self._push5(cmd, slot, p_idx.pll, xe, bo, slots.buf, si,
+                    4 * n_samples if use_rank else 4 * B)
+        _vkCmdDispatch(cmd, groups, 1, 1)
+        self._finish(slot, 'histogram', key, flags, op)
+        slot.submit(op, wait=not knobs.async_dispatch())
+
+    def permute(self, src: Tensor, dst: Tensor, sample_indices: Tensor, lanes: int,
+                inverse: bool) -> None:
+        """inverse=False: dst[i] = src[si[i]] (gather); True: dst[si[i]] = src[i].
+        ``lanes`` = 4-byte elements per row (validate_permute_inputs)."""
+        op = 'unpermute' if inverse else 'permute'
+        pslot = self._require(op)
+        n_samples = src.shape[0]
+        if n_samples == 0:
+            return
+        if lanes <= 0:
+            raise InvalidError(f'{op}: zero-width rows')
+        groups = self._check_groups(-(-(n_samples * lanes) // LOCAL_SIZE_X), op)
+
+        key = (inverse, src.uid, dst.uid, sample_indices.uid)
+        slot, hit = self._claim_enc('permute', key, op)
+        dst.version += 1
+        if not hit:
+            slot.write_meta(self._encode_meta(n_samples, stride=lanes))
+            pipe = pslot.get()
+            cmd = slot.cmd
+            flags = _record_flags()
+            _begin(cmd, op, flags)
+            _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
+            self._push5(cmd, slot, pslot.pll, src.buffer, sample_indices.buffer, dst.buffer,
+                        src.buffer)
+            _vkCmdDispatch(cmd, groups, 1, 1)
+            self._finish(slot, 'permute', key, flags, op)
+        slot.submit(op, wait=not knobs.async_dispatch())
+
+    # ---- lifecycle -------------------------------------------------------------
+
+    def wait_idle(self) -> None:
+        """Drain every submission on the device, keeping recordings.
+
+        Every submission (kernel and transfer) waits on the previous timeline
+        value and signals the next, so reaching ``last_signal`` means all of
+        them retired; vkDeviceWaitIdle adds nothing. Recordings stay valid:
+        signatures key on per-allocation tensor uids and freed tensors are
+        rejected before recording, so none can replay against a freed tensor.
+        """
+        self.dev.wait_idle()
+        self.collect_timestamps()
+
+    def collect_timestamps(self) -> None:
+        """Read the timestamps of every retired apply still holding them."""
+        done = self.dev.completed_value()
+        for s in sorted(self.apply_ring, key=lambda s: s.signal_value):
+            if s.ts_pending is not None and s.signal_value <= done:
+                self._read_ts(s)
+
+    def release(self) -> None:
+        d = self.dev.device
+        self.dev.flush('release')
+        vk.vkDeviceWaitIdle(d)
+        for ring in (self.apply_ring, *self.enc_rings.values()):
+            for s in ring:
+                s.destroy()
+        for c in self._concat.values():
+            self.dev.destroy_buffer(c.buf, c.mem)
+        self._concat.clear()
+        for sc in (self.hist_cursors, self.hist_rank, self.hist_partials):
+            sc.destroy()
+        self.apply_slot.destroy()
+        for p in self.encode_slots.values():
+            p.destroy()
+        _save_pipeline_cache(self.dev, self.pipeline_cache)
+        if self.pipeline_cache:
+            vk.vkDestroyPipelineCache(d, self.pipeline_cache, None)
+        if self.ts_supported:
+            vk.vkDestroyQueryPool(d, self.query_pool, None)
+        if self.desc_pool:
+            vk.vkDestroyDescriptorPool(d, self.desc_pool, None)
+        vk.vkDestroyCommandPool(d, self.cmd_pool, None)
+
+
+# ---------------------------------------------------------------------------
+# Kernel access
+# ---------------------------------------------------------------------------
+
+def kernel_for(dev: Device) -> Kernel:
+    """The device's kernel cache, built on first use."""
+    k = dev.kernel
+    if k is None:
+        with dev._lock:
+            if dev.kernel is None:
+                dev.kernel = Kernel(dev)
+            k = dev.kernel
+    return k

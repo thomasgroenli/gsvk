@@ -189,17 +189,29 @@ each default, and the driver-quirk notes.
 ## Layout
 
 ```
-gsvk/device.py     instance, Device (queue, timeline, transfers), Tensor
-gsvk/kernel.py     the port: pipeline slots, ring slots, apply / encode / histogram / permute
-gsvk/knobs.py      GS_VK_TUNED_* env knobs
+gsvk/__init__.py   public API
+gsvk/device.py     instance and device registry, Device (queue, timeline, transfers,
+                   locks, graveyard), Tensor
+gsvk/kernel.py     public apply / encode / histogram / permute / flush / wait_idle / release
+gsvk/_kernel.py    Kernel: recording and concat caches, validated-call preps
+gsvk/_pipeline.py  shader modules (chosen by declared subgroup ops), PipelineSlot,
+                   pipeline disk cache and statistics
+gsvk/_ring.py      RingSlot, kernel-wide scratch, prebound commands, barriers
+gsvk/_perf.py      VK_KHR_performance_query (GS_VK_TUNED_PERF)
+gsvk/_abi.py       meta layouts, bindings, spec-constant order (checked by tests/test_abi.py)
+gsvk/_pool.py      caching tensor allocator
+gsvk/sortplan.py   sort_plan / SortPlan
+gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
 gsvk/validate.py   gs_validate port
+gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
 gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
-gsvk/_vk.py        volkano glue (result checks, pNext, extension entry points)
-gsvk/shaders/      GLSL sources + committed .spv
-scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator from $GLSLANG or PATH)
+gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
+gsvk/shaders/      GLSL sources + committed .spv (plain, _af, _nosg, _grp builds)
+scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator ≥ 15.1 from $GLSLANG or PATH)
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
-bench/bench_apply.py       steady-state `apply fwd/adj sorted`: wall, GPU time, overhead
+bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)
 bench/bench_host.py        per-call host cost with the GPU stubbed out
+tests/                     unittest suite; GSVK_TEST_DEVICE picks the device
 ```
 
 ## Development

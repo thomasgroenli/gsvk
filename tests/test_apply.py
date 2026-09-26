@@ -8,8 +8,10 @@ import unittest
 from unittest import mock
 
 import numpy as np
+import volkano as vk
 
 import gsvk
+import gsvk._kernel
 from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           tent_coefficients, upload_tpb)
 
@@ -335,13 +337,13 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        record = mock.patch.object(gsvk.kernel.Kernel, '_record_apply_body', autospec=True,
-                                   side_effect=gsvk.kernel.Kernel._record_apply_body)
+        record = mock.patch.object(gsvk._kernel.Kernel, '_record_apply_body', autospec=True,
+                                   side_effect=gsvk._kernel.Kernel._record_apply_body)
         with record as rec:
             for _ in range(3 * 4 + 1):  # cycle every ring slot several times
                 gsvk.apply(tpb, X, P, D)
         # Identical calls replay recordings: at most one recording per slot.
-        self.assertLessEqual(rec.call_count, gsvk.kernel.RING_SIZE)
+        self.assertLessEqual(rec.call_count, gsvk._kernel.RING_SIZE)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), 13 * want), TOL)
 
@@ -351,11 +353,11 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, A = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        n = gsvk.kernel.RING_SIZE
+        n = gsvk._kernel.RING_SIZE
         for _ in range(n):   # every slot records the call on A
             gsvk.apply(tpb, X, P, A)
         B = self.dev.zeros(dual.shape)
-        with mock.patch.object(gsvk.kernel.Kernel, '_record_apply_body',
+        with mock.patch.object(gsvk._kernel.Kernel, '_record_apply_body',
                                side_effect=RuntimeError('interrupted')):
             with self.assertRaises(RuntimeError):
                 gsvk.apply(tpb, X, P, B)
@@ -370,7 +372,7 @@ class RecordingCache(unittest.TestCase):
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         before = self.dev.last_signal
-        oom = int(gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        oom = int(vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
         with mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 gsvk.apply(tpb, X, P, D)   # submitted now if the GPU is idle,
@@ -385,10 +387,10 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        for _ in range(3 * gsvk.kernel.RING_SIZE):
+        for _ in range(3 * gsvk._kernel.RING_SIZE):
             gsvk.apply(tpb, X, P, D)
         want = expected(coefs, strides, tables, x, primal, dual, False)
-        self.assertLess(rel_err(D.numpy(), 3 * gsvk.kernel.RING_SIZE * want), TOL)
+        self.assertLess(rel_err(D.numpy(), 3 * gsvk._kernel.RING_SIZE * want), TOL)
 
     @contextlib.contextmanager
     def _busy_gpu(self):
@@ -425,7 +427,7 @@ class RecordingCache(unittest.TestCase):
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         gdev = importlib.import_module('gsvk.device')
         before = self.dev.last_signal
-        oom = int(gsvk.kernel.vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        oom = int(vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
         with self._busy_gpu(), mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 for _ in range(gdev.BATCH_MAX):

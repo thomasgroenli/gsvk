@@ -1,6 +1,6 @@
 """Recording-cache and variant-cache behaviour, observed through existing
 kernel state (no production counters): a recording is one call to
-gsvk.kernel._begin from Kernel.apply; the variant count is
+gsvk._kernel._begin from Kernel.apply; the variant count is
 len(kernel_for(dev).apply_slot.variants)."""
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from unittest import mock
 import numpy as np
 
 import gsvk
-import gsvk.kernel as K
+import gsvk._kernel as K
 from tests.common import device_under_test, expected, random_problem, rel_err, upload_tpb
 
 

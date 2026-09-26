@@ -13,7 +13,8 @@ import struct
 import unittest
 from importlib.resources import files
 
-from gsvk import kernel as K
+from gsvk import _abi as A
+from gsvk import _pipeline as P
 from gsvk.validate import MAX_NDIM
 
 SHADERS = files('gsvk') / 'shaders'
@@ -91,7 +92,7 @@ def reflect(spv_name: str) -> dict:
 
 
 def _kinds(types) -> dict:
-    return {i: 'UBO' if t == K._UBO else 'SSBO' for i, t in enumerate(types)}
+    return {i: 'UBO' if t == A._UBO else 'SSBO' for i, t in enumerate(types)}
 
 
 APPLY_SPVS = ('kernel_apply_tuned', 'kernel_apply_tuned_af', 'kernel_apply_tuned_nosg',
@@ -117,30 +118,30 @@ class ShaderAbi(unittest.TestCase):
     def test_apply_meta_layout(self):
         want = [(f, 4 * i, 1) for i, f in
                 enumerate(('n_samples', 'n_channels', 'num_combos', 'adjoint'))]
-        want += [(f, 4 * K._AM[f].start, MAX_NDIM) for f in K._APPLY_FIELDS]
+        want += [(f, 4 * A._AM[f].start, MAX_NDIM) for f in A._APPLY_FIELDS]
         for spv in APPLY_SPVS:
             binding, fields = reflect(spv)['meta']
             with self.subTest(spv=spv):
-                self.assertEqual(binding, K._APPLY_BINDINGS.index(K._UBO))
+                self.assertEqual(binding, A._APPLY_BINDINGS.index(A._UBO))
                 self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
-                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * K.APPLY_META_INTS)
+                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.APPLY_META_INTS)
 
     def test_encode_meta_layout(self):
         for spv in ENCODE_SPVS:
             binding, fields = reflect(spv)['meta']
             by_name = {n: (o, c) for n, o, c, _ in fields}
             with self.subTest(spv=spv):
-                self.assertEqual(binding, K._ENCODE_BINDINGS.index(K._UBO))
+                self.assertEqual(binding, A._ENCODE_BINDINGS.index(A._UBO))
                 self.assertEqual([o for _, o, _, _ in fields[:4]], [0, 4, 8, 12])
                 self.assertEqual([n for n, *_ in fields[:2]], ['n_samples', 'B'])
-                self.assertEqual(by_name['n_knots'], (4 * K._EM_N_KNOTS.start, MAX_NDIM))
-                self.assertEqual(by_name['kv_offset'], (4 * K._EM_KV_OFFSET.start, MAX_NDIM))
-                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * K.ENCODE_META_INTS)
+                self.assertEqual(by_name['n_knots'], (4 * A._EM_N_KNOTS.start, MAX_NDIM))
+                self.assertEqual(by_name['kv_offset'], (4 * A._EM_KV_OFFSET.start, MAX_NDIM))
+                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.ENCODE_META_INTS)
                 if 'permute' in spv:  # host writes stride at [3]
                     self.assertEqual(fields[3][0], 'stride')
 
     def test_bindings(self):
-        for spvs, host in ((APPLY_SPVS, K._APPLY_BINDINGS), (ENCODE_SPVS, K._ENCODE_BINDINGS)):
+        for spvs, host in ((APPLY_SPVS, A._APPLY_BINDINGS), (ENCODE_SPVS, A._ENCODE_BINDINGS)):
             want = _kinds(host)
             for spv in spvs:
                 with self.subTest(spv=spv):
@@ -165,7 +166,7 @@ class ShaderAbi(unittest.TestCase):
     def test_local_size(self):
         for spv in LOCAL_SIZE_SPVS:
             with self.subTest(spv=spv):
-                self.assertEqual(reflect(spv)['local_size'], K.LOCAL_SIZE_X)
+                self.assertEqual(reflect(spv)['local_size'], A.LOCAL_SIZE_X)
 
     def test_subgroup_capabilities(self):
         """Each apply build declares the subgroup ops its fallback rung
@@ -173,7 +174,7 @@ class ShaderAbi(unittest.TestCase):
         basic|vote|arith, _nosg none."""
         for spv in APPLY_SPVS:
             with self.subTest(spv=spv):
-                need = K.required_subgroup_ops(K._load_spv(spv))
+                need = P.required_subgroup_ops(P._load_spv(spv))
                 self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[1], 0x7))
 
     def test_scan_tile(self):
@@ -182,7 +183,7 @@ class ShaderAbi(unittest.TestCase):
             text = (SHADERS / f'{name}.comp.glsl').read_text()
             with self.subTest(glsl=name):
                 self.assertEqual(int(re.search(r'#define\s+SCAN_TILE\s+(\d+)', text)[1]),
-                                 K.SCAN_TILE)
+                                 A.SCAN_TILE)
 
 
 if __name__ == '__main__':

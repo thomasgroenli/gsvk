@@ -45,7 +45,8 @@ sys.path.insert(0, str(REPO))  # run from a checkout without installing
 import gsvk  # noqa: E402
 from gsvk import knobs  # noqa: E402
 from gsvk import reference as ref  # noqa: E402
-from gsvk.kernel import APPLY_SPEC_FIELDS, RING_SIZE, kernel_for  # noqa: E402
+from gsvk._abi import APPLY_SPEC_FIELDS  # noqa: E402
+from gsvk._kernel import RING_SIZE, kernel_for  # noqa: E402
 
 EXTENT = {1: 1000, 2: 64, 3: 16, 4: 8}
 N_FLOOR = 64

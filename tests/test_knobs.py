@@ -15,6 +15,8 @@ from unittest import mock
 import numpy as np
 
 import gsvk
+import gsvk._kernel
+import gsvk._pipeline
 from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           reset_knobs, run_isolated, upload_tpb)
 
@@ -65,8 +67,8 @@ class Knobs(unittest.TestCase):
             self.probe()
             k = gsvk.kernel.kernel_for(self.dev)
             self.assertTrue(k.apply_slot.name.endswith('_nosg'), k.apply_slot.name)
-            self.assertEqual(gsvk.kernel.required_subgroup_ops(
-                gsvk.kernel._load_spv(k.apply_slot.name)), 0)
+            self.assertEqual(gsvk._pipeline.required_subgroup_ops(
+                gsvk._pipeline._load_spv(k.apply_slot.name)), 0)
             self.assertTrue(all(spec[6] == 0 for spec in k.apply_slot.variants))
 
     def test_shared_memory_budget(self):
@@ -105,7 +107,7 @@ class Knobs(unittest.TestCase):
             dev = self.dev
             tpb, X, *_ , dual = self.probe()
             P = dev.tensor(np.ones((6, 5, 4), np.float32))
-            n = gsvk.kernel.APPLY_RECORDINGS  # each call misses: up to n in flight
+            n = gsvk._kernel.APPLY_RECORDINGS  # each call misses: up to n in flight
             for _ in range(10 * n):
                 d = dev.empty(dual.shape)
                 gsvk.apply(tpb, X, P, d)

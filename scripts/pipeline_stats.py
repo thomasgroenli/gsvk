@@ -11,7 +11,7 @@ and turns a knob re-sweep into a deterministic spill check.
     python scripts/pipeline_stats.py --device 1 --spec 3,4,1,64,1,4,0,1,1
     python scripts/pipeline_stats.py --device 1 --spv variant.spv   # out-of-tree SPIR-V
 
-Spec tuples follow gsvk.kernel.APPLY_SPEC_FIELDS.
+Spec tuples follow gsvk._abi.APPLY_SPEC_FIELDS.
 """
 
 from __future__ import annotations
@@ -24,6 +24,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run from a checkout
 
 import gsvk  # noqa: E402
+import volkano as vk  # noqa: E402
+
+from gsvk import _abi, _pipeline  # noqa: E402
 from gsvk import kernel as K  # noqa: E402
 from gsvk import knobs  # noqa: E402
 
@@ -54,14 +57,14 @@ def main():
     args = ap.parse_args()
 
     dev = gsvk.device(args.device)
-    fns = K.pipeline_stats_fns(dev)
+    fns = _pipeline.pipeline_stats_fns(dev)
     if fns is None:
         sys.exit(f'{dev.name}: VK_KHR_pipeline_executable_properties not available')
     k = K.kernel_for(dev)
     spv = Path(args.spv).read_bytes() if args.spv else None
     name = Path(args.spv).stem if args.spv else k.apply_spv_name
-    slot = K.PipelineSlot(dev, name, K._APPLY_BINDINGS, k.push_descriptor is not None,
-                          K.vk.VkPipelineCache(), fns, spv)
+    slot = _pipeline.PipelineSlot(dev, name, _abi._APPLY_BINDINGS, k.push_descriptor is not None,
+                          vk.VkPipelineCache(), fns, spv)
     if args.spec:
         specs = [(None, tuple(int(v) for v in s.split(','))) for s in args.spec]
     else:
@@ -70,7 +73,7 @@ def main():
                  for ch, nd, adj, wg in itertools.product(args.channels, args.ndim,
                                                           (False, True), args.wg)]
     print(f'{dev}  driver={dev.driver_info}  shader={name}')
-    print(f'  spec = ({", ".join(K.APPLY_SPEC_FIELDS)})')
+    print(f'  spec = ({", ".join(_abi.APPLY_SPEC_FIELDS)})')
     print(f'  {"config":14s} {"spec":>36s}  ' + '  '.join(f'{c:>18s}' for c in COLUMNS))
     try:
         for label, spec in specs:
