@@ -517,10 +517,12 @@ class Kernel:
         cs0, cs1 = knobs.combo_split(ndim, adjoint, n_samples, [b.coefficients.shape[1] for b in tpb],
                                      tile_k, wg_size, max_cached_ch, max_register_ch,
                                      self.dev.type == 'cpu')
+        dim0_cache = knobs.dim0_cache(ndim, tpb[0].coefficients.shape[1], cs0, tile_k, adjoint,
+                                      max_cached_ch)
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
                 cluster_add, spec_table_period, spec_stride, degp1_lo, identity_mask,
                 int(bool(adjoint)), int(not accumulate and not adjoint), coalesce, cs0, cs1,
-                degp1_hi)
+                degp1_hi, dim0_cache)
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)

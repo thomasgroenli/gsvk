@@ -40,10 +40,12 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     mcc, reg = knobs.channel_tier(n_channels, ndim)
     lo, hi = _abi.pack_degp1([degp1] * ndim)
     ca = 1 if adjoint and n_channels <= 256 else 0
-    return (ndim, mcc, knobs.tile_k_value(ndim),
+    tk = knobs.tile_k_value(ndim)
+    return (ndim, mcc, tk,
             wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), 1, reg, ca, 1, 1, lo,
             (1 << ndim) - 1, int(adjoint), 0,
-            knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg), 1, 1, hi)
+            knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg), 1, 1, hi,
+            knobs.dim0_cache(ndim, 4, 1, tk, adjoint, mcc))
 
 
 def main():

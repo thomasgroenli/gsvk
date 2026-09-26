@@ -17,6 +17,7 @@ import numpy as np
 import gsvk
 import gsvk._kernel
 import gsvk._pipeline
+from gsvk import knobs
 from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           reset_knobs, run_isolated, upload_tpb)
 
@@ -53,6 +54,25 @@ class Knobs(unittest.TestCase):
                     {'GS_VK_TUNED_COALESCE_DUAL': '1'}, {'GS_VK_TUNED_COALESCE_DUAL': '0'}):
             with self.subTest(env=env), self.knob_env(env):
                 self.probe()
+
+    def test_dim0_cache_policy(self):
+        f = knobs.dim0_cache       # (ndim, order0, combo_split0, tile_k, adjoint, max_cached_ch)
+        with mock.patch.dict(os.environ):
+            os.environ.pop('GS_VK_TUNED_DIM0_CACHE', None)      # defaults, whatever the caller set
+            reset_knobs()
+            try:
+                self.assertEqual(f(1, 4, 1, 2, False, 4), 0)   # 1D: each factor is evaluated once
+                self.assertEqual(f(3, 4, 1, 1, False, 16), 4)
+                self.assertEqual(f(3, 4, 2, 1, False, 16), 2)  # combo split: this lane's share
+                self.assertEqual(f(3, 4, 1, 1, True, 8), 4)
+                self.assertEqual(f(3, 4, 1, 1, True, 16), 0)   # adjoint, 16-channel chunks
+                self.assertEqual(f(2, 12, 1, 2, False, 4), 0)  # more than DIM0_CACHE_MAX
+            finally:
+                reset_knobs()
+        with self.knob_env({'GS_VK_TUNED_DIM0_CACHE': '1'}):
+            self.assertEqual(f(3, 4, 1, 1, True, 16), 4)
+        with self.knob_env({'GS_VK_TUNED_DIM0_CACHE': '0'}):
+            self.assertEqual(f(3, 4, 1, 1, False, 4), 0)
 
     def test_fallbacks(self):
         for env in ({'GS_VK_TUNED_FORCE_CAS': '1'}, {'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'},

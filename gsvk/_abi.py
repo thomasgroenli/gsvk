@@ -14,11 +14,11 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
-#: kernel_apply_tuned spec-constant ids 0..16, in the order of Kernel.last_apply_spec.
+#: kernel_apply_tuned spec-constant ids 0..17, in the order of Kernel.last_apply_spec.
 APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
                      'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1_lo',
                      'identity_mask', 'adjoint', 'overwrite', 'coalesce_dual',
-                     'combo_split0', 'combo_split1', 'degp1_hi')
+                     'combo_split0', 'combo_split1', 'degp1_hi', 'dim0_cache')
 
 
 def pack_degp1(degp1s) -> tuple[int, int]:

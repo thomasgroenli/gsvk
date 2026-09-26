@@ -172,6 +172,16 @@ layout(constant_id = 13) const int COALESCE_DUAL = 0;
 layout(constant_id = 14) const int COMBO_SPLIT0 = 1;
 layout(constant_id = 15) const int COMBO_SPLIT1 = 1;
 layout(constant_id = 16) const int SPEC_DEGP1_HI = 0;   /* see SPEC_DEGP1_LO */
+/* DIM0_CACHE (NDIM >= 2): dim 0's factors depend only on the sample and
+ * i0, not on the outer combo, so each lane evaluates its DIM0_CACHE =
+ * order[0] / COMBO_SPLIT0 of them (weight and primal offset) once per
+ * sample into registers, and the inner combo loop, unrolled, reads them
+ * instead of re-evaluating dim 0 on every outer iteration (4D, order 4:
+ * 196 factor evaluations per sample instead of 448). 0 = evaluate dim 0
+ * in the loop. At most DIM0_CACHE_MAX. */
+layout(constant_id = 17) const int DIM0_CACHE = 0;
+const int DIM0_CACHE_MAX = 16;
+const int I0_UNROLL = DIM0_CACHE > 0 ? DIM0_CACHE : 1;   /* inner-loop unroll */
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -713,6 +723,16 @@ void main() {
                 p_off_base[k][d] = co_d + coef_row * order_d * degp1_d;
             }
         }
+        float w0c[TILE_K][DIM0_CACHE_MAX];      /* DIM0_CACHE: this lane's dim-0 factors, */
+        int   p0c[TILE_K][DIM0_CACHE_MAX];      /* i0 = st0 + j * COMBO_SPLIT0 */
+        [[unroll]] for (int k = 0; k < TILE_K; k++) {
+            [[unroll]] for (int j = 0; j < DIM0_CACHE; j++) {
+                w0c[k][j] = 0.0; p0c[k][j] = 0;
+                if (valid[k])
+                    dim_factor(0, st0 + j * COMBO_SPLIT0, ix_int[k][0], ix_frac[k][0],
+                               p_off_base[k][0], w0c[k][j], p0c[k][j]);
+            }
+        }
 
         /* Channel chunks go round-robin over gl_WorkGroupID.y (the host
          * dispatches y > 1 only when samples alone underfill the GPU); the
@@ -796,14 +816,19 @@ void main() {
                       prest[k] += pd;
                   }
               }
-              [[loop]] for (int i0 = st0; i0 < meta.order[0]; i0 += COMBO_SPLIT0) {
+              /* With DIM0_CACHE the runtime loop makes one pass and the
+               * unrolled one reads the cache at constant j. */
+              [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
+              [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
+                int i0 = i0b + j * COMBO_SPLIT0;
                 float weight[TILE_K];
                 int   prim  [TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
                     weight[k] = 1.0; prim[k] = 0;
                     if (!valid[k]) continue;
                     float w; int pd;
-                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
+                    else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
                     weight[k] = w * wrest[k];
                     prim[k]   = pd + prest[k];
                 }
@@ -922,14 +947,19 @@ void main() {
                       prest[k] += pd;
                   }
               }
-              [[loop]] for (int i0 = st0; i0 < meta.order[0]; i0 += COMBO_SPLIT0) {
+              /* With DIM0_CACHE the runtime loop makes one pass and the
+               * unrolled one reads the cache at constant j. */
+              [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
+              [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
+                int i0 = i0b + j * COMBO_SPLIT0;
                 float weight[TILE_K];
                 int   prim  [TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
                     weight[k] = 1.0; prim[k] = 0;
                     if (!valid[k]) continue;
                     float w; int pd;
-                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
+                    else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
                     weight[k] = w * wrest[k];
                     prim[k]   = pd + prest[k];
                 }
@@ -1001,6 +1031,16 @@ void main() {
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 int coef_row = positive_modulo(ix_int[k][d], cper_d);
                 p_off_base[k][d] = co_d + coef_row * order_d * degp1_d;
+            }
+        }
+        float w0c[TILE_K][DIM0_CACHE_MAX];      /* DIM0_CACHE: dim-0 factors, i0 = j */
+        int   p0c[TILE_K][DIM0_CACHE_MAX];
+        [[unroll]] for (int k = 0; k < TILE_K; k++) {
+            [[unroll]] for (int j = 0; j < DIM0_CACHE; j++) {
+                w0c[k][j] = 0.0; p0c[k][j] = 0;
+                if (valid[k])
+                    dim_factor(0, j, ix_int[k][0], ix_frac[k][0], p_off_base[k][0],
+                               w0c[k][j], p0c[k][j]);
             }
         }
 
@@ -1126,14 +1166,17 @@ void main() {
                       prest[k] += pd;
                   }
               }
-              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
+              [[loop]] for (int i0b = 0; i0b < meta.order[0]; i0b += I0_UNROLL)   /* see forward */
+              [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
+                int i0 = i0b + j;
                 float weight[TILE_K];
                 int   prim  [TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
                     weight[k] = 1.0; prim[k] = 0;
                     if (!valid[k]) continue;
                     float w; int pd;
-                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
+                    else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
                     weight[k] = w * wrest[k];
                     prim[k]   = pd + prest[k];
                 }
@@ -1218,14 +1261,17 @@ void main() {
                       prest[k] += pd;
                   }
               }
-              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
+              [[loop]] for (int i0b = 0; i0b < meta.order[0]; i0b += I0_UNROLL)   /* see forward */
+              [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
+                int i0 = i0b + j;
                 float weight[TILE_K];
                 int   prim  [TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
                     weight[k] = 1.0; prim[k] = 0;
                     if (!valid[k]) continue;
                     float w; int pd;
-                    dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
+                    if (DIM0_CACHE > 0) { w = w0c[k][j]; pd = p0c[k][j]; }
+                    else dim_factor(0, i0, ix_int[k][0], ix_frac[k][0], p_off_base[k][0], w, pd);
                     weight[k] = w * wrest[k];
                     prim[k]   = pd + prest[k];
                 }

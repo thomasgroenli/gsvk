@@ -15,6 +15,7 @@ from importlib.resources import files
 
 from gsvk import _abi as A
 from gsvk import _pipeline as P
+from gsvk import knobs
 from gsvk.validate import MAX_NDIM
 
 SHADERS = files('gsvk') / 'shaders'
@@ -104,7 +105,7 @@ ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
 APPLY_SPEC = ('NDIM', 'MAX_CACHED_CH', 'TILE_K', 'WG_SIZE', 'SMEM_FLOATS',
               'MAX_REGISTER_CH', 'CLUSTER_ADD', 'SPEC_TABLE_PERIOD', 'SPEC_STRIDE', 'SPEC_DEGP1_LO',
               'SPEC_IDENTITY_MASK', 'IS_ADJOINT', 'OVERWRITE', 'COALESCE_DUAL',
-              'COMBO_SPLIT0', 'COMBO_SPLIT1', 'SPEC_DEGP1_HI')
+              'COMBO_SPLIT0', 'COMBO_SPLIT1', 'SPEC_DEGP1_HI', 'DIM0_CACHE')
 # Encode family: spec tuples are (ndim,) or ().
 ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 3, 'kernel_indices_tuned': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
@@ -186,6 +187,11 @@ class ShaderAbi(unittest.TestCase):
             with self.subTest(spv=spv):
                 need = P.required_subgroup_ops(P._load_spv(spv))
                 self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[1], 0x7))
+
+    def test_dim0_cache_max(self):
+        text = (SHADERS / 'kernel_apply_tuned.comp.glsl').read_text()
+        self.assertEqual(int(re.search(r'const int DIM0_CACHE_MAX = (\d+);', text)[1]),
+                         knobs.DIM0_CACHE_MAX)
 
     def test_scan_tile(self):
         # A #define folded into literals: only visible in the GLSL.

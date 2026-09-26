@@ -323,6 +323,35 @@ def coalesce_dual(n_channels: int, ndim: int, adjoint: bool, max_cached_ch: int,
 
 
 @cache
+def _dim0_cache_env() -> int | None:
+    return _int_env('GS_VK_TUNED_DIM0_CACHE')
+
+
+DIM0_CACHE_MAX = 16     # MUST equal DIM0_CACHE_MAX in kernel_apply_tuned.comp.glsl
+DIM0_CACHE_ADJ_MAX_CH = 8
+
+
+def dim0_cache(ndim: int, order0: int, combo_split0: int, tile_k: int, adjoint: bool,
+               max_cached_ch: int) -> int:
+    """DIM0_CACHE spec const (17): dim-0 factors each lane evaluates once
+    per sample and keeps in registers (order[0] / COMBO_SPLIT0), or 0 to
+    evaluate dim 0 in the combo loop. NDIM >= 2 only (1D evaluates each
+    once anyway), and at most DIM0_CACHE_MAX entries across the TILE_K
+    samples. RTX 3090, 1e6 sorted samples, order 4: forward -16..-37% at
+    1-32 channels. The adjoint gains -5..-16% up to 8-channel chunks; with
+    16-channel chunks (3D / 4D from 16 channels) it spills and loses
+    3-5%, so it is off there. GS_VK_TUNED_DIM0_CACHE=0 disables, 1 forces
+    it on. §2.5."""
+    env = _dim0_cache_env()
+    if ndim < 2 or env == 0:
+        return 0
+    if env is None and adjoint and max_cached_ch > DIM0_CACHE_ADJ_MAX_CH:
+        return 0
+    n = order0 // combo_split0
+    return n if n * tile_k <= DIM0_CACHE_MAX else 0
+
+
+@cache
 def _cluster_add_threshold() -> int | None:
     v = _int_env('GS_VK_TUNED_CA_MAX_NCH')
     return None if v is None else max(0, v)

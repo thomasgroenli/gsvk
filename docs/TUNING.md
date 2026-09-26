@@ -886,6 +886,39 @@ to answer is: *do merged vs split pipelines differ in regs/thread?* If
 they're equal → compiler already optimizes; if split is smaller and still
 no wall-clock win → bottleneck isn't occupancy.
 
+### 2.5 Dim-0 factor cache (`DIM0_CACHE`, spec constant 17) — gsvk
+
+**What changed.**
+- In the two-level combo loop, dim 0's `order[0]` factors (weight and primal offset) depend only on the sample and `i0`. They used to be re-evaluated on every outer iteration: 64 times per sample in 4D at order 4.
+- Now each lane evaluates its `order[0] / COMBO_SPLIT0` of them once per sample, before the channel-chunk loop, into registers.
+- The inner loop becomes a one-pass runtime loop around an unrolled loop, so every cache read has a constant index.
+- Factor evaluations per sample at order 4 fall from 20 / 96 / 448 to 8 / 36 / 196 (2D / 3D / 4D).
+- Results are bit-identical to evaluating in the loop.
+- 1D is unchanged: it evaluates each factor once anyway.
+
+RTX 3090, 1e6 sorted samples, order 4. GPU min, new / old, interleaved in one process:
+
+| | 1 ch | 4 ch | 8 ch | 16 ch | 32 ch |
+|---|---:|---:|---:|---:|---:|
+| 2D fwd | 0.77 | 0.76 (100 → 76 µs) | 0.85 | 0.81 | 0.84 |
+| 3D fwd | 0.67 | 0.70 (368 → 256 µs) | 0.74 | 0.84 | 0.84 |
+| 4D fwd | 0.63 | 0.66 (1465 → 972 µs) | 0.74 | 0.81 | 0.81 |
+| 2D adj | 0.93 | 0.89–0.96 | 0.99 | 0.95 | 0.93 |
+| 3D adj | 0.84 | 0.85 | 0.96 | off (1.00) | off (1.00) |
+| 4D adj | 0.86 | 0.84 | 0.95 | off (1.01) | off (1.01) |
+
+**Adjoint policy.**
+- With 16-channel chunks (3D and 4D from 16 channels), the adjoint's grouped scatter runs four times per outer iteration and spills 16 bytes. The cache made it 3–5% slower there.
+- `dim0_cache()` therefore leaves the adjoint's cache off once `MAX_CACHED_CH` exceeds 8 (`DIM0_CACHE_ADJ_MAX_CH`).
+- 2D keeps 8-channel chunks at every channel count and gains throughout, despite 32 bytes of spill.
+- The 4D adjoint's +1% with the cache off comes from the dead cache code alone. An adjoint block identical to the old one measures 1.00. A form without the spec-constant branch measured no better, and it made the 3D adjoint worse (+2.7%).
+
+**Other cases.**
+- **Small n** (4096 samples, 4 ch, combo split on, so 1–2 entries per lane): forward 0.89–1.01, adjoint 0.93–1.01.
+- **Order 2, 4D:** forward 0.86 / 0.94 and adjoint 0.94 / 0.99 at 4 / 32 ch.
+- **Registers.** Forward variants grow by up to 12 registers without spilling.
+- **Limit.** The host caps the cache at `DIM0_CACHE_MAX` (16) entries across the TILE_K samples.
+
 ## 3. Driver / SPIR-V quirks
 
 ### 3.1 NVIDIA Windows WDDM workarounds
@@ -1050,6 +1083,7 @@ code changes.
 | `GS_VK_TUNED_POOL` | on | `0` disables | *New in gsvk.* Caching tensor allocator (`gsvk/_pool.py`): sub-allocation up to 1 MiB, cached size classes above; `0` gives each tensor its own `vkAllocateMemory`. Read when the device is created |
 | `GS_VK_TUNED_HIST_MODE` | `smem` for small dense B, else `rank` | `smem`, `rank`, `atomic` | *New in gsvk.* Histogram count / indices strategy. See §1.12 |
 | `GS_VK_TUNED_COMBO_SPLIT` | aim for 32k forward threads at small n on GPUs, 1 on CPU | power of two ≤ 64 | *New in gsvk.* Invocations per sample in the forward combo loop (dims 0 and 1); 1 disables. See §1.9 |
+| `GS_VK_TUNED_DIM0_CACHE` | on for the forward at ndim ≥ 2; adjoint up to 8-channel chunks | `0` disables, `1` forces on | *New in gsvk.* Evaluate dim 0's factors once per sample into registers instead of once per outer combo iteration (spec constant 17). See §2.5 |
 | `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |

@@ -11,6 +11,7 @@ import numpy as np
 import volkano as vk
 
 import gsvk
+import gsvk._abi
 import gsvk._kernel
 from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           tent_coefficients, upload_tpb)
@@ -268,6 +269,36 @@ class Randomized(unittest.TestCase):
                         D = self.dev.tensor(dual)
                         gsvk.apply(tpb, X, P, D, accumulate=accumulate)
                         self.assertLess(rel_err(D.numpy(), want + dual if accumulate else want), TOL)
+
+    def test_dim0_cache(self):
+        """The dim-0 factor cache (spec constant 17) forced off and on, both
+        directions: TILE_K 2 (2D), mixed orders and degrees, NaN rows, and
+        16-channel adjoint chunks (off there by default)."""
+        slot = gsvk._abi.APPLY_SPEC_FIELDS.index('dim0_cache')
+        for extents, orders, n_channels, degp1 in (([9, 7], (4, 4), 3, None),
+                                                   ([6, 5, 4], (3, 4, 2), 17, [2, 4, 3]),
+                                                   ([5, 4, 3, 3], (2, 3, 2, 2), 2, None)):
+            coefs, strides, tables, x, primal, dual = random_problem(
+                self.rng, extents, 4, 1500, n_channels, degp1=degp1)
+            coefs = [c[:, :o] for c, o in zip(coefs, orders)]
+            tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
+            x[::29, 1] = np.nan
+            tpb = upload_tpb(self.dev, coefs, strides, tables)
+            X = self.dev.tensor(x)
+            for cache in ('0', '1'):
+                with self.subTest(ndim=len(extents), cache=cache), \
+                        knob_env(self.dev, {'GS_VK_TUNED_DIM0_CACHE': cache}):
+                    for adjoint in (False, True):
+                        if adjoint:
+                            out = self.dev.zeros(primal.shape)
+                            gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
+                        else:
+                            out = self.dev.zeros(dual.shape)
+                            gsvk.apply(tpb, X, self.dev.tensor(primal), out)
+                        spec = gsvk._kernel.kernel_for(self.dev).last_apply_spec
+                        self.assertEqual(spec[slot] > 0, cache == '1')
+                        want = expected(coefs, strides, tables, x, primal, dual, adjoint)
+                        self.assertLess(rel_err(out.numpy(), want), TOL)
 
     def test_ndim_sweep(self):
         for ndim, order in ((1, 4), (2, 4), (3, 4), (4, 4), (2, 2), (3, 3), (1, 6)):
