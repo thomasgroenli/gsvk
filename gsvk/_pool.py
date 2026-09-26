@@ -28,7 +28,7 @@ import threading
 
 import volkano as vk
 
-from ._vk import check
+from ._vk import VOID_P, check
 
 SUB_MAX = 1 << 20          # largest sub-allocated request (1 MiB)
 BLOCK_ORDER = 25           # sub-allocation blocks of 32 MiB
@@ -37,12 +37,15 @@ DEFAULT_CACHE_CAP = 256 << 20
 
 
 class PoolAlloc:
-    """One tensor's memory: a buddy range of a block, or a dedicated allocation."""
+    """One tensor's memory: a buddy range of a block, or a dedicated
+    allocation. ``ptr``: host address of the range when the pool maps its
+    memory (UMA), else 0."""
 
-    __slots__ = ('mem', 'offset', 'block', 'order', 'size')
+    __slots__ = ('mem', 'offset', 'block', 'order', 'size', 'ptr')
 
-    def __init__(self, mem, offset, block, order, size):
+    def __init__(self, mem, offset, block, order, size, ptr=0):
         self.mem, self.offset, self.block, self.order, self.size = mem, offset, block, order, size
+        self.ptr = ptr
 
 
 def _size_class(n: int) -> int:
@@ -54,9 +57,11 @@ def _size_class(n: int) -> int:
 
 
 class DevicePool:
-    def __init__(self, dev, usage: int, cache_cap: int = DEFAULT_CACHE_CAP):
+    def __init__(self, dev, usage: int, cache_cap: int = DEFAULT_CACHE_CAP, mapped: bool = False):
         self.dev = dev
         self.usage = usage
+        self.mapped = mapped                        # persistently map every allocation (UMA)
+        self._block_ptr: list = []                  # block index -> host address (mapped)
         self.cache_cap = cache_cap
         self._lock = threading.Lock()
         self._blocks: list = []                     # block index -> VkDeviceMemory (None if freed)
@@ -143,7 +148,8 @@ class DevicePool:
         while o > order:                            # split, keep the upper halves free
             o -= 1
             self._free[o].add((b, off + (1 << o)))
-        return PoolAlloc(self._blocks[b], off, b, order, 1 << order)
+        ptr = self._block_ptr[b] + off if self.mapped else 0
+        return PoolAlloc(self._blocks[b], off, b, order, 1 << order, ptr)
 
     def _sub_free(self, a: PoolAlloc) -> None:
         b, off, o = a.block, a.offset, a.order
@@ -163,12 +169,15 @@ class DevicePool:
     def _new_block(self, bits: int) -> None:
         mem, t = self._allocate(1 << BLOCK_ORDER, bits)
         self._block_type = t
+        ptr = self._map(mem)
         try:
             b = self._blocks.index(None)
             self._blocks[b] = mem
+            self._block_ptr[b] = ptr
         except ValueError:
             b = len(self._blocks)
             self._blocks.append(mem)
+            self._block_ptr.append(ptr)
         self._free[BLOCK_ORDER].add((b, 0))
 
     # ---- dedicated allocations --------------------------------------------------
@@ -181,7 +190,7 @@ class DevicePool:
                 self._cached_bytes -= cls
                 return a
         mem, _ = self._allocate(cls, bits)
-        return PoolAlloc(mem, 0, None, None, cls)
+        return PoolAlloc(mem, 0, None, None, cls, self._map(mem))
 
     # ---- driver calls -----------------------------------------------------------
 
@@ -193,6 +202,15 @@ class DevicePool:
         check(vk.vkAllocateMemory(self.dev.device, mai.ref, None, mem.ref), 'vkAllocateMemory')
         self.allocations += 1
         return mem, t
+
+    def _map(self, mem) -> int:
+        """Host address of a whole allocation, mapped for its lifetime
+        (vkFreeMemory unmaps), or 0 when the pool does not map."""
+        if not self.mapped:
+            return 0
+        p = VOID_P()
+        check(vk.vkMapMemory(self.dev.device, mem, 0, vk.VK_WHOLE_SIZE, 0, p.ref), 'vkMapMemory')
+        return int(p.value)
 
     def _free_memory(self, mem) -> None:
         vk.vkFreeMemory(self.dev.device, mem, None)

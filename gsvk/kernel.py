@@ -99,6 +99,7 @@ _vkUpdateDescriptorSets = vk.vkUpdateDescriptorSets
 
 _ST_TRANSFER = vk.VK_PIPELINE_STAGE_TRANSFER_BIT
 _ST_COMPUTE = vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+_ST_HOST = vk.VK_PIPELINE_STAGE_HOST_BIT
 _ST_TOP = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
 _ST_BOTTOM = vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
 _AC_TW = vk.VK_ACCESS_TRANSFER_WRITE_BIT
@@ -128,6 +129,7 @@ _MB_T2C_R = _memory_barrier(_AC_TW, _AC_SR)            # copy -> shader read
 _MB_T2C_RW = _memory_barrier(_AC_TW, _AC_SR | _AC_SW)  # fill -> shader read/write
 _MB_C2C = _memory_barrier(_AC_SW, _AC_SR)              # dispatch -> dispatch
 _MB_C2TC = _memory_barrier(_AC_SW, _AC_TW | _AC_SR)    # dispatch -> fill / dispatch
+_MB_TC2H = _memory_barrier(_AC_SW | _AC_TW, int(vk.VK_ACCESS_HOST_READ_BIT))  # -> host read (UMA)
 _ONE_TIME = int(vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
 _SIMULTANEOUS = int(vk.VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
 _BEGIN = {f: _begin_info(f) for f in (0, _ONE_TIME, _SIMULTANEOUS)}
@@ -432,7 +434,12 @@ def _begin(cmd, op: str, flags: int = 0) -> None:
         check(r, f'{op}: begin')
 
 
-def _end(cmd, op: str) -> None:
+def _end(cmd, op: str, host: bool = False) -> None:
+    """End a recording; ``host``: first make its writes visible to host
+    reads (UMA tensors are read in place)."""
+    if host:
+        _vkCmdPipelineBarrier(cmd, _ST_COMPUTE | _ST_TRANSFER, _ST_HOST, 0, 1,
+                              _MB_TC2H.ref, 0, None, 0, None)
     r = _vkEndCommandBuffer(cmd)
     if r:
         check(r, f'{op}: end')
@@ -811,7 +818,7 @@ class Kernel:
         for t, off in parts:
             region.dstOffset, region.size = off, t.nbytes
             _vkCmdCopyBuffer(cmd, t.buffer, c.buf, 1, rref)
-        _end(cmd, f'{op}: concat')
+        _end(cmd, f'{op}: concat', self.dev.uma)
         c.versions, c.signal, c.simultaneous = None, 0, flags == _SIMULTANEOUS
         self._concat[key] = c
         return c
@@ -976,7 +983,7 @@ class Kernel:
             self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.groups, lay, fill)
             if do_ts:
                 _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
-            _end(cmd, op)
+            _end(cmd, op, self.dev.uma)
             self._commit(slot, index, key, flags)
 
         sync = not knobs.async_dispatch()
@@ -1042,7 +1049,7 @@ class Kernel:
 
     def _finish(self, slot: RingSlot, name: str, key, flags: int, op: str) -> None:
         """End a new encode-family recording and cache it under ``key``."""
-        _end(slot.cmd, op)
+        _end(slot.cmd, op, self.dev.uma)
         self._commit(slot, self._enc_index[name], key, flags)
 
     def encode(self, axes, x_world: Tensor, x_encoded: Tensor) -> None:
@@ -1464,7 +1471,7 @@ class _PerfQuery:
                 vk.vkCmdBeginQuery(cmd, pool, 0, 0)
                 kernel._record_apply_body(cmd, slot, tpb, pipe, groups, lay, fill)
                 vk.vkCmdEndQuery(cmd, pool, 0)
-                check(vk.vkEndCommandBuffer(cmd), 'perf: end')
+                _end(cmd, 'perf', dev.uma)
                 dev.submit(cmd, 'perf: submit/wait', wait=True)
                 submitted = True
                 results = (vk.VkPerformanceCounterResultKHR * self.n_subset)()

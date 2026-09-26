@@ -29,6 +29,8 @@ class Tensors(unittest.TestCase):
     def test_readback_uses_cached_memory(self):
         """Reading back from write-combined memory runs at ~0.25 GB/s; the
         readback staging must use a host-cached type whenever one exists."""
+        if getattr(self.dev, 'uma', False):
+            self.skipTest('UMA tensors skip the staging copies')
         a = np.arange(1000, dtype=np.float32)
         np.testing.assert_array_equal(self.dev.tensor(a).numpy(), a)
         mp = self.dev.mem_props
@@ -224,6 +226,8 @@ class FailurePaths(unittest.TestCase):
     def test_interrupted_transfer_wait(self):
         """A transfer whose wait is interrupted still owns staging and the
         transfer cmd buffer; the next transfer must wait for it first."""
+        if getattr(self.dev, 'uma', False):
+            self.skipTest('UMA tensors skip the staging copies')
         dev = self.dev
         a = dev.zeros((4096,))
         real = type(dev).wait_value

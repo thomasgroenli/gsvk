@@ -75,6 +75,15 @@ def transfer_queue() -> bool:
 
 
 @cache
+def uma_direct() -> bool:
+    """GS_VK_TUNED_UMA=1: where device-local memory is also host-visible and
+    coherent (the first device-local type; in practice CPU drivers such as
+    llvmpipe), map tensors and write / read them directly instead of through
+    staging copies. Needs the memory pool. Read at device creation."""
+    return os.environ.get('GS_VK_TUNED_UMA', '0').strip() not in ('', '0')
+
+
+@cache
 def memory_pool() -> bool:
     """Tensors come from the caching sub-allocator (gsvk._pool);
     GS_VK_TUNED_POOL=0 allocates each tensor separately."""

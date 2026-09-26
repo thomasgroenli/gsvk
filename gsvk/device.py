@@ -405,7 +405,11 @@ class Device:
         # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
         # every tensor its own allocation, as before). Ranges return to it
         # when the graveyard reaps a tensor.
-        self._pool = DevicePool(self, _TENSOR_USAGE) if knobs.memory_pool() else None
+        # GS_VK_TUNED_UMA: tensors mapped and written / read in place, where
+        # device-local memory is host-visible and coherent (CPU drivers).
+        self.uma = knobs.memory_pool() and knobs.uma_direct() and self._uma_capable()
+        self._pool = (DevicePool(self, _TENSOR_USAGE, mapped=self.uma)
+                      if knobs.memory_pool() else None)
 
     def __repr__(self):
         return f'<gsvk.Device {self.index}: {self.name} ({self.type})>'
@@ -430,6 +434,15 @@ class Device:
         return bool(int(getattr(feat, field)))
 
     # ---- memory ---------------------------------------------------------
+
+    def _uma_capable(self) -> bool:
+        """The first device-local memory type is also host-visible and coherent."""
+        mp = self.mem_props
+        for i in range(mp.memoryTypeCount):
+            f = int(mp.memoryTypes[i].propertyFlags)
+            if f & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT:
+                return (f & (_HV | _HC)) == (_HV | _HC)
+        return False
 
     def find_memory_type(self, type_bits: int, *wants: int) -> int:
         """First memory type in ``type_bits`` having every flag of ``wants[0]``,
@@ -817,6 +830,10 @@ class Device:
         and block until done. The value is claimed before the call and given
         back if the driver refuses the submit; a waited transfer records it
         as pending before the wait (see _xfer_ready)."""
+        if self.uma:  # tensors are read in place: make the writes host-visible
+            _vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                                  self._x_host_barrier_ref, 0, None, 0, None)
         r = _vkEndCommandBuffer(cmd)
         if r is not _VK_SUCCESS:
             check(r, f'{op}: end')
@@ -885,6 +902,13 @@ class Device:
             n = tensor.nbytes
             if n == 0:
                 return
+            if tensor._host is not None:  # UMA: in place, once queued work is done
+                self.flush(op)
+                self.wait_value(self.last_signal, op)
+                np.copyto(tensor._host.view(tensor.dtype).reshape(tensor.shape), a,
+                          casting='unsafe')
+                tensor.version += 1
+                return
             self._xfer_ready(op)
             buf, _, cap, view = self._staging_view(n)
             cap = min(cap, STAGING_CAP)  # chunk size
@@ -912,6 +936,10 @@ class Device:
             n = tensor.nbytes
             if n == 0:
                 return np.zeros(tensor.shape, tensor.dtype)
+            if tensor._host is not None:  # UMA: every recording ends with a host barrier
+                self.flush(op)
+                self.wait_value(self.last_signal, op)
+                return tensor._host.view(tensor.dtype).reshape(tensor.shape).copy()
             self._xfer_ready(op)
             buf, mem, cap, view, flags = self._readback_view(n)
             cap = min(cap, STAGING_CAP)  # chunk size
@@ -1050,9 +1078,13 @@ class Tensor:
         self.read_only = False
         if device.closed:
             raise InvalidError(f'device {device.index} is closed')
+        self._host = None   # np.uint8 view of the mapped range (UMA), else None
         if device._pool is not None:
             self.buffer, alloc = device._pool.create(self.nbytes)
             self.memory = alloc.mem
+            if alloc.ptr and self.nbytes:
+                self._host = np.ctypeslib.as_array(
+                    (ctypes.c_uint8 * self.nbytes).from_address(alloc.ptr))
             device._register(self.uid, self.buffer, alloc)
         else:
             self.buffer, self.memory = device.create_device_local(self.nbytes, _TENSOR_USAGE,
