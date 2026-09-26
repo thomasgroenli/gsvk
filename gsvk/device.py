@@ -28,6 +28,7 @@ import volkano as vk
 from volkano.cbase import Pointer, char
 
 from . import _vk, knobs
+from ._pool import DevicePool, PoolAlloc
 from ._vk import (RAW_SUCCESS, RAW_TIMEOUT, UINT64_MAX, VOID_P, check, check_raw, cstr,
                   device_command, ptr_to, void_ptr)
 from .errors import InvalidError
@@ -365,6 +366,10 @@ class Device:
         #: cached validations recheck liveness only after it changes.
         self.free_epoch = 0
         self.kernel = None  # set lazily by gsvk.kernel
+        # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
+        # every tensor its own allocation, as before). Ranges return to it
+        # when the graveyard reaps a tensor.
+        self._pool = DevicePool(self, _TENSOR_USAGE) if knobs.memory_pool() else None
 
     def __repr__(self):
         return f'<gsvk.Device {self.index}: {self.name} ({self.type})>'
@@ -694,7 +699,22 @@ class Device:
             g = self._graveyard
             while g and g[0][0] <= upto:
                 _, buf, mem = g.popleft()
-                self.destroy_buffer(buf, mem)
+                self._release(buf, mem)
+
+    def _release(self, buf, mem) -> None:
+        """A buffer nothing can use any more: back to the pool, or destroyed."""
+        if isinstance(mem, PoolAlloc):
+            self._pool.release(buf, mem)
+        else:
+            self.destroy_buffer(buf, mem)
+
+    def trim(self) -> None:
+        """Return the memory pool's cached, unused memory to the driver
+        (after reaping whatever the GPU has finished with)."""
+        with self.lock:
+            self._reap(self.completed_value())
+            if self._pool is not None:
+                self._pool.trim()
 
     # ---- transfers ---------------------------------------------------------
 
@@ -900,9 +920,11 @@ class Device:
                 t.free()
             with self._gy_lock:  # including allocations a finalizer is retiring elsewhere
                 for buf, mem in self._owned.values():
-                    self.destroy_buffer(buf, mem)
+                    self._release(buf, mem)
                 self._owned.clear()
                 self._reap(self.last_signal + 1)
+                if self._pool is not None:
+                    self._pool.destroy()
             for st in (self._staging, self._readback):
                 if st is not None:
                     self.destroy_buffer(st[0], st[1])
@@ -914,6 +936,8 @@ class Device:
 
 
 _uids = itertools.count(1)
+_TENSOR_USAGE = (vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                 | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
 
 
 class Tensor:
@@ -944,12 +968,15 @@ class Tensor:
         self.version = 0
         self.identity = False   # the shared identity table (basis.identity_table)
         self.read_only = False
-        usage = (vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                 | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         if device.closed:
             raise InvalidError(f'device {device.index} is closed')
-        self.buffer, self.memory = device.create_device_local(self.nbytes, usage)
-        device._register(self.uid, self.buffer, self.memory)
+        if device._pool is not None:
+            self.buffer, alloc = device._pool.create(self.nbytes)
+            self.memory = alloc.mem
+            device._register(self.uid, self.buffer, alloc)
+        else:
+            self.buffer, self.memory = device.create_device_local(self.nbytes, _TENSOR_USAGE)
+            device._register(self.uid, self.buffer, self.memory)
         device._tensors.add(self)
         self._finalizer = weakref.finalize(self, device._retire, self.uid)
 

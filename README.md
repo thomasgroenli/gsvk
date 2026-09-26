@@ -96,6 +96,14 @@ each default, and the driver-quirk notes.
   concat buffer starts at a multiple of `minStorageBufferOffsetAlignment`.
   The C kernel bound it at the raw end of the coefs, which violates the
   spec. NVIDIA and llvmpipe tolerate it today.
+- **Pooled tensor memory.** Tensors are carved from a caching allocator
+  (`gsvk/_pool.py`) instead of one `vkAllocateMemory` each, which cost
+  0.4–1 ms of host time per allocation or free on NVIDIA. Up to 1 MiB they
+  are sub-allocated from 32 MiB blocks; above that, freed allocations are
+  cached by size class, up to 256 MiB. Memory is reused once the GPU is done
+  with the old tensor, so `dev.empty()` can hold stale data from earlier
+  tensors in the same process. `dev.trim()` returns cached memory to the
+  driver, and `GS_VK_TUNED_POOL=0` allocates per tensor as before.
 - **Dispatch-size check.** Encode-family dispatches that would exceed
   `maxComputeWorkGroupCount[0]` raise instead of submitting.
 - **`GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR`** is new. It exercises the

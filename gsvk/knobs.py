@@ -66,6 +66,13 @@ def wait_mode() -> str:
 
 
 @cache
+def memory_pool() -> bool:
+    """Tensors come from the caching sub-allocator (gsvk._pool);
+    GS_VK_TUNED_POOL=0 allocates each tensor separately."""
+    return os.environ.get('GS_VK_TUNED_POOL', '1').strip() != '0'
+
+
+@cache
 def _tile_k_env() -> int | None:
     v = _int_env('GS_VK_TUNED_TILE_K')
     return None if v is None else _clamp(v, 1, 16)
