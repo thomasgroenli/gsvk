@@ -400,6 +400,37 @@ RTX 3090, GPU minimum against y = 1, for n = 4096 / 16384 / 65536 samples:
 
 At 262144 samples both directions are unchanged.
 
+**Combo split (`COMBO_SPLIT0` / `COMBO_SPLIT1`, spec constants 14 / 15).**
+With few samples, the forward launches `ceil(n / TILE_K)` threads, too
+few to fill the GPU, and each thread walks every combo. The combo split
+instead gives each sample `CS = COMBO_SPLIT0 × COMBO_SPLIT1` consecutive
+invocations. Slot `s` walks dim 0 from `s % COMBO_SPLIT0` and dim 1 from
+`s / COMBO_SPLIT0`, each in steps of its split. The partial sums land in
+the forward's staging tile (see above), and the cooperative store adds up
+the CS rows while writing out. So the split needs no subgroup operations
+and no full-subgroup guarantee; the prototype reduced with
+`subgroupClusteredAdd` and needed REQUIRE_FULL_SUBGROUPS for exactly that.
+
+`knobs.combo_split` targets 32k threads: CS is the power of two below
+`32768 / ceil(n / TILE_K)`, at most 16. It then steps down until
+`COMBO_SPLIT0 | order[0]`, `COMBO_SPLIT1 | order[1]` and `CS | WG`, so
+order-3 bases do not split.
+
+RTX 3090, 4 channels, GPU minimum against no split (the picked CS in
+brackets):
+
+| n | 2D | 3D | 4D |
+|---:|---:|---:|---:|
+| 1024 | −57% (16) | −65% (16) | −78% (16) |
+| 4096 | −48% (16) | −50% (8) | −61% (8) |
+| 16384 | −30% (4) | −18% (2) | −18% (2) |
+| 65536 | off | off | off |
+
+1D splits dim 0 only: −13..−23% up to 16k samples. At 32k–64k threads
+every split is slower (2D +30% at CS 8, 4D +141% at CS 16), which is
+where the picker turns it off. 16 channels behave alike.
+`GS_VK_TUNED_COMBO_SPLIT` sets CS (1 disables). It is off on CPU devices.
+
 ### 1.10 Adjoint layout: sort-only
 
 The adjoint apply has a single permutation: sort, produced by the
@@ -894,6 +925,7 @@ code changes.
 | `GS_VK_TUNED_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |
 | `GS_VK_TUNED_MAX_CACHED_CH` | tiered by `knobs.channel_tier`: 4 for ≤ 4 channels, else 8 (GPU, ndim ≤ 2 or ≤ 8 channels) or 16 | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
 | `GS_VK_TUNED_MAX_REGISTER_CH` | `MAX_CACHED_CH` (register-only) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
+| `GS_VK_TUNED_COMBO_SPLIT` | aim for 32k forward threads at small n on GPUs, 1 on CPU | power of two ≤ 64 | *New in gsvk.* Invocations per sample in the forward combo loop (dims 0 and 1); 1 disables. See §1.9 |
 | `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |

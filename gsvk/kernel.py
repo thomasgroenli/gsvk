@@ -58,7 +58,8 @@ INT32_MAX = 0x7FFFFFFF
 #: kernel_apply_tuned spec-constant ids 0..12, in the order of Kernel.last_apply_spec.
 APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
                      'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1',
-                     'identity_mask', 'adjoint', 'overwrite', 'coalesce_dual')
+                     'identity_mask', 'adjoint', 'overwrite', 'coalesce_dual',
+                     'combo_split0', 'combo_split1')
 
 # Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
@@ -663,12 +664,14 @@ class Kernel:
         refusing the pipeline."""
         _, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch = spec[:6]
         coalesce = spec[13] if len(spec) > 13 else 0
+        split = spec[14] * spec[15] if len(spec) > 15 else 1
         if wg_size > min(self.max_wg_invocations, self.max_wg_size_x):
             raise InvalidError(f'apply: WG_SIZE={wg_size} exceeds the device limit '
                                f'{min(self.max_wg_invocations, self.max_wg_size_x)}')
         smem_ch = max_cached_ch - max_register_ch
         acc_floats = tile_k * smem_ch * wg_size if smem_ch > 0 else 1
-        stage_floats = tile_k * wg_size * (max_cached_ch + 1) if coalesce and smem_ch <= 0 else 1
+        stage_floats = (tile_k * wg_size * (max_cached_ch + 1)
+                        if (coalesce or split > 1) and smem_ch <= 0 else 1)
         need = 4 * (smem_floats + acc_floats + stage_floats)
         if need > self.max_smem_bytes:
             raise InvalidError(
@@ -876,13 +879,16 @@ class Kernel:
 
         coalesce = knobs.coalesce_dual(n_channels, ndim, adjoint, max_cached_ch,
                                        max_register_ch, self.dev.type == 'cpu')
+        cs0, cs1 = knobs.combo_split(ndim, adjoint, n_samples, [b.coefficients.shape[1] for b in tpb],
+                                     tile_k, wg_size, max_cached_ch, max_register_ch,
+                                     self.dev.type == 'cpu')
         spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
                 cluster_add, spec_table_period, spec_stride, spec_degp1, identity_mask,
-                int(bool(adjoint)), int(not accumulate and not adjoint), coalesce)
+                int(bool(adjoint)), int(not accumulate and not adjoint), coalesce, cs0, cs1)
         if spec not in self.apply_slot.variants:
             self._check_apply_resources(spec)
         pipe = self.apply_slot.get(spec)
-        chunk = wg_size * tile_k
+        chunk = wg_size // (cs0 * cs1) * tile_k   # samples per workgroup per grid step
 
         prep = _ApplyPrep()
         prep.meta, prep.lay, prep.pipe, prep.spec = meta, lay, pipe, spec

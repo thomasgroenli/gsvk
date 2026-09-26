@@ -246,6 +246,27 @@ class Randomized(unittest.TestCase):
                     want = expected(coefs, strides, tables, x, primal, dual, True)
                     self.assertLess(rel_err(P.numpy(), want + primal if accumulate else want), TOL)
 
+    def test_combo_split(self):
+        """Forward with CS = 1..16 invocations per sample (dims 0 and 1 split):
+        partial sums meet in the staging tile. Mixed orders, a channel tail,
+        NaN rows, accumulate and overwrite."""
+        for extents, orders, n_channels in (([9, 7], (4, 4), 5), ([6, 5, 4], (4, 2, 4), 16)):
+            coefs, strides, tables, x, primal, dual = random_problem(
+                self.rng, extents, 4, 777, n_channels)
+            coefs = [c[:, :o] for c, o in zip(coefs, orders)]
+            tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
+            x[::23, 0] = np.nan
+            tpb = upload_tpb(self.dev, coefs, strides, tables)
+            X, P = self.dev.tensor(x), self.dev.tensor(primal)
+            want = expected(coefs, strides, tables, x, primal, dual, False)
+            for split in ('1', '2', '4', '8', '16'):
+                with self.subTest(ndim=len(extents), split=split), \
+                        knob_env(self.dev, {'GS_VK_TUNED_COMBO_SPLIT': split}):
+                    for accumulate in (True, False):
+                        D = self.dev.tensor(dual)
+                        gsvk.apply(tpb, X, P, D, accumulate=accumulate)
+                        self.assertLess(rel_err(D.numpy(), want + dual if accumulate else want), TOL)
+
     def test_ndim_sweep(self):
         for ndim, order in ((1, 4), (2, 4), (3, 4), (4, 4), (2, 2), (3, 3), (1, 6)):
             self.check([9, 7, 5, 4][:ndim], order, 3001, 4)

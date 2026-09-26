@@ -102,7 +102,8 @@ ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
 # Spec tuple Kernel.apply builds (kernel.py, apply_slot.get), by constant_id.
 APPLY_SPEC = ('NDIM', 'MAX_CACHED_CH', 'TILE_K', 'WG_SIZE', 'SMEM_FLOATS',
               'MAX_REGISTER_CH', 'CLUSTER_ADD', 'SPEC_TABLE_PERIOD', 'SPEC_STRIDE', 'SPEC_DEGP1',
-              'SPEC_IDENTITY_MASK', 'IS_ADJOINT', 'OVERWRITE', 'COALESCE_DUAL')
+              'SPEC_IDENTITY_MASK', 'IS_ADJOINT', 'OVERWRITE', 'COALESCE_DUAL',
+              'COMBO_SPLIT0', 'COMBO_SPLIT1')
 # Encode family: spec tuples are (ndim,) or ().
 ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 1, 'kernel_indices_tuned': 1}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.

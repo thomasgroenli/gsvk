@@ -160,6 +160,15 @@ layout(constant_id = 12) const int OVERWRITE = 0;
  * instead of one strided row per lane. Loads stay per lane (staging them
  * measured slower in both directions). */
 layout(constant_id = 13) const int COALESCE_DUAL = 0;
+/* COMBO_SPLIT0 / COMBO_SPLIT1 (forward, register-only tiers): CS =
+ * COMBO_SPLIT0 * COMBO_SPLIT1 consecutive invocations share one sample, so
+ * small-n calls launch CS times the threads. Slot s = tid % CS walks dim 0
+ * from s % COMBO_SPLIT0 in steps of COMBO_SPLIT0 and dim 1 from
+ * s / COMBO_SPLIT0 in steps of COMBO_SPLIT1; the partial sums meet in the
+ * staging tile, which the cooperative store adds up. The host guarantees
+ * COMBO_SPLIT0 | order[0], COMBO_SPLIT1 | order[1], CS | WG_SIZE. */
+layout(constant_id = 14) const int COMBO_SPLIT0 = 1;
+layout(constant_id = 15) const int COMBO_SPLIT1 = 1;
 
 /* Workgroup size pulled from spec const id 3 — Vulkan-GLSL feature
  * (--target-env vulkan1.1+) that lets the host pick the WG size at
@@ -213,10 +222,15 @@ const int DV_N = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;
  * pad word flags a row the store writes back. Built from base spec
  * constants only: glslang emits a spec-constant boolean derived from
  * another derived one out of order. */
-const bool COAL_ST = COALESCE_DUAL != 0 && MAX_SMEM_CH == 0 && IS_ADJOINT == 0;
+const bool COAL_ST = COALESCE_DUAL + COMBO_SPLIT0 * COMBO_SPLIT1 > 1   /* either (no ||) */
+                  && MAX_SMEM_CH == 0 && IS_ADJOINT == 0;
 const int STAGE_ROW  = MAX_CACHED_CH + 1;
-const int STAGE_SIZE = (COALESCE_DUAL != 0 && MAX_SMEM_CH == 0 && IS_ADJOINT == 0)
+const int STAGE_SIZE = (COALESCE_DUAL + COMBO_SPLIT0 * COMBO_SPLIT1 > 1
+                        && MAX_SMEM_CH == 0 && IS_ADJOINT == 0)
                      ? TILE_K * int(WG_SIZE) * STAGE_ROW : 1;
+/* Invocations per sample (1 unless COMBO_SPLIT) and samples per workgroup row. */
+const uint SPLIT_CS = uint(COMBO_SPLIT0 * COMBO_SPLIT1);
+const uint LANES_WG = WG_SIZE / uint(COMBO_SPLIT0 * COMBO_SPLIT1);
 shared float stage[STAGE_SIZE];
 #define STAGE(K, C) stage[(uint(K) * WG_SIZE + gl_LocalInvocationID.x) * uint(STAGE_ROW) + uint(C)]
 
@@ -559,12 +573,16 @@ void lane_add(uint idx, float val, bool lane_active) {
  * against every invocation's own-row writes and the tile's next use. */
 void stage_store(uint chunk_base, int ch_base, int nch) {
     barrier();
-    const uint total = uint(TILE_K) * WG_SIZE * uint(MAX_CACHED_CH);
+    const uint total = uint(TILE_K) * LANES_WG * uint(MAX_CACHED_CH);
     for (uint e = gl_LocalInvocationID.x; e < total; e += WG_SIZE) {
         uint row = e / uint(MAX_CACHED_CH), c = e - row * uint(MAX_CACHED_CH);
-        uint sn = chunk_base + row;
-        if (int(c) < nch && stage[row * uint(STAGE_ROW) + uint(MAX_CACHED_CH)] != 0.0)
-            dual[sn * uint(meta.n_channels) + uint(ch_base) + c] = stage[row * uint(STAGE_ROW) + c];
+        uint k = row / LANES_WG;
+        uint r0 = k * WG_SIZE + (row - k * LANES_WG) * SPLIT_CS;   /* tile row of slot 0 */
+        if (int(c) < nch && stage[r0 * uint(STAGE_ROW) + uint(MAX_CACHED_CH)] != 0.0) {
+            float v = stage[r0 * uint(STAGE_ROW) + c];
+            for (uint sl = 1u; sl < SPLIT_CS; sl++) v += stage[(r0 + sl) * uint(STAGE_ROW) + c];
+            dual[(chunk_base + row) * uint(meta.n_channels) + uint(ch_base) + c] = v;
+        }
     }
     barrier();
 }
@@ -585,9 +603,13 @@ void main() {
      *   wg_base = gl_WorkGroupID.x * chunk_size,
      * then advances by grid_stride = gl_NumWorkGroups.x *
      * chunk_size each iteration until the workload is exhausted. */
-    const uint chunk_size  = WG_SIZE * uint(TILE_K);
+    const uint chunk_size  = LANES_WG * uint(TILE_K);
     const uint grid_stride = gl_NumWorkGroups.x * chunk_size;
     const uint tid         = gl_LocalInvocationID.x;
+    /* COMBO_SPLIT slot of this invocation within its sample (0 unless split). */
+    const int  split_slot  = int(tid % SPLIT_CS);
+    const int  st0         = split_slot % COMBO_SPLIT0;
+    const int  st1         = split_slot / COMBO_SPLIT0;
 #ifdef SG_GROUP
     /* Full subgroup (every lane present): the transposed trees need it. A
      * workgroup size that is not a multiple of the subgroup size leaves a
@@ -637,7 +659,7 @@ void main() {
      * NVIDIA's compiler has produced wrong adjoints from undefined values in
      * masked-off samples (reachable with TILE_K 3-5, or 2 at WG 256). */
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
-        sn_k[k]  = chunk_base + uint(k) * WG_SIZE + tid;
+        sn_k[k]  = chunk_base + uint(k) * LANES_WG + tid / SPLIT_CS;
         valid[k] = in_range[k] = (int(sn_k[k]) < meta.n_samples);
         [[unroll]] for (int d = 0; d < NDIM; d++) { ix_int[k][d] = 0; ix_frac[k][d] = 0.0; }
     }
@@ -697,7 +719,8 @@ void main() {
             float acc[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (OVERWRITE != 0) {  /* accumulate=False: start from zero, never read dual */
+                if (OVERWRITE != 0 || split_slot != 0) {  /* start from zero: accumulate=False, or a
+                                                            * COMBO_SPLIT slot other than 0 */
                     [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) acc[k][ci] = 0.0;
                     if (MAX_SMEM_CH > 0) {
                         [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
@@ -742,8 +765,10 @@ void main() {
              * folds the outer loop to a single pass. */
             int n_outer = (NDIM == 1) ? 1
                         : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
+            if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
+                n_outer = n_outer / meta.order[1] * (meta.order[1] / COMBO_SPLIT1);
             int idx_d[NDIM];
-            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
+            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
 
             [[loop]] for (int o = 0; o < n_outer; o++) {
               float wrest[TILE_K];
@@ -758,7 +783,7 @@ void main() {
                       prest[k] += pd;
                   }
               }
-              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
+              [[loop]] for (int i0 = st0; i0 < meta.order[0]; i0 += COMBO_SPLIT0) {
                 float weight[TILE_K];
                 int   prim  [TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -787,9 +812,9 @@ void main() {
 
               }
               [[unroll]] for (int d = 1; d < NDIM; d++) {
-                  idx_d[d]++;
+                  idx_d[d] += (d == 1) ? COMBO_SPLIT1 : 1;
                   if (idx_d[d] < meta.order[d]) break;
-                  idx_d[d] = 0;
+                  idx_d[d] = (d == 1) ? st1 : 0;
               }
             }
 
@@ -829,7 +854,8 @@ void main() {
             float acc[TILE_K][MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1];
 
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (OVERWRITE != 0) {  /* accumulate=False: start from zero, never read dual */
+                if (OVERWRITE != 0 || split_slot != 0) {  /* start from zero: accumulate=False, or a
+                                                            * COMBO_SPLIT slot other than 0 */
                     [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) acc[k][ci] = 0.0;
                     if (MAX_SMEM_CH > 0) {
                         [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
@@ -865,8 +891,10 @@ void main() {
              * folds the outer loop to a single pass. */
             int n_outer = (NDIM == 1) ? 1
                         : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
+            if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
+                n_outer = n_outer / meta.order[1] * (meta.order[1] / COMBO_SPLIT1);
             int idx_d[NDIM];
-            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
+            [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
 
             [[loop]] for (int o = 0; o < n_outer; o++) {
               float wrest[TILE_K];
@@ -881,7 +909,7 @@ void main() {
                       prest[k] += pd;
                   }
               }
-              [[loop]] for (int i0 = 0; i0 < meta.order[0]; i0++) {
+              [[loop]] for (int i0 = st0; i0 < meta.order[0]; i0 += COMBO_SPLIT0) {
                 float weight[TILE_K];
                 int   prim  [TILE_K];
                 [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -912,9 +940,9 @@ void main() {
 
               }
               [[unroll]] for (int d = 1; d < NDIM; d++) {
-                  idx_d[d]++;
+                  idx_d[d] += (d == 1) ? COMBO_SPLIT1 : 1;
                   if (idx_d[d] < meta.order[d]) break;
-                  idx_d[d] = 0;
+                  idx_d[d] = (d == 1) ? st1 : 0;
               }
             }
 
