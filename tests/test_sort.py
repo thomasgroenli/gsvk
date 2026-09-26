@@ -12,6 +12,9 @@ from tests.common import (device_under_test, expected, knob_env, random_problem,
                           tent_coefficients, upload_tpb)
 
 
+TOL = 2e-5
+
+
 class Encode(unittest.TestCase):
     def setUp(self):
         self.dev = device_under_test()
@@ -269,3 +272,72 @@ class SortedApply(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SortPlanTests(unittest.TestCase):
+    """gsvk.sort_plan: sort once, apply with duals in the caller's order."""
+
+    def setUp(self):
+        self.dev = device_under_test()
+        self.rng = np.random.default_rng(21)
+
+    def problem(self, extents, n, nch):
+        coefs, strides, tables, _, primal, dual = random_problem(self.rng, extents, 4, n, nch)
+        kvs = [np.sort(self.rng.uniform(-2, 2, e + 1)).astype(np.float32) for e in extents]
+        xw = np.stack([self.rng.uniform(kv[0], kv[-1], n) for kv in kvs], 1).astype(np.float32)
+        axes = [gsvk.upload_axis(self.dev, kv) for kv in kvs]
+        x_enc = ref.encode(kvs, xw)
+        return coefs, strides, tables, primal, dual, axes, xw, x_enc
+
+    def test_forward_and_adjoint(self):
+        dev = self.dev
+        for extents in ([30], [9, 7], [6, 5, 4]):
+            coefs, strides, tables, primal, dual, axes, xw, x_enc = self.problem(extents, 5000, 3)
+            tpb = upload_tpb(dev, coefs, strides, tables)
+            plan = gsvk.sort_plan(axes, dev.tensor(xw))
+            P = dev.tensor(primal)
+            want_f = expected(coefs, strides, tables, x_enc, primal, dual, False)
+            want_a = expected(coefs, strides, tables, x_enc, primal, dual, True)
+            for accumulate in (True, False):
+                with self.subTest(ndim=len(extents), accumulate=accumulate):
+                    D = dev.tensor(dual)
+                    plan.apply(tpb, P, D, accumulate=accumulate)
+                    self.assertLess(rel_err(D.numpy(), want_f + dual if accumulate else want_f),
+                                    TOL)
+                    G = dev.tensor(primal)
+                    plan.apply(tpb, G, dev.tensor(dual), adjoint=True, accumulate=accumulate)
+                    self.assertLess(rel_err(G.numpy(), want_a + primal if accumulate else want_a),
+                                    TOL)
+
+    def test_update_and_sorted_space_residual(self):
+        """New positions through update(); the README's sorted-space residual
+        recipe (r = A p - b and g = Aᵀ r without leaving sort order)."""
+        dev = self.dev
+        coefs, strides, tables, primal, dual, axes, xw, _ = self.problem([10, 8], 4000, 2)
+        tpb = upload_tpb(dev, coefs, strides, tables)
+        Xw = dev.tensor(xw)
+        plan = gsvk.sort_plan(axes, Xw)
+        kvs = [a.kv.numpy() for a in axes]
+        xw2 = np.stack([self.rng.uniform(kv[0], kv[-1], 4000) for kv in kvs], 1).astype(np.float32)
+        Xw.write(xw2)
+        plan.update(Xw)
+        x_enc = ref.encode(kvs, xw2)
+        b = dual
+        r_s = dev.empty(b.shape)
+        gsvk.permute(dev.tensor(-b), r_s, plan.sample_indices)   # -b, sorted
+        gsvk.apply(tpb, plan.x_sorted, dev.tensor(primal), r_s)    # r = A p - b, sorted
+        g = dev.zeros(primal.shape)
+        gsvk.apply(tpb, plan.x_sorted, g, r_s, adjoint=True)       # g = Aᵀ r
+        r = expected(coefs, strides, tables, x_enc, primal, b, False) - b
+        want = expected(coefs, strides, tables, x_enc, primal, r, True)
+        self.assertLess(rel_err(g.numpy(), want), 1e-4)
+
+    def test_validation(self):
+        dev = self.dev
+        axes = [gsvk.upload_axis(dev, np.arange(5, dtype=np.float32))]
+        with self.assertRaises(gsvk.InvalidError):
+            gsvk.sort_plan(axes, dev.zeros((10, 2)))
+        plan = gsvk.sort_plan(axes, dev.zeros((10, 1)))
+        with self.assertRaises(gsvk.InvalidError):
+            plan.apply([gsvk.upload_basis(dev, tent_coefficients(4))], dev.zeros((4, 1)),
+                       dev.zeros((9, 1)))

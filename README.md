@@ -58,6 +58,56 @@ gsvk.apply(tpb, x_sorted, primal, dual_sorted)
 gsvk.permute(dual_sorted, dual, si, inverse=True)      # scatter back (forward only)
 ```
 
+`gsvk.sort_plan` packages this. It sorts once and then applies with duals
+in your own sample order, doing the permutes itself. `update` re-sorts new
+positions into the same tensors, so every recording cache stays warm:
+
+```python
+plan = gsvk.sort_plan(axes, x_world)                   # encode + histogram + permute
+plan.apply(tpb, primal, dual)                          # dual   += A(x) primal
+plan.apply(tpb, grad, dual, adjoint=True)              # grad   += Aᵀ(x) dual
+x_world.write(new_positions); plan.update(x_world)     # same shapes, new positions
+```
+
+### When sorting pays
+
+A sort (encode, histogram, permute) cost 0.25–0.34 ms for 1e6 samples on
+an RTX 3090. Per call, with 4 channels:
+
+| ms per call | unsorted | `plan.apply` | in sorted space |
+|---|---:|---:|---:|
+| 1D forward, 1000 cells | 0.13 | 0.33 | 0.07 |
+| 1D adjoint, 1000 cells | 0.86 | 0.19 | 0.07 |
+| 1D forward, 1e5 cells | 0.61 | 0.34 | 0.08 |
+| 2D adjoint, 64² cells | 1.11 | 0.29 | 0.17 |
+| 3D forward, 16³ cells | 1.11 | 0.67 | 0.39 |
+| 3D adjoint, 16³ cells | 4.50 | 0.89 | 0.71 |
+
+- **The adjoint:** sort. Sorted samples take the grouped scatter
+  (docs/TUNING.md §1.11), and one or two calls repay the sort.
+- **Forward on a small grid:** sort only if you keep the duals in sorted
+  order (next section). The locality gain there is smaller than the two
+  permutes `plan.apply` adds; see the 1D, 1000-cell row.
+- **Large grids and repeated calls with the same positions** repay the sort
+  in both directions.
+
+### Working in sorted space
+
+Iterative solvers can keep every per-sample vector in sorted order and
+skip the permutes. Pass `plan.x_sorted` to `gsvk.apply` directly:
+
+```python
+r = dev.empty(b.shape)
+gsvk.permute(b_neg, r, plan.sample_indices)            # -b, once, in sorted order
+gsvk.apply(tpb, plan.x_sorted, p, r)                   # r = A p - b     (sorted)
+grad.zero()
+gsvk.apply(tpb, plan.x_sorted, grad, r, adjoint=True)  # grad = Aᵀ r
+```
+
+Results agree with the unsorted computation to float32 rounding. For
+fixed positions, resetting `r` with `copy_` from a sorted copy of `-b` is
+cheaper than another permute.
+
 | C ABI (`gs_kernel_vtable`)         | gsvk                                                  |
 |------------------------------------|-------------------------------------------------------|
 | `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
