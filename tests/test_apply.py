@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import itertools
 import unittest
 from unittest import mock
 
@@ -309,6 +310,39 @@ class Randomized(unittest.TestCase):
 
     def test_degree_differs_from_order(self):
         self.check([11], 3, 2000, 2, degp1=5)
+
+    def test_dim_order_independent(self):
+        """The host runs the dims in descending order of basis order, so a
+        problem gets the same pipeline, and a bit-identical forward, whatever
+        order its axes come in. Orders 4 / 2 / 1 with different degrees, in
+        all six axis orders; the adjoint against the reference."""
+        orders, degp1 = (4, 2, 1), [3, 2, 4]
+        coefs, strides, tables, x, primal, dual = random_problem(
+            self.rng, [6, 5, 4], 4, 1200, 3, degp1=degp1)
+        coefs = [c[:, :o] for c, o in zip(coefs, orders)]
+        tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
+        x[::31, 2] = np.nan
+        variants, forwards = set(), []
+        for perm in itertools.permutations(range(3)):
+            with self.subTest(perm=perm):
+                pc = [coefs[d] for d in perm]
+                ps = [strides[d] for d in perm]
+                pt = [tables[d] for d in perm]
+                px = np.ascontiguousarray(x[:, perm])
+                pp = np.ascontiguousarray(primal.transpose(*perm, 3))
+                tpb, X = upload_tpb(self.dev, pc, ps, pt), self.dev.tensor(px)
+                D = self.dev.zeros(dual.shape)
+                gsvk.apply(tpb, X, self.dev.tensor(pp), D)
+                k = gsvk._kernel.kernel_for(self.dev)
+                variants.add(tuple(sorted(k.last_apply_variant.items())))
+                forwards.append(D.numpy())
+                self.assertLess(rel_err(forwards[-1], expected(pc, ps, pt, px, pp, dual, False)), TOL)
+                P = self.dev.zeros(pp.shape)
+                gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True)
+                self.assertLess(rel_err(P.numpy(), expected(pc, ps, pt, px, pp, dual, True)), TOL)
+        self.assertEqual(len(variants), 1, variants)
+        for f in forwards[1:]:
+            np.testing.assert_array_equal(f, forwards[0])
 
     def test_mixed_degrees(self):
         """degp1 differing per dim: each dim's Horner unrolls on its own

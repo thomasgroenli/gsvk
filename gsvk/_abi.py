@@ -41,9 +41,10 @@ def pack_degp1(degp1s) -> tuple[int, int]:
             words[d // 8] |= g << (4 * (d % 8))
     return tuple(w - (1 << 32) if w >= 1 << 31 else w for w in words)
 
-# Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays. §1.7.
+# Apply meta UBO (binding 5, std430): 4 scalars + 10 per-dim arrays, indexed
+# by shader dim; x_col maps it to the caller's dim (x's column). §1.7, §2.6.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
-                 'primal_extent', 'pstride', 'coef_offset', 'table_offset')
+                 'primal_extent', 'pstride', 'coef_offset', 'table_offset', 'x_col')
 APPLY_META_INTS = 4 + len(_APPLY_FIELDS) * MAX_NDIM
 _AM = {name: slice(4 + i * MAX_NDIM, 4 + (i + 1) * MAX_NDIM)
        for i, name in enumerate(_APPLY_FIELDS)}

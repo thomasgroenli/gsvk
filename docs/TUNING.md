@@ -197,8 +197,8 @@ with the same no-eviction policy. Apply has one slot per direction (§2.4):
 ### 1.7 `MAX_NDIM = 16` (= `NTM_MAX_NDIM`)
 
 Per-call `ndim` ceiling, matched to the NTM-wide tensor cap. Sizes the
-per-dim arrays in both meta UBOs: apply meta is `4 + 9 × MAX_NDIM`
-int32 = 592 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes
+per-dim arrays in both meta UBOs: apply meta is `4 + 10 × MAX_NDIM`
+int32 = 656 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes
 (gsvk; `gsvk/_abi.py`, checked against the SPIR-V by tests/test_abi.py).
 
 **Both metas ride std430 UBOs** — apply at set=0, binding=5; encode at
@@ -995,6 +995,7 @@ At small n it gained 0–11%, except 4D order 2 at +3%.
 - **Scope.** The gain was confined to the 3D / 4D forward at low channel counts.
 - **Readability.** It was the hardest code in the shader, and it was duplicated in the prologue and the epilogue.
 - **Position dependence.** Its saving depended on which dims had the high orders. Orders [4,4,4,1,1,1] took 27 factor evaluations per sample, and the same problem as [1,1,1,4,4,4] took 321.
+- **What replaces it.** The host now sorts the dims instead (§2.6), which makes the dim-0 cache position-independent.
 
 **Adjoint forms tried**, gaining 3–11% in 3D / 4D at 4 channels:
 - **Four levels:** cost the 1D adjoint 2.6–4.1%.
@@ -1003,6 +1004,37 @@ At small n it gained 0–11%, except 4D order 2 at +3%.
 **Other forward alternatives.**
 - **Stacked per-dim partial products:** 2–3% faster than four levels at 4D / 4 channels, but 2–6% slower at small n. Their bookkeeping cost 1–7%.
 - **Dim-0 cache on in 1D**, which unrolls the dim-0 loop: 1D forward up to +9%, adjoint +7–14%.
+
+### 2.6 Dims sorted by basis order on the host — gsvk
+
+The apply shaders treat dims by position:
+- the dim-0 cache holds dim 0's factors;
+- dims ≥ 1 are evaluated once per outer step;
+- the combo split divides dims 0 and 1.
+
+Unsorted, a problem's cost therefore depended on the order of the caller's axes. Factor evaluations per sample with the dim-0 cache:
+
+| orders | as given | sorted |
+|---|---:|---:|
+| [4,4,4,1,1,1] | 84 | 84 |
+| [1,1,1,4,4,4] | 321 | 84 |
+| [1,4,4,4] | 193 | 52 |
+
+**What the host does.**
+- `Kernel.prepare` runs the dims in descending order of basis order. The sort is stable, so equal orders keep the caller's order, and uniform orders are unchanged.
+- The per-dim meta arrays and the per-dim spec constants (degp1 nibbles, identity mask, combo split, dim-0 cache size) are filled in that order.
+- The shader reads x through `meta.x_col` (the apply meta grows to 656 bytes).
+- A problem whose axes are permuted gets the same pipeline and a bit-identical forward. `test_apply.py::test_dim_order_independent` checks that across all six orders of a 4 / 2 / 1 problem.
+
+RTX 3090, 1e6 sorted samples, 4 channels, GPU min, sorted / unsorted, interleaved:
+
+| orders | forward | adjoint |
+|---|---:|---:|
+| [1,4,4,4] | 0.41 (565 → 233 µs) | 0.94 |
+| [1,1,1,4,4,4] | 0.35 (746 → 258 µs) | 0.96 |
+| already in order: uniform 3D / 4D, [4,4,4,1], [4,4,4,1,1,1] | 1.000–1.006 | 0.997–1.008 |
+
+The adjoint gains less because its atomics dominate. The last row is the cost of reading x through the column map.
 
 ## 3. Driver / SPIR-V quirks
 

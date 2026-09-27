@@ -159,13 +159,13 @@ shared float acc_smem[ACC_SMEM_SIZE];
  * v9 Phase 4: dropped `_unused_ndim` (NDIM was always a spec const)
  * and `intervals`; added v5 addressing arrays (`coef_period`, `stride`,
  * `table_period`, `primal_extent`, `table_offset`). Total size:
- * 4 scalars + 9 arrays of MAX_NDIM int32 = 16 + 576 = 592 bytes at
+ * 4 scalars + 10 arrays of MAX_NDIM int32 = 16 + 640 = 656 bytes at
  * MAX_NDIM=16. Comfortably under any device's maxUniformBufferRange
  * (16 KiB Vulkan-spec floor). `n_channels` rides the UBO instead of a
  * spec const (user-controlled, high-cardinality; pipeline-cache hit-
  * rate dictates this — see md §1.9).
  *
- * Why UBO and not push constants: the meta block is ~592 bytes,
+ * Why UBO and not push constants: the meta block is ~656 bytes,
  * which exceeds the Vulkan-spec floor of 128 bytes for
  * `maxPushConstantsSize`. Sizing the kernel against the spec floor
  * keeps it portable to implementations that don't raise the limit.
@@ -173,7 +173,9 @@ shared float acc_smem[ACC_SMEM_SIZE];
  * `uniformBufferStandardLayout` feature, enabled by the platform at
  * vkCreateDevice. See md §1.7. */
 /* `adjoint` is written by the host but read by neither module: the
- * direction is the module. */
+ * direction is the module. The per-dim arrays are in shader dim order:
+ * the host sorts the dims by descending order (TUNING §2.6), and x_col[d]
+ * is the column of x holding shader dim d. */
 layout(set = 0, binding = 5, std430) uniform Meta {
     int   n_samples;
     int   n_channels;
@@ -188,6 +190,7 @@ layout(set = 0, binding = 5, std430) uniform Meta {
     int   pstride      [MAX_NDIM];
     int   coef_offset  [MAX_NDIM];
     int   table_offset [MAX_NDIM];
+    int   x_col        [MAX_NDIM];
 } meta;
 
 /* SSBO bindings, the same set for both modules:

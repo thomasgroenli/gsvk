@@ -30,7 +30,7 @@
         if (!valid[k]) continue;
         uint sn = sn_k[k];
         [[unroll]] for (int d = 0; d < NDIM; d++) {
-            float xv = x[sn * uint(NDIM) + uint(d)];
+            float xv = x[sn * uint(NDIM) + uint(meta.x_col[d])];
             if (isnan(xv)) { valid[k] = false; break; }
             float ipart = floor(xv);
             ix_int [k][d] = int(ipart);
