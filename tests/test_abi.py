@@ -8,6 +8,8 @@ runs) and fails with a precise message if a re-sync moved anything.
 
 from __future__ import annotations
 
+import importlib.util
+import os
 import re
 import struct
 import unittest
@@ -157,6 +159,16 @@ class ShaderAbi(unittest.TestCase):
         for d, g in enumerate(degs):
             self.assertEqual(((lo if d < 8 else hi) >> (4 * (d & 7))) & 15, g if g <= 15 else 0)
         self.assertEqual(A.pack_degp1([4]), (4, 0))
+
+    def test_pipeline_stats_spec(self):
+        """scripts/pipeline_stats.py builds its own spec tuples; it must know
+        every spec field."""
+        path = os.path.join(os.path.dirname(__file__), '..', 'scripts', 'pipeline_stats.py')
+        spec = importlib.util.spec_from_file_location('pipeline_stats', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for adjoint, fields in ((False, A.FWD_SPEC_FIELDS), (True, A.ADJ_SPEC_FIELDS)):
+            self.assertEqual(len(mod.default_spec(3, 4, adjoint, None)), len(fields))
 
     def test_pack_x_col(self):
         """Spec ids 18 / 19 hold x's column of shader dim d at bits 4*(d%8),

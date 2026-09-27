@@ -40,6 +40,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4)."""
     mcc, reg = knobs.channel_tier(n_channels, ndim)
     lo, hi = _abi.pack_degp1([degp1] * ndim)
+    xlo, xhi = _abi.pack_x_col(range(ndim))
     tk = knobs.tile_k_value(ndim)
     v = dict(ndim=ndim, max_cached_ch=mcc, tile_k=tk,
              wg_size=wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), smem_floats=1,
@@ -48,7 +49,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
              dim0_cache=knobs.dim0_cache(ndim, 4, 1, tk, adjoint, mcc),
              cluster_add=1 if adjoint and n_channels <= 256 else 0, overwrite=0,
              coalesce_dual=knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg),
-             combo_split0=1, combo_split1=1)
+             combo_split0=1, combo_split1=1, x_col_lo=xlo, x_col_hi=xhi)
     return tuple(v[f] for f in (_abi.ADJ_SPEC_FIELDS if adjoint else _abi.FWD_SPEC_FIELDS))
 
 
