@@ -8,10 +8,11 @@ and turns a knob re-sweep into a deterministic spill check.
 
     python scripts/pipeline_stats.py --device 1                 # default variants, ndim 1-4
     python scripts/pipeline_stats.py --device 1 --channels 4 32 --wg 32 64 96 128
-    python scripts/pipeline_stats.py --device 1 --spec 3,4,1,64,1,4,0,1,1
-    python scripts/pipeline_stats.py --device 1 --spv variant.spv   # out-of-tree SPIR-V
+    python scripts/pipeline_stats.py --device 1 --spec adj:3,4,1,64,1,4,1,1,1092,7,0,4,1
+    python scripts/pipeline_stats.py --device 1 --spv-adj variant.spv   # out-of-tree SPIR-V
 
-Spec tuples follow gsvk._abi.APPLY_SPEC_FIELDS.
+Spec tuples follow gsvk._abi.FWD_SPEC_FIELDS / ADJ_SPEC_FIELDS (one module
+per direction); --spec takes a fwd: or adj: prefix.
 """
 
 from __future__ import annotations
@@ -39,13 +40,16 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4)."""
     mcc, reg = knobs.channel_tier(n_channels, ndim)
     lo, hi = _abi.pack_degp1([degp1] * ndim)
-    ca = 1 if adjoint and n_channels <= 256 else 0
     tk = knobs.tile_k_value(ndim)
-    return (ndim, mcc, tk,
-            wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), 1, reg, ca, 1, 1, lo,
-            (1 << ndim) - 1, int(adjoint), 0,
-            knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg), 1, 1, hi,
-            knobs.dim0_cache(ndim, 4, 1, tk, adjoint, mcc))
+    v = dict(ndim=ndim, max_cached_ch=mcc, tile_k=tk,
+             wg_size=wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), smem_floats=1,
+             max_register_ch=reg, table_period=1, stride=1, degp1_lo=lo,
+             identity_mask=(1 << ndim) - 1, degp1_hi=hi,
+             dim0_cache=knobs.dim0_cache(ndim, 4, 1, tk, adjoint, mcc),
+             cluster_add=1 if adjoint and n_channels <= 256 else 0, overwrite=0,
+             coalesce_dual=knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg),
+             combo_split0=1, combo_split1=1)
+    return tuple(v[f] for f in (_abi.ADJ_SPEC_FIELDS if adjoint else _abi.FWD_SPEC_FIELDS))
 
 
 def main():
@@ -55,8 +59,9 @@ def main():
     ap.add_argument('--channels', type=int, nargs='+', default=[4])
     ap.add_argument('--wg', type=int, nargs='+', default=[None])
     ap.add_argument('--spec', action='append', default=[],
-                    help='explicit comma-separated spec tuple (repeatable)')
-    ap.add_argument('--spv', help='SPIR-V file to compile instead of the shipped apply shader')
+                    help='explicit spec tuple, fwd:a,b,... or adj:a,b,... (repeatable)')
+    ap.add_argument('--spv-fwd', help='SPIR-V to compile instead of the shipped forward module')
+    ap.add_argument('--spv-adj', help='SPIR-V to compile instead of the shipped adjoint module')
     args = ap.parse_args()
 
     dev = gsvk.device(args.device)
@@ -64,30 +69,41 @@ def main():
     if fns is None:
         sys.exit(f'{dev.name}: VK_KHR_pipeline_executable_properties not available')
     k = K.kernel_for(dev)
-    spv = Path(args.spv).read_bytes() if args.spv else None
-    name = Path(args.spv).stem if args.spv else k.apply_spv_name
-    slot = _pipeline.PipelineSlot(dev, name, _abi._APPLY_BINDINGS, k.push_descriptor is not None,
-                          vk.VkPipelineCache(), fns, spv)
+    push = k.push_descriptor is not None
+    slots = {}
+    for adjoint, path, shipped, ids in ((False, args.spv_fwd, k.fwd_slot.name, _abi.FWD_SPEC_IDS),
+                                        (True, args.spv_adj, k.adj_slot.name, _abi.ADJ_SPEC_IDS)):
+        spv = Path(path).read_bytes() if path else None
+        name = Path(path).stem if path else shipped
+        slots[adjoint] = _pipeline.PipelineSlot(dev, name, _abi._APPLY_BINDINGS, push,
+                                                vk.VkPipelineCache(), fns, spv, spec_ids=ids)
     if args.spec:
-        specs = [(None, tuple(int(v) for v in s.split(','))) for s in args.spec]
+        specs = []
+        for s_ in args.spec:
+            direction, _, values = s_.partition(':')
+            if direction not in ('fwd', 'adj'):
+                sys.exit(f'--spec {s_!r}: start with fwd: or adj:')
+            specs.append((None, direction == 'adj', tuple(int(v) for v in values.split(','))))
     else:
-        specs = [(f'{nd}D {"adj" if adj else "fwd"} {ch:3d}ch',
+        specs = [(f'{nd}D {"adj" if adj else "fwd"} {ch:3d}ch', adj,
                   default_spec(nd, ch, adj, wg))
                  for ch, nd, adj, wg in itertools.product(args.channels, args.ndim,
                                                           (False, True), args.wg)]
-    print(f'{dev}  driver={dev.driver_info}  shader={name}')
-    print(f'  spec = ({", ".join(_abi.APPLY_SPEC_FIELDS)})')
+    print(f'{dev}  driver={dev.driver_info}  shaders={slots[False].name}, {slots[True].name}')
+    print(f'  fwd spec = ({", ".join(_abi.FWD_SPEC_FIELDS)})')
+    print(f'  adj spec = ({", ".join(_abi.ADJ_SPEC_FIELDS)})')
     print(f'  {"config":14s} {"spec":>36s}  ' + '  '.join(f'{c:>18s}' for c in COLUMNS))
     try:
-        for label, spec in specs:
-            for st in slot.stats(spec):
+        for label, adjoint, spec in specs:
+            for st in slots[adjoint].stats(spec):
                 if any(c in st for c in COLUMNS):
                     cells = '  '.join(f'{st.get(c, "-")!s:>18s}' for c in COLUMNS)
                 else:  # other vendors name their statistics differently
                     cells = str(st)
                 print(f'  {label or "":14s} {str(spec):>36s}  {cells}')
     finally:
-        slot.destroy()
+        for slot in slots.values():
+            slot.destroy()
 
 
 if __name__ == '__main__':

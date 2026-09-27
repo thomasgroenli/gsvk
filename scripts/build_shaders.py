@@ -11,14 +11,16 @@ glslang 16.5 (conda-forge) reproduces the committed bytes exactly; 15.1
 builds kernel_scan_add differently and 14.0 most modules. tests/test_shaders.py
 checks that the committed .spv match their GLSL.
 
-Variants mirror the CMake `gs_add_shader_variant` calls in the original
-C build: every shader once with no defines, plus the apply shader again
-with -DUSE_ATOMIC_FLOAT as `kernel_apply_tuned_af.spv`. The `_nosg`
-apply builds (-DNO_SUBGROUP) declare no GroupNonUniform capability, for
-devices without the subgroup operations CLUSTER_ADD needs; the `_grp`
-builds (-DSG_GROUP) add the grouped adjoint scatter, which also needs
-subgroup shuffle and ballot. The host loads the first of _grp, plain,
-_nosg whose declared subgroup operations the device supports.
+Every shader builds once with no defines. Apply is two modules, forward
+and adjoint, sharing kernel_apply_common.glsl and kernel_apply_samples.glsl
+(#include, resolved next to the including file). The forward needs no
+subgroup or atomic capability, so it has one build. The adjoint builds
+again with -DUSE_ATOMIC_FLOAT (_af: float atomicAdd instead of a CAS loop),
+-DNO_SUBGROUP (_nosg: no GroupNonUniform capability, for devices without
+the subgroup operations CLUSTER_ADD needs) and -DSG_GROUP (_grp: the
+grouped scatter, which also needs subgroup shuffle and ballot). The host
+loads the first of _grp, plain, _nosg whose declared subgroup operations
+the device supports.
 """
 
 from __future__ import annotations
@@ -34,14 +36,15 @@ SPIRV_DIR = SHADER_DIR / 'spirv'      # build output, committed
 
 # (glsl basename, spv basename, extra defines)
 VARIANTS = [
-    ('kernel_apply_tuned',       'kernel_apply_tuned',       []),
-    ('kernel_apply_tuned',       'kernel_apply_tuned_af',    ['-DUSE_ATOMIC_FLOAT']),
-    ('kernel_apply_tuned',       'kernel_apply_tuned_nosg',  ['-DNO_SUBGROUP']),
-    ('kernel_apply_tuned',       'kernel_apply_tuned_af_nosg', ['-DUSE_ATOMIC_FLOAT',
-                                                             '-DNO_SUBGROUP']),
-    ('kernel_apply_tuned',       'kernel_apply_tuned_grp',   ['-DSG_GROUP']),
-    ('kernel_apply_tuned',       'kernel_apply_tuned_af_grp', ['-DUSE_ATOMIC_FLOAT',
-                                                            '-DSG_GROUP']),
+    ('kernel_apply_fwd_tuned',   'kernel_apply_fwd_tuned',   []),
+    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned',   []),
+    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_af', ['-DUSE_ATOMIC_FLOAT']),
+    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_nosg', ['-DNO_SUBGROUP']),
+    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_af_nosg', ['-DUSE_ATOMIC_FLOAT',
+                                                                   '-DNO_SUBGROUP']),
+    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_grp', ['-DSG_GROUP']),
+    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_af_grp', ['-DUSE_ATOMIC_FLOAT',
+                                                                  '-DSG_GROUP']),
     ('kernel_encode_tuned',      'kernel_encode_tuned',      []),
     ('kernel_count_tuned',       'kernel_count_tuned',       []),
     ('kernel_scan_tuned',        'kernel_scan_tuned',        []),

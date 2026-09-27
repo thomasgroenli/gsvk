@@ -15,6 +15,7 @@ from unittest import mock
 import numpy as np
 
 import gsvk
+import gsvk._abi
 import gsvk._kernel
 import gsvk._pipeline
 from gsvk import knobs
@@ -86,17 +87,20 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'}):
             self.probe()
             k = gsvk.kernel.kernel_for(self.dev)
-            self.assertTrue(k.apply_slot.name.endswith('_nosg'), k.apply_slot.name)
-            self.assertEqual(gsvk._pipeline.required_subgroup_ops(
-                gsvk._pipeline._load_spv(k.apply_slot.name)), 0)
-            self.assertTrue(all(spec[6] == 0 for spec in k.apply_slot.variants))
+            self.assertTrue(k.adj_slot.name.endswith('_nosg'), k.adj_slot.name)
+            for slot in (k.adj_slot, k.fwd_slot):
+                self.assertEqual(gsvk._pipeline.required_subgroup_ops(
+                    gsvk._pipeline._load_spv(slot.name)), 0)
+            ca = gsvk._abi.ADJ_SPEC_FIELDS.index('cluster_add')
+            self.assertTrue(all(spec[ca] == 0 for spec in k.adj_slot.variants))
 
     def test_shared_memory_budget(self):
         """Overrides that need more shared memory than the device has are
         refused before a pipeline is built (MCC=64, WG=256 hung the 3090)."""
         k = gsvk.kernel.kernel_for(self.dev)
         with self.assertRaises(gsvk.InvalidError):
-            k._check_apply_resources((1, 64, 2, 256, 1, 4, 0, 1, 1))
+            k._check_apply_resources(dict(max_cached_ch=64, tile_k=2, wg_size=256,
+                                          smem_floats=1, max_register_ch=4))
         with self.knob_env({'GS_VK_TUNED_MAX_CACHED_CH': '64', 'GS_VK_TUNED_MAX_REGISTER_CH': '4',
                             'GS_VK_TUNED_WG_SIZE': '256'}):
             with self.assertRaises(gsvk.InvalidError):

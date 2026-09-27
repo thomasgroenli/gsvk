@@ -97,16 +97,35 @@ def _kinds(types) -> dict:
     return {i: 'UBO' if t == A._UBO else 'SSBO' for i, t in enumerate(types)}
 
 
-APPLY_SPVS = ('kernel_apply_tuned', 'kernel_apply_tuned_af', 'kernel_apply_tuned_nosg',
-              'kernel_apply_tuned_af_nosg', 'kernel_apply_tuned_grp', 'kernel_apply_tuned_af_grp')
+FWD_SPVS = ('kernel_apply_fwd_tuned',)
+ADJ_SPVS = ('kernel_apply_adj_tuned', 'kernel_apply_adj_tuned_af', 'kernel_apply_adj_tuned_nosg',
+            'kernel_apply_adj_tuned_af_nosg', 'kernel_apply_adj_tuned_grp',
+            'kernel_apply_adj_tuned_af_grp')
+APPLY_SPVS = FWD_SPVS + ADJ_SPVS
 ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
                'kernel_scan_reduce_tuned', 'kernel_scan_add_tuned', 'kernel_indices_tuned',
                'kernel_permute_tuned', 'kernel_unpermute_tuned')
-# Spec tuple Kernel.apply builds (kernel.py, apply_slot.get), by constant_id.
-APPLY_SPEC = ('NDIM', 'MAX_CACHED_CH', 'TILE_K', 'WG_SIZE', 'SMEM_FLOATS',
-              'MAX_REGISTER_CH', 'CLUSTER_ADD', 'SPEC_TABLE_PERIOD', 'SPEC_STRIDE', 'SPEC_DEGP1_LO',
-              'SPEC_IDENTITY_MASK', 'IS_ADJOINT', 'OVERWRITE', 'COALESCE_DUAL',
-              'COMBO_SPLIT0', 'COMBO_SPLIT1', 'SPEC_DEGP1_HI', 'DIM0_CACHE')
+# GLSL name of each host spec field (gsvk._abi.FWD_SPEC / ADJ_SPEC give the ids).
+SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K',
+             'wg_size': 'WG_SIZE', 'smem_floats': 'SMEM_FLOATS',
+             'max_register_ch': 'MAX_REGISTER_CH', 'cluster_add': 'CLUSTER_ADD',
+             'table_period': 'SPEC_TABLE_PERIOD', 'stride': 'SPEC_STRIDE',
+             'degp1_lo': 'SPEC_DEGP1_LO', 'identity_mask': 'SPEC_IDENTITY_MASK',
+             'overwrite': 'OVERWRITE', 'coalesce_dual': 'COALESCE_DUAL',
+             'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
+             'degp1_hi': 'SPEC_DEGP1_HI', 'dim0_cache': 'DIM0_CACHE'}
+_OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
+
+
+def capabilities(spv: bytes) -> set:
+    words = memoryview(spv).cast('I')
+    caps, i = set(), 5
+    while i < len(words):
+        n, op = words[i] >> 16, words[i] & 0xFFFF
+        if op == _OP_CAPABILITY:
+            caps.add(int(words[i + 1]))
+        i += max(n, 1)
+    return caps
 # Encode family: spec tuples are (ndim,) or ().
 ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 3, 'kernel_indices_tuned': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
@@ -161,16 +180,23 @@ class ShaderAbi(unittest.TestCase):
                     self.assertEqual({b: want.get(b) for b in got}, got)
 
     def test_spec_constants(self):
+        """Each apply module declares exactly the constant ids of its host
+        spec table, under the expected names; the shared ids agree."""
         for spv in APPLY_SPVS:
+            table = A.FWD_SPEC if spv in FWD_SPVS else A.ADJ_SPEC
+            want = {i: SPEC_GLSL[f] for f, i in table}
             with self.subTest(spv=spv):
                 r = reflect(spv)
                 # glslang folds the local_size_x_id constant into the
                 # (unnamed) WorkgroupSize composite; identify it by that.
-                wg = APPLY_SPEC.index('WG_SIZE')
+                wg = dict(table)['wg_size']
                 self.assertEqual(r['local_size'], ('spec', wg))
-                self.assertEqual(sorted(r['spec']), list(range(len(APPLY_SPEC))))
+                self.assertEqual(sorted(r['spec']), sorted(want))
                 self.assertEqual({i: n for i, n in r['spec'].items() if i != wg},
-                                 {i: n for i, n in enumerate(APPLY_SPEC) if i != wg})
+                                 {i: n for i, n in want.items() if i != wg})
+        self.assertEqual(len(set(A.FWD_SPEC_IDS)), len(A.FWD_SPEC_IDS))
+        self.assertEqual(len(set(A.ADJ_SPEC_IDS)), len(A.ADJ_SPEC_IDS))
+        self.assertNotIn(11, A.FWD_SPEC_IDS + A.ADJ_SPEC_IDS)   # IS_ADJOINT, retired
         for spv in ENCODE_SPVS:
             with self.subTest(spv=spv):
                 self.assertEqual(sorted(reflect(spv)['spec']), list(range(ENCODE_SPEC.get(spv, 0))))
@@ -181,16 +207,23 @@ class ShaderAbi(unittest.TestCase):
                 self.assertEqual(reflect(spv)['local_size'], A.LOCAL_SIZE_X)
 
     def test_subgroup_capabilities(self):
-        """Each apply build declares the subgroup ops its fallback rung
+        """Each adjoint build declares the subgroup ops its fallback rung
         promises (C11): _grp basic|vote|arith|ballot|shuffle, plain
-        basic|vote|arith, _nosg none."""
-        for spv in APPLY_SPVS:
+        basic|vote|arith, _nosg none. The forward declares none, and no
+        float atomics, so one build loads on every device."""
+        for spv in ADJ_SPVS:
             with self.subTest(spv=spv):
                 need = P.required_subgroup_ops(P._load_spv(spv))
                 self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[1], 0x7))
+                self.assertEqual(_CAP_ATOMIC_FLOAT32_ADD in capabilities(P._load_spv(spv)),
+                                 '_af' in spv)
+        for spv in FWD_SPVS:
+            with self.subTest(spv=spv):
+                self.assertEqual(P.required_subgroup_ops(P._load_spv(spv)), 0)
+                self.assertNotIn(_CAP_ATOMIC_FLOAT32_ADD, capabilities(P._load_spv(spv)))
 
     def test_dim0_cache_max(self):
-        text = (SHADERS / 'kernel_apply_tuned.comp.glsl').read_text()
+        text = (SHADERS / 'kernel_apply_common.glsl').read_text()
         self.assertEqual(int(re.search(r'const int DIM0_CACHE_MAX = (\d+);', text)[1]),
                          knobs.DIM0_CACHE_MAX)
 

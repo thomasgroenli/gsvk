@@ -1,7 +1,7 @@
 """Recording-cache and variant-cache behaviour, observed through existing
 kernel state (no production counters): a recording is one call to
 gsvk._kernel._begin from Kernel.apply; the variant count is
-len(kernel_for(dev).apply_slot.variants)."""
+len(kernel_for(dev).fwd_slot.variants)."""
 
 from __future__ import annotations
 
@@ -157,7 +157,7 @@ class VariantCount(unittest.TestCase):
         rng = np.random.default_rng(3)
         coefs, strides, tables, *_ = random_problem(rng, [6, 5], 4, 10, 1)
         tpb = upload_tpb(dev, coefs, strides, tables)
-        variants = K.kernel_for(dev).apply_slot.variants
+        variants = K.kernel_for(dev).fwd_slot.variants
         before = None
         for n_samples in (100, 257, 1001):
             for nch in (1, 2, 3, 4):   # one MAX_CACHED_CH tier

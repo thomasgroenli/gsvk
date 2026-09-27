@@ -69,15 +69,22 @@ class PipelineSlot:
     """Spec-const-independent resources plus a variant cache. §1.6."""
 
     def __init__(self, dev: Device, spv_name: str, bindings, push_descriptor: bool,
-                 pipeline_cache, stats_fns=None, spv: bytes | None = None):
+                 pipeline_cache, stats_fns=None, spv: bytes | None = None,
+                 spec_ids: tuple | None = None, layout_of: PipelineSlot | None = None):
+        """``spec_ids``: constant id of each spec-tuple position (default
+        0..n-1). ``layout_of``: share that slot's descriptor-set and pipeline
+        layouts (same bindings) instead of creating them; it must outlive
+        this slot."""
         self.dev = dev
         self.name = spv_name
         self.pipeline_cache = pipeline_cache
         # (vkGetPipelineExecutableProperties, ...Statistics) → capture and log
         # compile-time stats for every variant; see pipeline_stats_fns().
         self.stats_fns = stats_fns
+        self.spec_ids = spec_ids
         self.variants: dict[tuple, vk.VkPipeline] = {}
-        self.dsl = _create_dsl(dev, bindings, push_descriptor)
+        self._owns_layout = layout_of is None
+        self.dsl = _create_dsl(dev, bindings, push_descriptor) if layout_of is None else layout_of.dsl
         if spv is None:
             spv = _load_spv(spv_name)
         code = (ctypes.c_uint32 * (len(spv) // 4)).from_buffer_copy(spv)
@@ -87,6 +94,9 @@ class PipelineSlot:
         self.sm = vk.VkShaderModule()
         check(vk.vkCreateShaderModule(dev.device, smci.ref, None, self.sm.ref),
               f'vkCreateShaderModule({spv_name})')
+        if layout_of is not None:
+            self.pll = layout_of.pll
+            return
         plci = vk.VkPipelineLayoutCreateInfo(
             sType=vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             setLayoutCount=1, pSetLayouts=self.dsl.ptr)
@@ -95,7 +105,7 @@ class PipelineSlot:
               f'vkCreatePipelineLayout({spv_name})')
 
     def get(self, spec: tuple = ()):
-        """Pipeline for spec constants ``spec`` (constant_id order 0..n-1)."""
+        """Pipeline for spec constants ``spec`` (constant ids ``spec_ids``)."""
         pipe = self.variants.get(spec)
         if pipe is not None:
             return pipe
@@ -104,7 +114,7 @@ class PipelineSlot:
             data = (ctypes.c_int32 * len(spec))(*spec)
             entries = (vk.VkSpecializationMapEntry * len(spec))()
             for i in range(len(spec)):
-                entries[i].constantID = i
+                entries[i].constantID = self.spec_ids[i] if self.spec_ids else i
                 entries[i].offset = 4 * i
                 entries[i].size = 4
             si = vk.VkSpecializationInfo(mapEntryCount=len(spec), pMapEntries=entries,
@@ -165,9 +175,10 @@ class PipelineSlot:
         for pipe in self.variants.values():
             vk.vkDestroyPipeline(d, pipe, None)
         self.variants.clear()
-        vk.vkDestroyPipelineLayout(d, self.pll, None)
         vk.vkDestroyShaderModule(d, self.sm, None)
-        vk.vkDestroyDescriptorSetLayout(d, self.dsl, None)
+        if self._owns_layout:
+            vk.vkDestroyPipelineLayout(d, self.pll, None)
+            vk.vkDestroyDescriptorSetLayout(d, self.dsl, None)
 
 
 def pipeline_stats_fns(dev: Device):

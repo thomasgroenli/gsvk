@@ -1,7 +1,8 @@
 # gsvk
 
 genspline's tuned Vulkan spline kernel (`vulkan_tuned`), driven from
-Python. The GLSL shaders are the C kernel's, unmodified. The host side
+Python. The GLSL shaders started as the C kernel's and have since been
+reworked (docs/TUNING.md §2.4, §2.5, §8). The host side
 (device setup, pipeline variants, ring slots, recording cache,
 timeline-semaphore dispatch) is a port of `gs/src/kernel_vulkan_tuned.c`
 onto [volkano](https://pypi.org/project/volkano/), a pure-ctypes Vulkan
@@ -206,8 +207,8 @@ gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
 gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
-gsvk/shaders/      GLSL sources
-gsvk/shaders/spirv/  committed SPIR-V builds (plain, _af, _nosg, _grp); scripts/build_shaders.py writes them
+gsvk/shaders/      GLSL sources; apply is kernel_apply_{fwd,adj}_tuned plus two shared includes
+gsvk/shaders/spirv/  committed SPIR-V builds (adjoint: plain, _af, _nosg, _grp); scripts/build_shaders.py writes them
 scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG or PATH)
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
 bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)
@@ -225,10 +226,12 @@ python bench/bench_apply.py --device 0 --ndim 4 --mode sync async   # wall + GPU
 python bench/bench_host.py --device 0                              # host cost only
 ```
 
-Shaders compile with `-V --target-env vulkan1.2`. The apply shader also
-builds with `-DUSE_ATOMIC_FLOAT` (`_af`), `-DNO_SUBGROUP` (`_nosg`) and
-`-DSG_GROUP` (`_grp`), and in their combinations; `scripts/build_shaders.py`
-lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
+Shaders compile with `-V --target-env vulkan1.2`. Apply is two modules,
+forward and adjoint, sharing `kernel_apply_common.glsl` and
+`kernel_apply_samples.glsl` through `#include`. The forward needs no subgroup
+or atomic capability and has one build; the adjoint also builds with
+`-DUSE_ATOMIC_FLOAT` (`_af`), `-DNO_SUBGROUP` (`_nosg`) and `-DSG_GROUP`
+(`_grp`), and in their combinations; `scripts/build_shaders.py` lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
 committed SPIR-V byte for byte, which `tests/test_shaders.py` checks; 15.1
 builds `kernel_scan_add` differently. CI (`.github/workflows/ci.yml`) runs
 ruff and the suite on lavapipe with Python 3.10 and 3.14.

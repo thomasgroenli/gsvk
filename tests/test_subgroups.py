@@ -27,6 +27,7 @@ import numpy as np
 
 import gsvk
 from gsvk import knobs
+from gsvk._abi import ADJ_SPEC_FIELDS
 from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           reset_knobs, run_isolated, upload_tpb)
 
@@ -117,10 +118,10 @@ class GroupedAdjoint(unittest.TestCase):
         with knob_env(self.dev, {**FORCE_CA, **env}):
             results = run_cases(self.dev, cases)
             k = gsvk.kernel.kernel_for(self.dev)
-            for s in k.apply_slot.variants:   # forced on, unless the tile shape refuses it
-                if s[11]:
-                    self.assertEqual(s[6], int(k.subgroup_caps_ok
-                                               and knobs.cluster_add_allowed(s[2], s[3])), s)
+            for s in k.adj_slot.variants:   # forced on, unless the tile shape refuses it
+                v = dict(zip(ADJ_SPEC_FIELDS, s))
+                allowed = knobs.cluster_add_allowed(v['tile_k'], v['wg_size'])
+                self.assertEqual(v['cluster_add'], int(k.subgroup_caps_ok and allowed), v)
         for case, err in results:
             with self.subTest(env=env, case=case):
                 self.assertLess(err, TOL)
@@ -129,7 +130,7 @@ class GroupedAdjoint(unittest.TestCase):
     def test_default_workgroup(self):
         k = self.check({})
         if k.subgroup_caps_ok and k.group_reduce:
-            self.assertTrue(k.apply_slot.name.endswith('_grp'), k.apply_slot.name)
+            self.assertTrue(k.adj_slot.name.endswith('_grp'), k.adj_slot.name)
 
     def test_module_default(self):
         """The grouped module is a GPU default; CPU devices keep the plain one."""
@@ -146,7 +147,7 @@ class GroupedAdjoint(unittest.TestCase):
 
     def test_plain_module(self):
         k = self.check({'GS_VK_TUNED_GROUP_REDUCE': '0'})
-        self.assertFalse(k.apply_slot.name.endswith('_grp'), k.apply_slot.name)
+        self.assertFalse(k.adj_slot.name.endswith('_grp'), k.adj_slot.name)
 
     def test_boundary_group_across_slots(self):
         """Three cells in one subgroup: the leader's only sample in slot 1, a

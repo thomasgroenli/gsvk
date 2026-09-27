@@ -45,7 +45,6 @@ sys.path.insert(0, str(REPO))  # run from a checkout without installing
 import gsvk  # noqa: E402
 from gsvk import knobs  # noqa: E402
 from gsvk import reference as ref  # noqa: E402
-from gsvk._abi import APPLY_SPEC_FIELDS  # noqa: E402
 from gsvk._kernel import RING_SIZE, kernel_for  # noqa: E402
 
 EXTENT = {1: 1000, 2: 64, 3: 16, 4: 8}
@@ -220,7 +219,7 @@ def run_config(dev, prob: Problem, adjoint: bool, args, warm_s: float, gate) -> 
     first_ms = (time.perf_counter() - t0) * 1e3
     before = contention(dev)
     wall = timed(dev, fn, args, warm_s)
-    variant = dict(zip(APPLY_SPEC_FIELDS, k.last_apply_spec))
+    variant = dict(k.last_apply_variant)
     floor = timed(dev, prob.call(adjoint, floor=True), args, 0.1)
     gpu = gpu_times(dev, fn, args.ts_calls)
     row = {'ndim': prob.ndim, 'extent': prob.extent, 'n_samples': prob.n,

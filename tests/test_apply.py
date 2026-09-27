@@ -11,7 +11,6 @@ import numpy as np
 import volkano as vk
 
 import gsvk
-import gsvk._abi
 import gsvk._kernel
 from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           tent_coefficients, upload_tpb)
@@ -274,7 +273,6 @@ class Randomized(unittest.TestCase):
         """The dim-0 factor cache (spec constant 17) forced off and on, both
         directions: TILE_K 2 (2D), mixed orders and degrees, NaN rows, and
         16-channel adjoint chunks (off there by default)."""
-        slot = gsvk._abi.APPLY_SPEC_FIELDS.index('dim0_cache')
         for extents, orders, n_channels, degp1 in (([9, 7], (4, 4), 3, None),
                                                    ([6, 5, 4], (3, 4, 2), 17, [2, 4, 3]),
                                                    ([5, 4, 3, 3], (2, 3, 2, 2), 2, None)):
@@ -295,8 +293,8 @@ class Randomized(unittest.TestCase):
                         else:
                             out = self.dev.zeros(dual.shape)
                             gsvk.apply(tpb, X, self.dev.tensor(primal), out)
-                        spec = gsvk._kernel.kernel_for(self.dev).last_apply_spec
-                        self.assertEqual(spec[slot] > 0, cache == '1')
+                        variant = gsvk._kernel.kernel_for(self.dev).last_apply_variant
+                        self.assertEqual(variant['dim0_cache'] > 0, cache == '1')
                         want = expected(coefs, strides, tables, x, primal, dual, adjoint)
                         self.assertLess(rel_err(out.numpy(), want), TOL)
 

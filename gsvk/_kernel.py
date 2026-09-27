@@ -22,8 +22,12 @@ from ._abi import (
     _ENCODE_BINDINGS,
     _SSBO,
     _UBO,
+    ADJ_SPEC_FIELDS,
+    ADJ_SPEC_IDS,
     APPLY_META_INTS,
     ENCODE_META_INTS,
+    FWD_SPEC_FIELDS,
+    FWD_SPEC_IDS,
     INT32_MAX,
     LOCAL_SIZE_X,
     SCAN_TILE,
@@ -81,7 +85,7 @@ HIST_SMEM_SAMPLES_PER_WG = 4096   # shared-memory count: samples per workgroup (
 class _ApplyPrep:
     """An apply call's derived state (Kernel.prepare). No tensor references:
     run() takes the call's tensors, which the cache key identifies."""
-    __slots__ = ('meta', 'lay', 'pipe', 'spec', 'groups', 'ndim', 'n_samples', 'adjoint',
+    __slots__ = ('meta', 'lay', 'pipe', 'variant', 'groups', 'ndim', 'n_samples', 'adjoint',
                  'overwrite', 'rbase', 'concat_key', 'concat_offsets', 'concat_bytes', 'epoch')
 
 
@@ -148,12 +152,14 @@ class Kernel:
                  dev.index, dev.name, dev.type, int(props.vendorID),
                  int(props.limits.maxComputeSharedMemorySize), self.max_smem_floats_per_wg)
 
+        # Apply is one module per direction. The forward declares no subgroup
+        # or atomic capability, so one build serves every device. Loading a
+        # module whose capabilities the device lacks is invalid even if
+        # CLUSTER_ADD=0 strips the code, so the adjoint build is chosen by the
+        # subgroup ops it declares: _grp (grouped scatter, adds shuffle +
+        # ballot), plain, or _nosg (none); _af where float atomics exist.
         self.use_atomic_float = dev.has_atomic_float and not knobs.force_cas()
-        base = 'kernel_apply_tuned_af' if self.use_atomic_float else 'kernel_apply_tuned'
-        # Loading a module whose capabilities the device lacks is invalid even
-        # if CLUSTER_ADD=0 strips the code, so the module is chosen by the
-        # subgroup ops it declares: _grp (grouped adjoint scatter, adds
-        # shuffle + ballot), plain, or _nosg (none).
+        base = 'kernel_apply_adj_tuned_af' if self.use_atomic_float else 'kernel_apply_adj_tuned'
         self.subgroup_size, supported = self._subgroup_props()
         if knobs.force_no_subgroup():
             supported = 0
@@ -164,7 +170,7 @@ class Kernel:
             need = required_subgroup_ops(_load_spv(name))
             if need & supported == need:
                 break
-        self.apply_spv_name = name
+        self.adj_spv_name = name
         self.group_reduce = name.endswith('_grp')
         self.subgroup_caps_ok = not name.endswith('_nosg')
         if not self.subgroup_caps_ok:
@@ -204,8 +210,14 @@ class Kernel:
         self.pipeline_cache = _load_pipeline_cache(dev)
         stats_fns = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
 
-        self.apply_slot = PipelineSlot(
-            dev, self.apply_spv_name, _APPLY_BINDINGS, use_push, self.pipeline_cache, stats_fns)
+        # Both apply modules bind the same set, so they share one layout.
+        self.fwd_slot = PipelineSlot(
+            dev, 'kernel_apply_fwd_tuned', _APPLY_BINDINGS, use_push, self.pipeline_cache,
+            stats_fns, spec_ids=FWD_SPEC_IDS)
+        self.adj_slot = PipelineSlot(
+            dev, self.adj_spv_name, _APPLY_BINDINGS, use_push, self.pipeline_cache, stats_fns,
+            spec_ids=ADJ_SPEC_IDS, layout_of=self.fwd_slot)
+        self.apply_pll = self.fwd_slot.pll
 
         # Encode/histogram/permute pipelines use push descriptors exclusively;
         # without the extension they stay unavailable (host fallback:
@@ -228,7 +240,7 @@ class Kernel:
                 dsai = vk.VkDescriptorSetAllocateInfo(
                     sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                     descriptorPool=self.desc_pool, descriptorSetCount=1,
-                    pSetLayouts=self.apply_slot.dsl.ptr)
+                    pSetLayouts=self.fwd_slot.dsl.ptr)
                 check(vk.vkAllocateDescriptorSets(d, dsai.ref, s.ds.ref),
                       'vkAllocateDescriptorSets')
         for s in self.apply_ring:
@@ -270,7 +282,7 @@ class Kernel:
         # stderr print stays tied to the env knob. Bench reads gpu_times.
         self.timestamps = self.ts_supported and knobs.debug_enabled()
         self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, slot, gpu_ns)
-        self.last_apply_spec: tuple = ()  # spec tuple of the latest apply (bench provenance)
+        self.last_apply_variant: dict = {}  # spec constants of the latest apply, by name
 
         self._concat: collections.OrderedDict = collections.OrderedDict()
         self._concat_cmds = [dev.allocate_command_buffer(self.cmd_pool)
@@ -293,14 +305,15 @@ class Kernel:
         compute = bool(int(sg.supportedStages) & vk.VK_SHADER_STAGE_COMPUTE_BIT)
         return int(sg.subgroupSize), int(sg.supportedOperations) if compute else 0
 
-    def _check_apply_resources(self, spec: tuple) -> None:
-        """A variant must fit the device's workgroup and shared-memory limits.
-        Knob overrides can exceed them (MAX_CACHED_CH=64 with WG_SIZE=256
-        needs 120 KiB), and the driver then fails or hangs instead of
-        refusing the pipeline."""
-        _, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch = spec[:6]
-        coalesce = spec[13] if len(spec) > 13 else 0
-        split = spec[14] * spec[15] if len(spec) > 15 else 1
+    def _check_apply_resources(self, v: dict) -> None:
+        """A variant (spec constants by name) must fit the device's workgroup
+        and shared-memory limits. Knob overrides can exceed them
+        (MAX_CACHED_CH=64 with WG_SIZE=256 needs 120 KiB), and the driver then
+        fails or hangs instead of refusing the pipeline."""
+        max_cached_ch, tile_k, wg_size = v['max_cached_ch'], v['tile_k'], v['wg_size']
+        smem_floats, max_register_ch = v['smem_floats'], v['max_register_ch']
+        coalesce = v.get('coalesce_dual', 0)
+        split = v.get('combo_split0', 1) * v.get('combo_split1', 1)
         if wg_size > min(self.max_wg_invocations, self.max_wg_size_x):
             raise InvalidError(f'apply: WG_SIZE={wg_size} exceeds the device limit '
                                f'{min(self.max_wg_invocations, self.max_wg_size_x)}')
@@ -519,17 +532,26 @@ class Kernel:
                                      self.dev.type == 'cpu')
         dim0_cache = knobs.dim0_cache(ndim, tpb[0].coefficients.shape[1], cs0, tile_k, adjoint,
                                       max_cached_ch)
-        spec = (ndim, max_cached_ch, tile_k, wg_size, smem_floats, max_register_ch,
-                cluster_add, spec_table_period, spec_stride, degp1_lo, identity_mask,
-                int(bool(adjoint)), int(not accumulate and not adjoint), coalesce, cs0, cs1,
-                degp1_hi, dim0_cache)
-        if spec not in self.apply_slot.variants:
-            self._check_apply_resources(spec)
-        pipe = self.apply_slot.get(spec)
+        v = dict(ndim=ndim, max_cached_ch=max_cached_ch, tile_k=tile_k, wg_size=wg_size,
+                 smem_floats=smem_floats, max_register_ch=max_register_ch,
+                 table_period=spec_table_period, stride=spec_stride, degp1_lo=degp1_lo,
+                 identity_mask=identity_mask, degp1_hi=degp1_hi, dim0_cache=dim0_cache)
+        if adjoint:
+            slot, v['cluster_add'] = self.adj_slot, cluster_add
+            spec = tuple(v[f] for f in ADJ_SPEC_FIELDS)
+        else:
+            slot = self.fwd_slot
+            v.update(overwrite=int(not accumulate), coalesce_dual=coalesce,
+                     combo_split0=cs0, combo_split1=cs1)
+            spec = tuple(v[f] for f in FWD_SPEC_FIELDS)
+        if spec not in slot.variants:
+            self._check_apply_resources(v)
+        pipe = slot.get(spec)
         chunk = wg_size // (cs0 * cs1) * tile_k   # samples per workgroup per grid step
 
         prep = _ApplyPrep()
-        prep.meta, prep.lay, prep.pipe, prep.spec = meta, lay, pipe, spec
+        prep.meta, prep.lay, prep.pipe = meta, lay, pipe
+        prep.variant = dict(v, adjoint=int(bool(adjoint)))
         group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
         # Channel chunks across gl_WorkGroupID.y when the samples alone leave
         # the GPU underfilled (small n, many channels).
@@ -573,7 +595,7 @@ class Kernel:
             key = (prep.rbase, lay.concat.id, do_ts)
         else:
             key = (prep.rbase, do_ts)
-        self.last_apply_spec = prep.spec
+        self.last_apply_variant = prep.variant
         index = self._apply_index
         slot, hit = self._claim(self.apply_ring, index, key, op)
         adjoint = prep.adjoint
@@ -635,7 +657,7 @@ class Kernel:
             _vkCmdFillBuffer(cmd, fill[0], 0, fill[1], 0)
             _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
         _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
-        self._bind_descriptors(cmd, slot, self.apply_slot.pll, 6)
+        self._bind_descriptors(cmd, slot, self.apply_pll, 6)
         _vkCmdDispatch(cmd, groups[0], groups[1], 1)
 
     # ---- encode family -----------------------------------------------------------
@@ -882,7 +904,8 @@ class Kernel:
         self._concat.clear()
         for sc in (self.hist_cursors, self.hist_rank, self.hist_partials):
             sc.destroy()
-        self.apply_slot.destroy()
+        self.adj_slot.destroy()     # shares fwd_slot's layouts: destroy it first
+        self.fwd_slot.destroy()
         for p in self.encode_slots.values():
             p.destroy()
         _save_pipeline_cache(self.dev, self.pipeline_cache)

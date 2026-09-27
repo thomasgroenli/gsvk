@@ -14,11 +14,21 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
-#: kernel_apply_tuned spec-constant ids 0..17, in the order of Kernel.last_apply_spec.
-APPLY_SPEC_FIELDS = ('ndim', 'max_cached_ch', 'tile_k', 'wg_size', 'smem_floats',
-                     'max_register_ch', 'cluster_add', 'table_period', 'stride', 'degp1_lo',
-                     'identity_mask', 'adjoint', 'overwrite', 'coalesce_dual',
-                     'combo_split0', 'combo_split1', 'degp1_hi', 'dim0_cache')
+# Apply spec constants as (field, constant_id), in the order of the spec
+# tuple the host builds for each module. The ids are shared by the forward
+# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16, 17);
+# 11 was IS_ADJOINT, retired when the directions became separate modules.
+_APPLY_COMMON_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
+                      ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
+                      ('stride', 8), ('degp1_lo', 9), ('identity_mask', 10),
+                      ('degp1_hi', 16), ('dim0_cache', 17))
+FWD_SPEC = _APPLY_COMMON_SPEC + (('overwrite', 12), ('coalesce_dual', 13),
+                                 ('combo_split0', 14), ('combo_split1', 15))
+ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6),)
+FWD_SPEC_FIELDS = tuple(f for f, _ in FWD_SPEC)
+ADJ_SPEC_FIELDS = tuple(f for f, _ in ADJ_SPEC)
+FWD_SPEC_IDS = tuple(i for _, i in FWD_SPEC)
+ADJ_SPEC_IDS = tuple(i for _, i in ADJ_SPEC)
 
 
 def pack_degp1(degp1s) -> tuple[int, int]:

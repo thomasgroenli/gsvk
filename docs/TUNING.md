@@ -189,9 +189,10 @@ eviction: a cache miss costs `vkCreateComputePipelines` (1–10 ms of
 SPIR-V → SASS), which dwarfs the few KB of host memory the array would
 ever grow to even in pathological sweeps.
 
-**gsvk:** a dict per PipelineSlot keyed by the full spec-constant tuple
-(16 fields for apply, see `gsvk._abi.APPLY_SPEC_FIELDS`), with the same
-no-eviction policy.
+**gsvk:** a dict per PipelineSlot keyed by the full spec-constant tuple,
+with the same no-eviction policy. Apply has one slot per direction (§2.4):
+16 fields for the forward, 13 for the adjoint (`gsvk._abi.FWD_SPEC` /
+`ADJ_SPEC`, which also give each field's constant id).
 
 ### 1.7 `MAX_NDIM = 16` (= `NTM_MAX_NDIM`)
 
@@ -862,6 +863,17 @@ pipeline:
 | Adjoint | 2D | 239–250 µs | 215 µs |
 | Adjoint | 3D | 978–990 µs | 945–960 µs |
 
+**gsvk, 2026-09: one SPIR-V module per direction.**
+- **What changed.** `IS_ADJOINT` (id 11) is gone. The forward (`kernel_apply_fwd_tuned`) and the adjoint (`kernel_apply_adj_tuned`, six builds) share `kernel_apply_common.glsl` (spec constants 0–5, 7–10, 16, 17; bindings; factor helpers) and `kernel_apply_samples.glsl` (the per-sample decode, included as text so both directions compile the same lines). Constant ids kept their numbers.
+- **Adjoint codegen is unchanged.** On the 3090, 59 of 60 adjoint pipelines compile to the same registers, local memory and binary size across five knob shapes, including the §1.11 tile. The one difference is the plain (non-grouped) 4D 32-channel build: +128 bytes, same registers.
+- **The forward can declare primal `readonly`.** The combined module could not, because the adjoint writes primal. On NVIDIA that is worth, forward GPU min new / old:
+  - 1e6 sorted samples, 4 ch: 2D 0.92, 3D 0.80–0.86, 4D 0.80.
+  - 1e6 sorted samples, 32 ch: 2D–4D 0.96–0.98.
+  - The same module without `readonly` measures 0.99–1.00, so the split itself is neutral.
+  - The cost: small n with the combo split runs 2–3.5% slower (0.3–0.7 µs).
+- **Cold pipeline compiles** (20 variants per direction, driver cache off) on the 3090: forward 2.73 → 1.92 s, adjoint 3.41 → 2.82 s. llvmpipe is unchanged, since Mesa resolves spec constants when it translates the SPIR-V.
+- **Capabilities.** The forward declares no subgroup or float-atomic capability, so its single build loads on every device. Only the adjoint walks the _grp / plain / _nosg chain.
+
 The C-kernel measurement follows.
 
 Tried splitting fwd / adj into separate pipelines via an `IS_ADJOINT`
@@ -1153,7 +1165,7 @@ code changes.
 
 ## 7. Open follow-ups
 
-- **IS_ADJOINT split**: landed in gsvk (§2.4).
+- **IS_ADJOINT split**: landed in gsvk (§2.4), since 2026-09 as two SPIR-V modules.
 - **WG sweep at n_samples ≥ 1e7**: at that scale 1D fwd transitions from
   launch-overhead bound to compute bound, and WG choice gets real
   leverage. gsvk's per-direction picks (§1.2) were swept at 5e5–1e6.

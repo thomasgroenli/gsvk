@@ -327,7 +327,7 @@ def _dim0_cache_env() -> int | None:
     return _int_env('GS_VK_TUNED_DIM0_CACHE')
 
 
-DIM0_CACHE_MAX = 16     # MUST equal DIM0_CACHE_MAX in kernel_apply_tuned.comp.glsl
+DIM0_CACHE_MAX = 16     # MUST equal DIM0_CACHE_MAX in kernel_apply_common.glsl
 DIM0_CACHE_ADJ_MAX_CH = 8
 
 
