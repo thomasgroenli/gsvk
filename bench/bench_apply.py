@@ -255,8 +255,8 @@ def fmt_row(r: dict) -> str:
             f'ca={v.get("cluster_add")}{flags}')
 
 
-HEADER = (f'  {"config":12s} {"wall µs  min":>9} {"med":>9} {"p90":>9} | '
-          f'{"gpu µs  min":>9} {"med":>9} {"p90":>9} | {"over µs":>8} | {"floor":>7} | '
+HEADER = (f'  {"config":12s} {"µs min":>9} {"med":>9} {"p90":>9} | '
+          f'{"µs  min":>9} {"med":>9} {"p90":>9} | {"over µs":>8} | {"floor":>7} | '
           f'{"1st ms":>7} | {"MS/s":>8} | variant')
 
 
