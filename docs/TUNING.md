@@ -642,6 +642,7 @@ The fault came back with the combo-loop work of §2.5, at a tile inside the guar
 - **Symptom:** the grouped adjoint returned garbage (relative error 0.99) on both GPUs. llvmpipe was exact.
 - **Structure sensitivity:** it tracked the combo loop's structure, not its semantics. The shipped two-level loop and a four-level one were exact; three-level and single-level forms with the same arithmetic were not. For 2D, three-level differs from four-level only by a one-trip loop.
 - **Response:** the adjoint keeps its two-level combo loop, and `test_subgroups.py::test_knob_grid_dim0_cache` runs that tile with the cache forced on.
+- **Recurrence:** declaring the adjoint's dual `readonly` (2026-09-27) brought the fault back at the same tile, with no change in registers or spills (§2.4).
 
 **CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on when
 the average number of samples per primal cell reaches
@@ -873,6 +874,7 @@ pipeline:
   - The cost: small n with the combo split runs 2–3.5% slower (0.3–0.7 µs).
 - **Cold pipeline compiles** (20 variants per direction, driver cache off) on the 3090: forward 2.73 → 1.92 s, adjoint 3.41 → 2.82 s. llvmpipe is unchanged, since Mesa resolves spec constants when it translates the SPIR-V.
 - **Capabilities.** The forward declares no subgroup or float-atomic capability, so its single build loads on every device. Only the adjoint walks the _grp / plain / _nosg chain.
+- **Not done: `readonly` on the adjoint's dual.** The adjoint reads dual sequentially, once per sample per chunk, so the qualifier measured within ±1% (4 and 32 channels, small n). It also reshaped the compiled adjoint enough to trip the §1.11 fault: `test_knob_grid_dim0_cache` failed on both GPUs. The binding stays writable, with a comment saying why.
 
 The C-kernel measurement follows.
 
