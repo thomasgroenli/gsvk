@@ -16,12 +16,12 @@ INT32_MAX = 0x7FFFFFFF
 
 # Apply spec constants as (field, constant_id), in the order of the spec
 # tuple the host builds for each module. The ids are shared by the forward
-# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16, 17);
+# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-19);
 # 11 was IS_ADJOINT, retired when the directions became separate modules.
 _APPLY_COMMON_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
                       ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
                       ('stride', 8), ('degp1_lo', 9), ('identity_mask', 10),
-                      ('degp1_hi', 16), ('dim0_cache', 17))
+                      ('degp1_hi', 16), ('dim0_cache', 17), ('x_col_lo', 18), ('x_col_hi', 19))
 FWD_SPEC = _APPLY_COMMON_SPEC + (('overwrite', 12), ('coalesce_dual', 13),
                                  ('combo_split0', 14), ('combo_split1', 15))
 ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6),)
@@ -29,6 +29,16 @@ FWD_SPEC_FIELDS = tuple(f for f, _ in FWD_SPEC)
 ADJ_SPEC_FIELDS = tuple(f for f, _ in ADJ_SPEC)
 FWD_SPEC_IDS = tuple(i for _, i in FWD_SPEC)
 ADJ_SPEC_IDS = tuple(i for _, i in ADJ_SPEC)
+
+
+def pack_x_col(perm) -> tuple[int, int]:
+    """Spec ids 18 / 19 (SPEC_X_COL_LO / _HI): the column of x holding
+    shader dim d (perm[d]) in bits 4*(d%8).. of LO (d < 8) or HI. The host
+    runs the dims sorted by basis order (TUNING §2.6). Signed int32."""
+    words = [0, 0]
+    for d, col in enumerate(perm):
+        words[d // 8] |= col << (4 * (d % 8))
+    return tuple(w - (1 << 32) if w >= 1 << 31 else w for w in words)
 
 
 def pack_degp1(degp1s) -> tuple[int, int]:
@@ -41,10 +51,10 @@ def pack_degp1(degp1s) -> tuple[int, int]:
             words[d // 8] |= g << (4 * (d % 8))
     return tuple(w - (1 << 32) if w >= 1 << 31 else w for w in words)
 
-# Apply meta UBO (binding 5, std430): 4 scalars + 10 per-dim arrays, indexed
-# by shader dim; x_col maps it to the caller's dim (x's column). §1.7, §2.6.
+# Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays, indexed
+# by shader dim (TUNING §2.6). §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
-                 'primal_extent', 'pstride', 'coef_offset', 'table_offset', 'x_col')
+                 'primal_extent', 'pstride', 'coef_offset', 'table_offset')
 APPLY_META_INTS = 4 + len(_APPLY_FIELDS) * MAX_NDIM
 _AM = {name: slice(4 + i * MAX_NDIM, 4 + (i + 1) * MAX_NDIM)
        for i, name in enumerate(_APPLY_FIELDS)}

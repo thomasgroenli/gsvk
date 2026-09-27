@@ -313,9 +313,10 @@ class Randomized(unittest.TestCase):
 
     def test_dim_order_independent(self):
         """The host runs the dims in descending order of basis order, so a
-        problem gets the same pipeline, and a bit-identical forward, whatever
-        order its axes come in. Orders 4 / 2 / 1 with different degrees, in
-        all six axis orders; the adjoint against the reference."""
+        problem gets the same pipeline up to x's column map (spec ids 18 /
+        19), and a bit-identical forward, whatever order its axes come in.
+        Orders 4 / 2 / 1 with different degrees, in all six axis orders; the
+        adjoint against the reference."""
         orders, degp1 = (4, 2, 1), [3, 2, 4]
         coefs, strides, tables, x, primal, dual = random_problem(
             self.rng, [6, 5, 4], 4, 1200, 3, degp1=degp1)
@@ -334,7 +335,10 @@ class Randomized(unittest.TestCase):
                 D = self.dev.zeros(dual.shape)
                 gsvk.apply(tpb, X, self.dev.tensor(pp), D)
                 k = gsvk._kernel.kernel_for(self.dev)
-                variants.add(tuple(sorted(k.last_apply_variant.items())))
+                v = dict(k.last_apply_variant)
+                self.assertEqual([((v['x_col_lo'] >> (4 * d)) & 15) for d in range(3)],
+                                 [perm.index(c) for c in (0, 1, 2)])
+                variants.add(tuple(sorted((f, x) for f, x in v.items() if not f.startswith('x_col'))))
                 forwards.append(D.numpy())
                 self.assertLess(rel_err(forwards[-1], expected(pc, ps, pt, px, pp, dual, False)), TOL)
                 P = self.dev.zeros(pp.shape)

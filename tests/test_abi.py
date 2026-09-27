@@ -113,7 +113,8 @@ SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K
              'degp1_lo': 'SPEC_DEGP1_LO', 'identity_mask': 'SPEC_IDENTITY_MASK',
              'overwrite': 'OVERWRITE', 'coalesce_dual': 'COALESCE_DUAL',
              'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
-             'degp1_hi': 'SPEC_DEGP1_HI', 'dim0_cache': 'DIM0_CACHE'}
+             'degp1_hi': 'SPEC_DEGP1_HI', 'dim0_cache': 'DIM0_CACHE',
+             'x_col_lo': 'SPEC_X_COL_LO', 'x_col_hi': 'SPEC_X_COL_HI'}
 _OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
 
 
@@ -156,6 +157,16 @@ class ShaderAbi(unittest.TestCase):
         for d, g in enumerate(degs):
             self.assertEqual(((lo if d < 8 else hi) >> (4 * (d & 7))) & 15, g if g <= 15 else 0)
         self.assertEqual(A.pack_degp1([4]), (4, 0))
+
+    def test_pack_x_col(self):
+        """Spec ids 18 / 19 hold x's column of shader dim d at bits 4*(d%8),
+        as signed int32; the decode below is the shader's x_col()."""
+        perm = [15, 3, 0, 9, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]
+        lo, hi = A.pack_x_col(perm)
+        for d, col in enumerate(perm):
+            self.assertEqual(((lo if d < 8 else hi) >> (4 * (d & 7))) & 15, col)
+        self.assertEqual(A.pack_x_col(range(8)), (0x76543210, 0))
+        self.assertEqual(A.pack_x_col(range(16)), (0x76543210, 0xFEDCBA98 - (1 << 32)))
 
     def test_encode_meta_layout(self):
         for spv in ENCODE_SPVS:

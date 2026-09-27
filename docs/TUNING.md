@@ -197,8 +197,8 @@ with the same no-eviction policy. Apply has one slot per direction (§2.4):
 ### 1.7 `MAX_NDIM = 16` (= `NTM_MAX_NDIM`)
 
 Per-call `ndim` ceiling, matched to the NTM-wide tensor cap. Sizes the
-per-dim arrays in both meta UBOs: apply meta is `4 + 10 × MAX_NDIM`
-int32 = 656 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes
+per-dim arrays in both meta UBOs: apply meta is `4 + 9 × MAX_NDIM`
+int32 = 592 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes
 (gsvk; `gsvk/_abi.py`, checked against the SPIR-V by tests/test_abi.py).
 
 **Both metas ride std430 UBOs** — apply at set=0, binding=5; encode at
@@ -1034,8 +1034,10 @@ Unsorted, a problem's cost therefore depended on the order of the caller's axes.
 **What the host does.**
 - `Kernel.prepare` runs the dims in descending order of basis order. The sort is stable, so equal orders keep the caller's order, and uniform orders are unchanged.
 - The per-dim meta arrays and the per-dim spec constants (degp1 nibbles, identity mask, combo split, dim-0 cache size) are filled in that order.
-- The shader reads x through `meta.x_col` (the apply meta grows to 656 bytes).
-- A problem whose axes are permuted gets the same pipeline and a bit-identical forward. `test_apply.py::test_dim_order_independent` checks that across all six orders of a 4 / 2 / 1 problem.
+- The shader reads x through a column map in spec constants 18 / 19 (`SPEC_X_COL_LO` / `_HI`, 4 bits per dim), so the index folds at compile time.
+- **Why not a meta array.** A first version read the map from the meta UBO. That put a dependent UBO load in front of every x load, and cost small dispatches (4096 samples, 4 ch) 6–14% in the forward. At 1e6 samples it was within 0.6%.
+- **Variants.** Uniform orders always get the identity map, so they add no pipeline variants.
+- A problem whose axes are permuted gets the same pipeline up to the column map, and a bit-identical forward. `test_apply.py::test_dim_order_independent` checks that across all six orders of a 4 / 2 / 1 problem.
 
 RTX 3090, 1e6 sorted samples, 4 channels, GPU min, sorted / unsorted, interleaved:
 
@@ -1043,9 +1045,9 @@ RTX 3090, 1e6 sorted samples, 4 channels, GPU min, sorted / unsorted, interleave
 |---|---:|---:|
 | [1,4,4,4] | 0.41 (565 → 233 µs) | 0.94 |
 | [1,1,1,4,4,4] | 0.35 (746 → 258 µs) | 0.96 |
-| already in order: uniform 3D / 4D, [4,4,4,1], [4,4,4,1,1,1] | 1.000–1.006 | 0.997–1.008 |
+| already in order: uniform 3D | 0.999 | 0.996 |
 
-The adjoint gains less because its atomics dominate. The last row is the cost of reading x through the column map.
+The adjoint gains less because its atomics dominate. At small n (4096 samples, 1D–4D, uniform orders) the sorted build measures 0.98–1.03 in the forward and 0.99–1.01 in the adjoint.
 
 ## 3. Driver / SPIR-V quirks
 
