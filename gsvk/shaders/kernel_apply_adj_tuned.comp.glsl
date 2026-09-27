@@ -74,10 +74,7 @@ layout(set = 0, binding = 1, std430) buffer PrimalBuffer { float primal[]; };
 #else
 layout(set = 0, binding = 1, std430) buffer PrimalBuffer { uint  primalU[]; };
 #endif
-/* Not `readonly`, although the adjoint only reads dual: that measured
- * within 1% and made NVIDIA 595 miscompile the grouped scatter at a tile the
- * tests cover (TUNING §1.11). */
-layout(set = 0, binding = 2, std430) buffer DualBuffer            { float dual[];       };
+layout(set = 0, binding = 2, std430) readonly buffer DualBuffer   { float dual[];       };
 
 #ifndef USE_ATOMIC_FLOAT
 void atomic_add_primal(uint idx, float val) {
