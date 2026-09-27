@@ -118,10 +118,9 @@ class GroupedAdjoint(unittest.TestCase):
         with knob_env(self.dev, {**FORCE_CA, **env}):
             results = run_cases(self.dev, cases)
             k = gsvk.kernel.kernel_for(self.dev)
-            for s in k.adj_slot.variants:   # forced on, unless the tile shape refuses it
+            for s in k.adj_slot.variants:   # forced on, unless the module refuses it
                 v = dict(zip(ADJ_SPEC_FIELDS, s))
-                allowed = knobs.cluster_add_allowed(v['tile_k'], v['wg_size'])
-                self.assertEqual(v['cluster_add'], int(k.subgroup_caps_ok and allowed), v)
+                self.assertEqual(v['cluster_add'], int(k.cluster_add_ok), v)
         for case, err in results:
             with self.subTest(env=env, case=case):
                 self.assertLess(err, TOL)

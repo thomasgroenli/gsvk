@@ -405,15 +405,18 @@ def cluster_add_default(n_channels: int, n_samples: int, primal_extent,
     return 1 if n_samples >= thr * cells else 0
 
 
-def cluster_add_allowed(tile_k: int, wg_size: int) -> bool:
-    """Per-thread tile shapes whose CLUSTER_ADD scatter compiles correctly:
-    TILE_K 1 (any workgroup size), or 2 up to 128 invocations. Outside them
-    NVIDIA 595.91 has returned wrong adjoints (TILE_K >= 3 with either
-    module, TILE_K 2 from WG 160 with the grouped one). The same SPIR-V is
-    exact on llvmpipe and with CLUSTER_ADD=0, and unrelated code changes
-    move the failing shapes (the pre-audit shader fails too), so this is a
-    driver fault; only TILE_K / WG overrides reach it. §1.11."""
-    return tile_k == 1 or (tile_k == 2 and wg_size <= 128)
+NVIDIA_VENDOR_ID = 0x10de
+
+
+def cluster_add_allowed(grouped: bool, vendor_id: int) -> bool:
+    """Whether the adjoint module's CLUSTER_ADD scatter can be trusted.
+    NVIDIA 595.91 miscompiles subgroupMin / subgroupMax: their helper's
+    REDUX fast path is guarded by a caller predicate (UP3 encoded as P3), so
+    in some pipelines both return the vote mask. The grouped module
+    classifies with ballots, shuffles and votes only; the plain module's
+    per-atomic address probe is min == max, so it stays off on NVIDIA
+    (vendor ID, which also covers NVK). §1.11."""
+    return grouped or vendor_id != NVIDIA_VENDOR_ID
 
 
 @cache

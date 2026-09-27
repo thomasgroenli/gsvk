@@ -125,7 +125,13 @@ void atomic_add_primal(uint idx, float val) {
  * Spec-const folds the CLUSTER_ADD branch at pipeline compile time; the
  * `if (any_active && amin == amax)` branch is subgroup-uniform (its
  * inputs are subgroup reductions), so the whole warp takes one side
- * together and the inner subgroupAdd / subgroupElect stay convergent. */
+ * together and the inner subgroupAdd / subgroupElect stay convergent.
+ *
+ * NVIDIA 595.91 can return the vote mask from both subgroupMin and
+ * subgroupMax (see the classification in main), which makes amin == amax
+ * for any addresses. Without shuffle this module has no masked way to
+ * fetch the leader's address instead, so the host keeps CLUSTER_ADD off
+ * for it on NVIDIA (knobs.cluster_add_allowed, TUNING §1.11). */
 void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
 #ifndef NO_SUBGROUP
     if (CLUSTER_ADD != 0) {
@@ -333,10 +339,16 @@ void main() {
     }
 
 #ifdef SG_GROUP
-    /* Classify the group (see scatter_group). Every input is a subgroup
-     * reduction, so `grp` is subgroup-uniform. Addresses depend on a
-     * sample only through its cell, so equal cells mean equal addresses
-     * for every combo. */
+    /* Classify the group (see scatter_group). Every branch condition is a
+     * vote, so `grp` is subgroup-uniform. Addresses depend on a sample only
+     * through its cell, so equal cells mean equal addresses for every combo.
+     *
+     * Cells are compared with the leader's (shuffle) and the per-lane
+     * results combined with subgroupAll; no subgroupMin / subgroupMax.
+     * NVIDIA 595.91 lowers those to a helper whose REDUX fast path it can
+     * guard with a caller predicate (UP3 encoded as P3): the helper then
+     * returns the vote mask as both min and max, every cell test passes and
+     * a two-cell group is scattered as one (TUNING §1.11). */
     int  grp    = GRP_MIXED;
     uint lead_a = 0u, lead_b = 0u;
     uint inA = 0u, inB = 0u;
@@ -344,44 +356,37 @@ void main() {
     if (CLUSTER_ADD != 0) {
         bool any_valid = false;
         [[unroll]] for (int k = 0; k < TILE_K; k++) any_valid = any_valid || valid[k];
-        bool one = subgroupAny(any_valid);
-        if (one) {
-            [[unroll]] for (int d = 0; d < NDIM; d++) {
-                int mn = 0x7fffffff, mx = -0x7fffffff - 1;
-                [[unroll]] for (int k = 0; k < TILE_K; k++)
-                    if (valid[k]) { mn = min(mn, ix_int[k][d]); mx = max(mx, ix_int[k][d]); }
-                bool eq = subgroupMin(mn) == subgroupMax(mx);
-                one = one && eq;
-            }
+        if (subgroupAny(any_valid)) {
             /* Leader: the lowest lane holding a valid sample. A is its
-             * first valid sample's cell. */
+             * first valid sample's cell; inA keeps the valid samples in it. */
             lead_a = subgroupBallotFindLSB(subgroupBallot(any_valid));
-            if (one) {
+            int kf = -1;
+            [[unroll]] for (int k = TILE_K - 1; k >= 0; k--) if (valid[k]) kf = k;
+            [[unroll]] for (int d = 0; d < NDIM; d++) {
+                int ixl = 0;
+                [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kf) ixl = ix_int[k][d];
+                int ixa = subgroupShuffle(ixl, lead_a);
+                [[unroll]] for (int k = 0; k < TILE_K; k++) if (ix_int[k][d] != ixa) inA &= ~(1u << uint(k));
+            }
+            [[unroll]] for (int k = 0; k < TILE_K; k++)
+                if (valid[k] && !MBIT(inA, k)) inB |= 1u << uint(k);
+            if (subgroupAll(inB == 0u)) {
                 grp = GRP_ONE;
             } else {
-                int kf = -1;
-                [[unroll]] for (int k = TILE_K - 1; k >= 0; k--) if (valid[k]) kf = k;
+                /* B: every other valid sample; one cell if they all share
+                 * the cell of the B leader's first B sample. */
+                lead_b = subgroupBallotFindLSB(subgroupBallot(inB != 0u));
+                int kb = -1;
+                [[unroll]] for (int k = TILE_K - 1; k >= 0; k--) if (MBIT(inB, k)) kb = k;
+                bool same = true;
                 [[unroll]] for (int d = 0; d < NDIM; d++) {
                     int ixl = 0;
-                    [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kf) ixl = ix_int[k][d];
-                    int ixa = subgroupShuffle(ixl, lead_a);
-                    [[unroll]] for (int k = 0; k < TILE_K; k++) if (ix_int[k][d] != ixa) inA &= ~(1u << uint(k));
-                }
-                bool any_b = false;
-                [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                    if (valid[k] && !MBIT(inA, k)) inB |= 1u << uint(k);
-                    any_b = any_b || MBIT(inB, k);
-                }
-                bool two = true;
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
-                    int mn = 0x7fffffff, mx = -0x7fffffff - 1;
+                    [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kb) ixl = ix_int[k][d];
+                    int ixb = subgroupShuffle(ixl, lead_b);
                     [[unroll]] for (int k = 0; k < TILE_K; k++)
-                        if (MBIT(inB, k)) { mn = min(mn, ix_int[k][d]); mx = max(mx, ix_int[k][d]); }
-                    bool eq = subgroupMin(mn) == subgroupMax(mx);
-                    two = two && eq;
+                        if (MBIT(inB, k) && ix_int[k][d] != ixb) same = false;
                 }
-                lead_b = subgroupBallotFindLSB(subgroupBallot(any_b));
-                if (two) grp = GRP_TWO;
+                if (subgroupAll(same)) grp = GRP_TWO;
             }
         }
     }

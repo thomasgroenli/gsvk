@@ -91,7 +91,6 @@ class _ApplyPrep:
 
 #: Validated-call cache size per kernel (cleared when full).
 PREP_CACHE_MAX = 256
-_CA_REFUSED: set = set()  # (TILE_K, WG_SIZE) shapes already warned about
 
 
 class _Concat:
@@ -173,10 +172,16 @@ class Kernel:
         self.adj_spv_name = name
         self.group_reduce = name.endswith('_grp')
         self.subgroup_caps_ok = not name.endswith('_nosg')
+        self.cluster_add_ok = (self.subgroup_caps_ok
+                               and knobs.cluster_add_allowed(self.group_reduce, int(props.vendorID)))
         if not self.subgroup_caps_ok:
             log.warning('[vk_tuned] device %d: subgroup ops %#x not all supported on compute; '
                         'CLUSTER_ADD disabled, adjoint apply uses plain per-lane atomics.',
                         dev.index, required_subgroup_ops(_load_spv(base)))
+        elif not self.cluster_add_ok:
+            log.warning('[vk_tuned] device %d: CLUSTER_ADD off for %s: its subgroupMin / '
+                        'subgroupMax address probe is miscompiled on NVIDIA (§1.11)',
+                        dev.index, name)
         limits = props.limits
         self.max_wg_invocations = int(limits.maxComputeWorkGroupInvocations)
         self.max_wg_size_x = int(limits.maxComputeWorkGroupSize[0])
@@ -504,15 +509,8 @@ class Kernel:
             cluster_add = (knobs.cluster_add_default(n_channels, n_samples, primal.shape[:ndim],
                                                      self.group_reduce, self.subgroup_size)
                            if adjoint else 0)
-        if not (adjoint and self.subgroup_caps_ok):
+        if not (adjoint and self.cluster_add_ok):
             cluster_add = 0
-        elif cluster_add and not knobs.cluster_add_allowed(tile_k, wg_size):
-            cluster_add = 0
-            if (tile_k, wg_size) not in _CA_REFUSED:
-                _CA_REFUSED.add((tile_k, wg_size))
-                log.warning('[vk_tuned] CLUSTER_ADD off at TILE_K=%d, WG_SIZE=%d: the adjoint '
-                            'scatter is only trusted at TILE_K 1, or 2 with WG <= 128 (§1.11)',
-                            tile_k, wg_size)
         # v5-addressing fold (spec ids 7, 8): bake a table_period / stride
         # shared by every dim; 0 / INT32_MAX select the general UBO path.
         periods = {b.table.shape[0] for b in tpb}

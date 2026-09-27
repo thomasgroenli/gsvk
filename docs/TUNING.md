@@ -599,26 +599,56 @@ native 8 lanes. At 4 lanes it is 21–30% faster in 1D/2D but 28% slower in
 3D, and at 16 lanes it is about 78% slower in 3D/4D. For that reason it is
 a GPU default only.
 
-**Tile shapes CLUSTER_ADD is trusted with.** On NVIDIA 595.91 (RTX 3090 /
-A6000) the adjoint returns wrong results with CLUSTER_ADD = 1 at TILE_K ≥ 3
-(plain or grouped module), and with the grouped module at TILE_K = 2 from
-WG 160. That was found by fuzzing both modules over TILE_K × WG × channel
-tiers against `gsvk.reference`.
+**The NVIDIA 595.91 fault: subgroupMin / subgroupMax.** On NVIDIA 595.91
+(RTX 3090 / A6000) the adjoint returned wrong results with CLUSTER_ADD = 1
+at some knob shapes. Fuzzing both modules over TILE_K × WG × channel tiers
+against `gsvk.reference` found them at TILE_K ≥ 3 and at TILE_K 2 from
+WG 160, and later at default shapes too (below). The same SPIR-V was exact
+on llvmpipe and with CLUSTER_ADD = 0, and neutral edits moved the failing
+shapes.
 
-The same SPIR-V is exact on llvmpipe and with CLUSTER_ADD = 0. The
-pre-audit shader fails the same way at other shapes (for example TILE_K 5,
-WG 48, 20 channels), and unrelated code changes move the failing shapes
-around. So it is treated as a compiler fault: `knobs.cluster_add_allowed`
-turns CLUSTER_ADD off outside TILE_K = 1 (any workgroup size) and
-TILE_K = 2 with WG ≤ 128.
+The cause is in the driver's code for `subgroupMin` / `subgroupMax`. It
+was found on 2026-09-27 from the SASS in the driver's shader cache and
+reported to NVIDIA.
+- **The helper.** Both compile to out-of-line helpers with a
+  `REDUX.MIN/MAX` fast path for a converged subgroup.
+- **The fault.** In some pipelines the helper computes the fast-path
+  condition into the uniform predicate `UP3` but guards the `REDUX` with
+  the per-thread `P3`, which it never writes. When the caller's `P3` is
+  true, the `REDUX` is skipped and both helpers return the vote mask, so
+  every `min == max` test passes. A two-cell group is then scattered as
+  one cell.
+- **Why it moved around.** Whether a pipeline gets that helper form, and
+  what `P3` holds at the call, depend on the whole function. That is why
+  workgroup size, `readonly`, dead code and loop nesting moved it.
+- **Evidence.** In the captured repro, the unwritten guard matches the
+  wrong result at all 32 workgroup sizes from 32 to 1024. Making the
+  caller's `P3` false (negative cell indices in the dimension it tests)
+  makes the fault disappear.
+- **Checking a driver.** To re-check a new driver, disassemble the
+  pipelines (`nvdisasm -b SM86` on the code in the shader-cache entry)
+  and look for a `REDUX` whose guard its helper does not write.
 
-Only `GS_VK_TUNED_TILE_K` / `GS_VK_TUNED_WG_SIZE` overrides reach those
-shapes. The defaults and the channel tiers (TILE_K 1–2, WG 32–96) were
-exact in 2,160 fuzz cases, and TILE_K = 1 up to WG 1024 in 1,080.
-Skipped samples (NaN rows, the buffer tail) now also carry defined values
+So the grouped module's classification uses no `subgroupMin` /
+`subgroupMax`. It shuffles the leader's cell and combines per-lane equality
+with `subgroupAll`, and its compiled pipelines contain no `REDUX`.
+In the adjoint fuzz grid (13,688 cases per build: 1D–4D, TILE_K 1–5,
+WG 32–512, channel tiers; RTX 3090, 2026-09-27), the grouped float-atomic
+and CAS builds had 0 failures with CLUSTER_ADD in 4,720 pipeline variants.
+Those include every shape the old tile guard refused. The unmodified shader
+failed 13 cases in the same harness, and every failing pipeline had the
+faulty guard.
+With that, `knobs.cluster_add_allowed` allows CLUSTER_ADD at
+every tile shape for the grouped module.
+
+The plain module's per-atomic probe is `subgroupMin(i) == subgroupMax(i)`.
+Without shuffle it has no masked way to fetch the leader's address, so
+CLUSTER_ADD stays off for it on NVIDIA (by vendor ID). It is the CPU
+default, and a GPU loads it only with `GS_VK_TUNED_GROUP_REDUCE=0`.
+Skipped samples (NaN rows, the buffer tail) carry defined values
 everywhere, because undefined ones changed results between identical calls.
 
-The fault also reached a default shape: TILE_K 2, WG 96, with an unrelated
+History, before the cause was known. The fault also reached a default shape: TILE_K 2, WG 96, with an unrelated
 shared array added to the adjoint pipeline. It was minimised to three
 samples in one subgroup, a well-defined input:
 - the leader's only sample is in slot 1, at cell −56;
@@ -635,7 +665,7 @@ Held as bitmasks, the grouped module was exact over TILE_K 2–3 × WG
 cost 1.7–6% on the grouped adjoint.
 `tests/test_subgroups.py::test_boundary_group_across_slots` keeps the
 pattern. Full bitmasks, including `valid` / `in_range`, made the plain
-module worse, so those stay `bool` arrays, and the tile guard stays.
+module worse, so those stay `bool` arrays.
 
 The fault came back with the combo-loop work of §2.5, at a tile inside the guard.
 - **Configuration:** TILE_K 2, WG 128, 16-channel chunks, the dim-0 factor cache forced on, 2D with ~7 samples per cell.
@@ -1176,9 +1206,11 @@ code changes.
   combo-split thresholds, and CLUSTER_ADD thresholds want a re-sweep on
   Ada, Hopper, AMD and Intel. An autotuner that sweeps them on the user's
   device is planned separately.
-- **NVIDIA subgroup-scatter miscompile (gsvk)**: §1.11 describes the fault
-  and its guard. Worth reporting to NVIDIA with the three-sample repro, and
-  re-checking on newer drivers so the guard can be relaxed.
+- **NVIDIA subgroupMin / subgroupMax miscompile (gsvk)**: §1.11 describes
+  the cause and the workaround. Re-check newer drivers with the SASS scan
+  there. Once fixed, the plain module can have CLUSTER_ADD on NVIDIA again,
+  and the adjoint changes the fault blocked can be retried: `readonly` dual
+  (§2.4) and the three-level combo loop (§2.5).
 - **Multi-pass perf-query support**: would require save/restore of
   primal across passes (adj is non-idempotent under multi-submit).
   Currently the kernel only profiles the maximal single-pass counter
