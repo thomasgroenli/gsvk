@@ -111,7 +111,7 @@ layout(constant_id = 16) const int SPEC_DEGP1_HI = 0;   /* see SPEC_DEGP1_LO */
  * split is forward-only, so the adjoint caches all order[0]) once per
  * sample into registers, and the inner combo loop, unrolled, reads them
  * instead of re-evaluating dim 0 on every outer iteration (4D, order 4:
- * 4 dim-0 evaluations per sample instead of 64 x 4). 0 = evaluate dim 0
+ * 196 factor evaluations per sample instead of 448). 0 = evaluate dim 0
  * in the loop. At most DIM0_CACHE_MAX. */
 layout(constant_id = 17) const int DIM0_CACHE = 0;
 const int DIM0_CACHE_MAX = 16;

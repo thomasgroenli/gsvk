@@ -936,7 +936,7 @@ to answer is: *do merged vs split pipelines differ in regs/thread?* If
 they're equal → compiler already optimizes; if split is smaller and still
 no wall-clock win → bottleneck isn't occupancy.
 
-### 2.5 Combo-loop factor hoisting: dim-0 cache and four-level loop — gsvk
+### 2.5 Combo-loop factor hoisting: dim-0 cache — gsvk
 
 #### Dim-0 factor cache (`DIM0_CACHE`, spec constant 17)
 
@@ -971,40 +971,37 @@ RTX 3090, 1e6 sorted samples, order 4. GPU min, new / old, interleaved in one pr
 - **Registers.** Forward variants grow by up to 12 registers without spilling.
 - **Limit.** The host caps the cache at `DIM0_CACHE_MAX` (16) entries across the TILE_K samples.
 
-#### Forward outer dims: four-level loop
+#### Outer dims: multi-level loops (tried, removed)
 
-**What changed.**
-- The forward's outer loop over dims ≥ 1 used to re-evaluate all of them on every step, although dim 2 changes only once per dim-1 cycle and dims ≥ 3 once per dim-2 cycle.
-- It is now three nested loops: dims ≥ 3 (an odometer), then dim 2, then dim 1. Each level evaluates its factor once per step and multiplies it into the product of the levels outside it.
-- Evaluations of dims ≥ 1 per sample at order 4 fall from 32 / 192 to 20 / 84 (3D / 4D). With the dim-0 cache, the total is 24 / 88, against 96 / 448 before either change.
-- 1D and 2D compile to the same binaries as before.
-- The product is now formed from the outer dims inward, so results differ from the old order by about an ulp.
+Both directions use the two-level loop: dims ≥ 1 are evaluated once per
+outer step, dim 0 from the cache.
 
-RTX 3090, 1e6 sorted samples, forward GPU min, new / old (old includes the dim-0 cache), interleaved:
+**What was tried.**
+- The forward shipped for a while with a four-level loop: dims ≥ 3 (an odometer), then dim 2, then dim 1, each level evaluating its factor once per step.
+- It cut evaluations of dims ≥ 1 per sample at order 4 from 32 / 192 to 20 / 84 (3D / 4D).
+
+**Measured gain.** RTX 3090, 1e6 sorted samples, forward GPU min against the two-level loop with the dim-0 cache:
 
 | | 4 ch | 32 ch |
 |---|---:|---:|
 | 1D / 2D | 0.99 | 0.99–1.00 |
 | 3D order 4 | 0.90 (250 → 224 µs) | 0.98 |
-| 3D order 3 | 0.90 | 0.98 |
 | 4D order 4 | 0.82–0.84 (987 → 813 µs) | 0.92–0.93 |
 | 4D order 2 | 0.91 | 0.99 |
 
-At small n (4096 samples, 4 ch, combo split on): 3D 0.96–1.00, 4D order 4 0.89–0.91. The one loss is 4D order 2, at +3% (0.2 µs): each lane has a single dim-1 step there, so the extra levels save nothing.
+At small n it gained 0–11%, except 4D order 2 at +3%.
 
-**The adjoint keeps its two-level loop.** In 3D and 4D at 4 channels, the adjoint forms below gained 3–11%, but none of them was safe to ship:
-- **Four levels, as the forward:** 1D +2.6–4.1%. Loop levels around the subgroup operations cost something even with one trip; the 1D binary grew by 1280 bytes.
-- **Three levels:** dims ≥ 2 in one loop, dim 1 inside.
-- **One level:** uniform branches re-evaluate dims 2 and ≥ 3 when the level below wraps.
-- **Two levels with branches:** dims ≥ 3 re-evaluated when dim 2 wraps. 1D was only +1% with this one.
-- **Correctness:** three-level, one-level and the branched form tripped the §1.11 NVIDIA fault once the dim-0 cache was forced on at 16-channel chunks. Four levels and the existing loop did not, but that looks like luck of layout rather than a property of the structure.
+**Why it was removed (2026-09-27).**
+- **Scope.** The gain was confined to the 3D / 4D forward at low channel counts.
+- **Readability.** It was the hardest code in the shader, and it was duplicated in the prologue and the epilogue.
+- **Position dependence.** Its saving depended on which dims had the high orders. Orders [4,4,4,1,1,1] took 27 factor evaluations per sample, and the same problem as [1,1,1,4,4,4] took 321.
 
-**Alternatives measured for the forward.**
-- **Stacked products:** a partial product per dim, re-evaluating only the dims below the highest one the carry changed (84 evaluations in 4D).
-  - 2–3% faster than four levels on the 4D forward at 4 channels.
-  - 2–6% slower at small n.
-  - A spec constant that skips its bookkeeping did not restore the old code's speed: the structure itself cost 1–7%.
-- **Three levels:** dims ≥ 2 outside dim 1 (96 evaluations in 4D). 3% behind four levels on the 4D forward at 4 channels.
+**Adjoint forms tried**, gaining 3–11% in 3D / 4D at 4 channels:
+- **Four levels:** cost the 1D adjoint 2.6–4.1%.
+- **Three levels, one level with uniform branches, and two levels with branches:** all tripped the §1.11 fault when the dim-0 cache was forced on at 16-channel chunks. That was the `subgroupMin` / `subgroupMax` miscompile, which the loop structure only exposed.
+
+**Other forward alternatives.**
+- **Stacked per-dim partial products:** 2–3% faster than four levels at 4D / 4 channels, but 2–6% slower at small n. Their bookkeeping cost 1–7%.
 - **Dim-0 cache on in 1D**, which unrolls the dim-0 loop: 1D forward up to +9%, adjoint +7–14%.
 
 ## 3. Driver / SPIR-V quirks
