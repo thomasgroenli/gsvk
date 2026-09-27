@@ -991,6 +991,17 @@ outer step, dim 0 from the cache.
 
 At small n it gained 0–11%, except 4D order 2 at +3%.
 
+**Measured again at removal** (2026-09-27, `audit/apply` with the four-level loop against the two-level tree with the sort and the `readonly` dual, same setup). The loop was worth more by then, because `readonly` primal had made the rest of the forward cheaper:
+
+| two-level / four-level | 4 ch | 32 ch |
+|---|---:|---:|
+| 1D / 2D | 1.01 | 1.00 |
+| 3D order 4 | 1.16 (220 → 255 µs) | 1.03 |
+| 4D order 4 | 1.29 (696 → 899 µs) | 1.09 |
+| 4D order 2 | 1.12 | 1.01 |
+| 6D [4,4,4,1,1,1] | 1.23 | 1.01 |
+| 6D [1,1,1,4,4,4] (sorted since §2.6) | 0.31 (923 → 284 µs) | 0.89 |
+
 **Why it was removed (2026-09-27).**
 - **Scope.** The gain was confined to the 3D / 4D forward at low channel counts.
 - **Readability.** It was the hardest code in the shader, and it was duplicated in the prologue and the epilogue.
