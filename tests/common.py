@@ -35,9 +35,9 @@ def random_problem(rng, extents, order, n_samples, n_channels, degp1=None,
                    strides=None, tables=None, x_lo=0.0):
     """Random coefficients / x / primal / dual for a given primal grid.
 
-    x is uniform in [x_lo * e, e) per dim; x_lo < 0 exercises the periodic
-    wrap of negative coordinates. degp1: one value for every dim, or one per
-    dim (default: order).
+    x is uniform in [x_lo * e, e) per dim, packed (gsvk.ENCODED); x_lo < 0
+    exercises the periodic wrap of negative intervals. degp1: one value for
+    every dim, or one per dim (default: order).
     """
     ndim = len(extents)
     degp1 = degp1 or order
@@ -46,7 +46,7 @@ def random_problem(rng, extents, order, n_samples, n_channels, degp1=None,
              for e, g in zip(extents, degp1s)]
     tables = tables or [np.arange(order, dtype=np.int32)[None] for _ in extents]
     strides = strides or [1] * ndim
-    x = np.stack([rng.uniform(x_lo * e, e, n_samples) for e in extents], 1).astype(np.float32)
+    x = gsvk.pack_encoded(np.stack([rng.uniform(x_lo * e, e, n_samples) for e in extents], 1))
     primal = rng.standard_normal((*extents, n_channels)).astype(np.float32)
     dual = rng.standard_normal((n_samples, n_channels)).astype(np.float32)
     return coefs, strides, tables, x, primal, dual

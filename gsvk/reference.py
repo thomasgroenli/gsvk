@@ -7,13 +7,24 @@ rather than a float64 ideal. Operates on numpy arrays, not tensors.
     coefficients : list of (coef_period, order, degp1) float32 arrays
     strides      : list of int
     tables       : list of (period, order) int32 arrays
+    x_encoded    : (n_samples, ndim) gsvk.ENCODED arrays (interval, frac)
 """
 
 from __future__ import annotations
 
 import numpy as np
 
+from .encoded import ENCODED
+
 _f32 = np.float32
+
+
+def _encoded(x_encoded):
+    x = np.asarray(x_encoded)
+    if x.dtype != ENCODED:
+        raise TypeError(f'x_encoded: dtype {x.dtype}, expected gsvk.ENCODED '
+                        '(gsvk.pack_encoded converts interval + frac floats)')
+    return x
 
 
 def _positive_modulo(a, b):
@@ -30,26 +41,22 @@ def _horner(poly, x):
 
 def apply(coefficients, strides, tables, x_encoded, primal, dual, adjoint=False):
     """Accumulate ``dual += A(x) primal`` (forward) or ``primal += Aᵀ(x) dual``
-    (adjoint) in place, as cpu_naive does. NaN samples are skipped.
-
-    Interval ``floor(x)`` and fraction ``x - floor(x)``, as the GPU shaders
-    compute them. cpu_naive uses modf (truncation), which differs for x < 0;
-    encode() never produces negative coordinates, so the difference only
-    shows for hand-made x_encoded.
+    (adjoint) in place, as cpu_naive does. Samples with a NaN fraction are
+    skipped. The interval and fraction come from ``x_encoded`` as stored,
+    as the shaders read them.
     """
-    x = np.asarray(x_encoded, _f32)
+    x = _encoded(x_encoded)
     n_samples, ndim = x.shape
     n_channels = dual.shape[1]
     pflat = primal.reshape(-1, n_channels)
     extents = primal.shape[:ndim]
     pstride = np.cumprod((1,) + extents[::-1][:-1])[::-1]  # in channel rows
 
-    keep = ~np.isnan(x).any(axis=1)
+    keep = ~np.isnan(x['frac']).any(axis=1)
     x = x[keep]
     rows = np.nonzero(keep)[0]
-    ipart = np.floor(x)  # the shaders' floor; C's cpu_naive truncates (differs for x < 0)
-    frac = (x - ipart).astype(_f32)
-    ix = ipart.astype(np.int64)
+    frac = x['frac']
+    ix = x['interval'].astype(np.int64)
 
     orders = [c.shape[1] for c in coefficients]
     for combo in np.ndindex(*orders[::-1]):
@@ -71,22 +78,22 @@ def apply(coefficients, strides, tables, x_encoded, primal, dual, adjoint=False)
 
 
 def _locate(base, x):
+    """Interval index and fraction of each ``x`` in knot vector ``base``."""
     n_int = len(base) - 1
     n = np.clip(np.searchsorted(base, x, side='right') - 1, 0, n_int - 1)
     lo, hi = base[n], base[n + 1]
     width = (hi - lo).astype(_f32)
     with np.errstate(invalid='ignore', divide='ignore'):
         f = ((x - lo) / width).astype(_f32)
-    out = (n + f).astype(_f32)
-    bad = (width == 0) | np.isnan(f)
-    out[bad] = n[bad]
-    return out
+    f[(width == 0) | np.isnan(f)] = 0
+    return n, f
 
 
 def encode(kvs, x_world):
-    """``gs_encode_host``: world coords → ``interval + frac`` per dim."""
+    """``gs_encode_host``: world coords → (interval, frac) per dim, as
+    :data:`gsvk.ENCODED`."""
     x = np.asarray(x_world, _f32)
-    out = np.empty_like(x)
+    out = np.empty(x.shape, ENCODED)
     for d, kv in enumerate(kvs):
         base = np.asarray(kv, _f32)
         n_int = len(base) - 1
@@ -101,23 +108,28 @@ def encode(kvs, x_world):
             diff = (xx - a).astype(_f32)
             q = np.floor(diff / ext).astype(_f32)
             r = (diff - q * ext).astype(_f32)
-            out[:, d] = _locate(base, (r + a).astype(_f32))
+            w = (r + a).astype(_f32)
+            w[~((w >= a) & (w < base[-1]))] = a      # rounded out of the period (or NaN)
+            inside = (xs >= a) & (xs < base[-1])     # located as given: no round trip via a
+            w[inside] = xs[inside]
+            n, f = _locate(base, w)
         else:
-            res = _locate(base, xs)
-            res[xs < base[0]] = n_int - 1
-            res[xs >= base[-1]] = 0.0
-            out[:, d] = res
+            n, f = _locate(base, xs)
+            below, above = xs < base[0], xs >= base[-1]
+            n[below], f[below] = n_int - 1, 0
+            n[above], f[above] = 0, 0
+        out['interval'][:, d], out['frac'][:, d] = n, f
     return out
 
 
 def bucket_keys(kvs, x_encoded):
     """Composite row-major bucket per sample, as the count/indices shaders
-    compute it: floor per dim wrapped mod intervals; NaN samples → bucket 0."""
-    x = np.asarray(x_encoded, _f32)
+    compute it: the interval per dim wrapped mod intervals; samples with a
+    NaN fraction → bucket 0."""
+    x = _encoded(x_encoded)
     nints = [max(len(kv) - 1, 1) for kv in kvs]
-    nan = np.isnan(x).any(axis=1)
-    xs = np.where(np.isnan(x), 0, x)
+    nan = np.isnan(x['frac']).any(axis=1)
     b = np.zeros(len(x), np.int64)
     for d, nint in enumerate(nints):
-        b = b * nint + np.mod(np.floor(xs[:, d]).astype(np.int64), nint)
+        b = b * nint + np.mod(x['interval'][:, d].astype(np.int64), nint)
     return np.where(nan, 0, b)

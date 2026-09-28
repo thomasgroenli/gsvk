@@ -16,6 +16,7 @@ import numpy as np
 
 from .basis import bucket_count
 from .device import Tensor
+from .encoded import ENCODED
 from .errors import InvalidError
 from .kernel import apply, encode, histogram, permute
 
@@ -38,8 +39,8 @@ class SortPlan:
             raise InvalidError(f'sort_plan: {len(axes)} axes for {ndim}-dimensional samples')
         self.axes = list(axes)
         self.device = dev
-        self.x_encoded = dev.zeros((n, ndim))
-        self.x_sorted = dev.zeros((n, ndim))
+        self.x_encoded = dev.zeros((n, ndim), ENCODED)
+        self.x_sorted = dev.zeros((n, ndim), ENCODED)
         self.sample_indices = dev.zeros((n,), np.int32)
         self.bucket_offsets = dev.zeros((bucket_count(self.axes) + 1,), np.int32)
         self._sorted_duals: dict[tuple, Tensor] = {}

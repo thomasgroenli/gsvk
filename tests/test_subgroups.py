@@ -83,14 +83,14 @@ def sorted_problem(rng, ndim, ext, order, n_channels, n_samples=6000, nan_frac=0
     coefs, strides, tables, x, primal, dual = random_problem(
         rng, [ext] * ndim, order, n_samples, n_channels)
     if layout == 'wrap':
-        x = (x + rng.integers(-2, 3, x.shape) * ext).astype(np.float32)
+        x['interval'] += rng.integers(-2, 3, x.shape) * ext
     if layout != 'unsorted':
         key = np.zeros(n_samples, np.int64)
         for d in range(ndim):
-            key = key * (5 * ext) + np.floor(x[:, d]).astype(np.int64) + 2 * ext
+            key = key * (5 * ext) + x['interval'][:, d].astype(np.int64) + 2 * ext
         x = x[np.argsort(key, kind='stable')]
     rows = rng.choice(n_samples, size=int(n_samples * nan_frac), replace=False)
-    x[rows, rng.integers(0, ndim, len(rows))] = np.nan
+    x['frac'][rows, rng.integers(0, ndim, len(rows))] = np.nan
     return coefs, strides, tables, x, primal, dual
 
 
@@ -163,10 +163,11 @@ class GroupedAdjoint(unittest.TestCase):
                 w = int(wg)
                 if lanes < 4 or lanes > w:
                     continue
-                x = np.full((2 * w, 1), np.nan, np.float32)
-                x[w + lanes - 3] = -55.19   # leader: slot 1, cell -56
-                x[w + lanes - 2] = -54.79   # slot 1, cell -55
-                x[lanes - 1] = -57.45       # slot 0, highest lane, cell -58
+                xf = np.full((2 * w, 1), np.nan)
+                xf[w + lanes - 3] = -55.19   # leader: slot 1, cell -56
+                xf[w + lanes - 2] = -54.79   # slot 1, cell -55
+                xf[lanes - 1] = -57.45       # slot 0, highest lane, cell -58
+                x = gsvk.pack_encoded(xf)
                 dual = rng.standard_normal((2 * w, nch)).astype(np.float32)
                 primal = np.zeros((ext, nch), np.float32)
                 tpb = upload_tpb(self.dev, coefs, [1], tables)

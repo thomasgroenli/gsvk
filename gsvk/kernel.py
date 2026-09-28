@@ -101,7 +101,8 @@ def _all_alive(tpb, x_encoded, primal, dual) -> bool:
 
 
 def encode(axes, x_world: Tensor, x_encoded: Tensor) -> None:
-    """World coordinates → ``interval + frac`` per sample and dim (caller order)."""
+    """World coordinates → (interval, frac) per sample and dim, as
+    :data:`gsvk.ENCODED` (caller order)."""
     with _lock_of(x_world, 'x_world'):
         dev = validate_encode_inputs(axes, x_world, x_encoded)
         kernel_for(dev).encode(axes, x_world, x_encoded)

@@ -17,9 +17,9 @@
  *
  * Dispatch shape: ceil(n_samples * stride / LOCAL_SIZE_X) workgroups.
  *
- *   binding 0 SSBO : in_buf      (float in, n_samples × stride)
+ *   binding 0 SSBO : in_buf      (32-bit words in, n_samples × stride)
  *   binding 1 SSBO : indices     (int   in, n_samples)
- *   binding 2 SSBO : out_buf     (float out, n_samples × stride)
+ *   binding 2 SSBO : out_buf     (32-bit words out, n_samples × stride)
  *   binding 4 UBO  : encode meta (.n_samples, .stride)
  */
 #version 460
@@ -39,9 +39,9 @@ layout(set = 0, binding = 4, std430) uniform Meta {
     int   kv_offset[MAX_NDIM];
 } meta;
 
-layout(set = 0, binding = 0, std430) readonly buffer InBuf   { float in_buf [];        };
+layout(set = 0, binding = 0, std430) readonly buffer InBuf   { uint  in_buf [];        };
 layout(set = 0, binding = 1, std430) readonly buffer Indices { int   indices[];        };
-layout(set = 0, binding = 2, std430)          buffer OutBuf  { float out_buf[];        };
+layout(set = 0, binding = 2, std430)          buffer OutBuf  { uint  out_buf[];        };
 
 void main() {
     uint stride = uint(meta.stride);

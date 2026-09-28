@@ -123,12 +123,12 @@ class Problem:
                       for _ in range(ndim)]
         self.tpb = [gsvk.upload_basis(dev, c) for c in self.coefs]
         xw = rng.uniform(0, 1, (n, ndim)).astype(np.float32)
-        xe = dev.zeros(xw.shape)
+        xe = dev.zeros(xw.shape, gsvk.ENCODED)
         gsvk.encode(axes, dev.tensor(xw), xe)
         si = dev.zeros((n,), np.int32)
         bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
         gsvk.histogram(axes, xe, si, bo)
-        self.x = dev.zeros(xw.shape)
+        self.x = dev.zeros(xw.shape, gsvk.ENCODED)
         gsvk.permute(xe, self.x, si)
         self.p_host = rng.standard_normal((extent,) * ndim + (n_channels,)).astype(np.float32)
         self.d_host = rng.standard_normal((n, n_channels)).astype(np.float32)

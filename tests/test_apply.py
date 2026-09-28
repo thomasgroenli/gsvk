@@ -24,7 +24,7 @@ class GoldenCases(unittest.TestCase):
 
     def setUp(self):
         self.dev = device_under_test()
-        self.x = self.dev.tensor(np.array([[0.5], [1.5], [2.5], [3.5]], np.float32))
+        self.x = self.dev.tensor(gsvk.pack_encoded([[0.5], [1.5], [2.5], [3.5]]))
 
     def forward(self, basis, primal):
         p = self.dev.tensor(np.asarray(primal, np.float32).reshape(-1, 1))
@@ -80,7 +80,7 @@ class GoldenCases(unittest.TestCase):
             gsvk.apply([b], self.x, p, dual, adjoint=True, accumulate=False)
             np.testing.assert_allclose(p.numpy()[:, 0], [1, 1, 1, 1], rtol=1e-6)
         # A NaN sample contributes nothing: its row is overwritten with 0.
-        x = self.dev.tensor(np.array([[0.5], [np.nan], [2.5], [3.5]], np.float32))
+        x = self.dev.tensor(gsvk.pack_encoded([[0.5], [np.nan], [2.5], [3.5]]))
         pp = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         d = self.dev.tensor(np.full((4, 1), 100, np.float32))
         gsvk.apply([b], x, pp, d, accumulate=False)
@@ -88,7 +88,7 @@ class GoldenCases(unittest.TestCase):
 
     def test_nan_skips_sample(self):
         b = gsvk.upload_basis(self.dev, tent_coefficients(4))
-        x = self.dev.tensor(np.array([[0.5], [np.nan], [2.5], [3.5]], np.float32))
+        x = self.dev.tensor(gsvk.pack_encoded([[0.5], [np.nan], [2.5], [3.5]]))
         p = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         d = self.dev.zeros((4, 1))
         gsvk.apply([b], x, p, d)
@@ -101,7 +101,7 @@ class Validation(unittest.TestCase):
     def setUp(self):
         self.dev = dev = device_under_test()
         self.b = gsvk.upload_basis(dev, tent_coefficients(4))
-        self.x = dev.zeros((4, 1))
+        self.x = dev.zeros((4, 1), gsvk.ENCODED)
         self.p = dev.zeros((4, 1))
         self.d = dev.zeros((4, 1))
 
@@ -114,19 +114,22 @@ class Validation(unittest.TestCase):
         dev, b = self.dev, self.b
         freed = dev.zeros((4, 1))
         freed.free()
+        enc = gsvk.ENCODED
         mismatched = gsvk.Basis1D(dev.tensor(tent_coefficients(4)), 1,
                                   dev.tensor(np.zeros((1, 3), np.int32)))  # width 3 != order 2
         bad = {
             'x dtype': ([b], dev.zeros((4, 1), np.int32), self.p, self.d),
-            'x ndim': ([b], dev.zeros((4,)), self.p, self.d),
-            'x width': ([b], dev.zeros((4, 2)), self.p, self.d),
+            'x float32': ([b], dev.zeros((4, 1)), self.p, self.d),
+            'x ndim': ([b], dev.zeros((4,), enc), self.p, self.d),
+            'x width': ([b], dev.zeros((4, 2), enc), self.p, self.d),
             'rows': ([b], self.x, self.p, dev.zeros((5, 1))),
             'channels': ([b], self.x, dev.zeros((4, 2)), self.d),
             'primal rank': ([b], self.x, dev.zeros((4,)), self.d),
             'freed dual': ([b], self.x, self.p, freed),
             'empty tpb': ([], self.x, self.p, self.d),
             'table width': ([mismatched], self.x, self.p, self.d),
-            'second basis': ([b, mismatched], dev.zeros((4, 2)), dev.zeros((4, 4, 1)), self.d),
+            'second basis': ([b, mismatched], dev.zeros((4, 2), enc), dev.zeros((4, 4, 1)),
+                             self.d),
             'not a tensor': ([b], np.zeros((4, 1), np.float32), self.p, self.d),
         }
         for name, args in bad.items():
@@ -156,11 +159,11 @@ class Validation(unittest.TestCase):
 
     def test_sample_count_mismatch(self):
         with self.assertRaises(gsvk.ShapeError):
-            gsvk.apply([self.b], self.dev.zeros((5, 1)), self.p, self.d)
+            gsvk.apply([self.b], self.dev.zeros((5, 1), gsvk.ENCODED), self.p, self.d)
 
     def test_x_width(self):
         with self.assertRaises(gsvk.ShapeError):
-            gsvk.apply([self.b], self.dev.zeros((4, 2)), self.p, self.d)
+            gsvk.apply([self.b], self.dev.zeros((4, 2), gsvk.ENCODED), self.p, self.d)
 
     def test_channel_mismatch(self):
         with self.assertRaises(gsvk.ShapeError):
@@ -172,11 +175,12 @@ class Validation(unittest.TestCase):
             gsvk.apply([bad], self.x, self.p, self.d)
 
     def test_dtype(self):
-        with self.assertRaises(gsvk.InvalidError):
-            gsvk.apply([self.b], self.dev.zeros((4, 1), np.int32), self.p, self.d)
+        for dt in (np.int32, np.float32):   # float32: genspline's interval + frac
+            with self.assertRaises(gsvk.InvalidError):
+                gsvk.apply([self.b], self.dev.zeros((4, 1), dt), self.p, self.d)
 
     def test_freed(self):
-        x = self.dev.zeros((4, 1))
+        x = self.dev.zeros((4, 1), gsvk.ENCODED)
         x.free()
         with self.assertRaises(gsvk.InvalidError):
             gsvk.apply([self.b], x, self.p, self.d)
@@ -218,7 +222,7 @@ class Randomized(unittest.TestCase):
         for ndim, n_channels in ((1, 16), (1, 40), (2, 17), (3, 33)):
             coefs, strides, tables, x, primal, dual = random_problem(
                 self.rng, [9, 7, 5][:ndim], 4, 2999, n_channels)
-            x[self.rng.choice(len(x), 60, replace=False), 0] = np.nan
+            x['frac'][self.rng.choice(len(x), 60, replace=False), 0] = np.nan
             tpb = upload_tpb(self.dev, coefs, strides, tables)
             X, P = self.dev.tensor(x), self.dev.tensor(primal)
             for accumulate in (True, False):
@@ -234,7 +238,7 @@ class Randomized(unittest.TestCase):
         """Channel chunks across gl_WorkGroupID.y: forced y of 1-3 moves the
         tail chunk between workgroup rows; both directions, overwrite too."""
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [9, 7], 3, 700, 37)
-        x[::41, 1] = np.nan
+        x['frac'][::41, 1] = np.nan
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X = self.dev.tensor(x)
         for split in ('1', '2', '3'):
@@ -258,7 +262,7 @@ class Randomized(unittest.TestCase):
                 self.rng, extents, 4, 777, n_channels)
             coefs = [c[:, :o] for c, o in zip(coefs, orders)]
             tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
-            x[::23, 0] = np.nan
+            x['frac'][::23, 0] = np.nan
             tpb = upload_tpb(self.dev, coefs, strides, tables)
             X, P = self.dev.tensor(x), self.dev.tensor(primal)
             want = expected(coefs, strides, tables, x, primal, dual, False)
@@ -281,7 +285,7 @@ class Randomized(unittest.TestCase):
                 self.rng, extents, 4, 1500, n_channels, degp1=degp1)
             coefs = [c[:, :o] for c, o in zip(coefs, orders)]
             tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
-            x[::29, 1] = np.nan
+            x['frac'][::29, 1] = np.nan
             tpb = upload_tpb(self.dev, coefs, strides, tables)
             X = self.dev.tensor(x)
             for cache in ('0', '1'):
@@ -322,7 +326,7 @@ class Randomized(unittest.TestCase):
             self.rng, [6, 5, 4], 4, 1200, 3, degp1=degp1)
         coefs = [c[:, :o] for c, o in zip(coefs, orders)]
         tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
-        x[::31, 2] = np.nan
+        x['frac'][::31, 2] = np.nan
         variants, forwards = set(), []
         for perm in itertools.permutations(range(3)):
             with self.subTest(perm=perm):
@@ -415,12 +419,51 @@ class Randomized(unittest.TestCase):
     def test_sorted_adjoint(self):
         """Sorted samples: warp-uniform addresses hit the CLUSTER_ADD fast path."""
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6], 4, 6000, 2)
-        x = np.sort(x, axis=0)
+        x = x[np.argsort(gsvk.unpack_encoded(x)[:, 0])]
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         out = self.dev.zeros(primal.shape)
         gsvk.apply(tpb, self.dev.tensor(x), out, self.dev.tensor(dual), adjoint=True)
         want = expected(coefs, strides, tables, x, primal, dual, True)
         self.assertLess(rel_err(out.numpy(), want), TOL)
+
+
+class LargeIntervals(unittest.TestCase):
+    """The fraction keeps float32 precision at any interval index. A float32
+    interval + frac keeps 24 - log2(interval) bits of it: at 3·2^20 cells a
+    cubic's value would be off by ~0.1 here."""
+
+    # Uniform cubic B-spline pieces, low to high; slot j weights cell interval + j.
+    CUBIC = np.array([[1, -3, 3, -1], [4, 0, -6, 3], [1, 3, 3, -3], [0, 0, 0, 1]]) / 6
+
+    def test_forward_and_adjoint_near_3m_cells(self):
+        dev = device_under_test()
+        rng = np.random.default_rng(8)
+        n_cells, nch = 3 << 20, 2
+        coefs = self.CUBIC.astype(np.float32)[None]           # cardinal: one row, every cell
+        cell = np.concatenate([n_cells - 1 - rng.integers(0, 64, 1024),   # the far end
+                               rng.integers(0, n_cells, 2048),
+                               rng.integers(-n_cells, 0, 1024)])          # wraps
+        x64 = cell + rng.uniform(0, 1, cell.size)
+        x = gsvk.pack_encoded(x64[:, None])
+        primal = rng.standard_normal((n_cells, nch)).astype(np.float32)
+        dual = rng.standard_normal((cell.size, nch)).astype(np.float32)
+
+        # float64 truth at the float64 positions
+        f = x64 - np.floor(x64)
+        w = np.stack([np.polynomial.polynomial.polyval(f, c) for c in coefs[0].astype(np.float64)], 1)
+        cells = np.mod(np.floor(x64).astype(np.int64)[:, None] + np.arange(4), n_cells)
+        want_f = (w[:, :, None] * primal[cells].astype(np.float64)).sum(1)
+        want_a = np.zeros((n_cells, nch))
+        np.add.at(want_a, cells.ravel(), (w[:, :, None] * dual[:, None, :]).reshape(-1, nch))
+
+        tpb = [gsvk.upload_basis(dev, coefs)]
+        X = dev.tensor(x)
+        D = dev.zeros(dual.shape)
+        gsvk.apply(tpb, X, dev.tensor(primal), D)
+        self.assertLess(rel_err(D.numpy(), want_f), 1e-5)
+        P = dev.zeros(primal.shape)
+        gsvk.apply(tpb, X, P, dev.tensor(dual), adjoint=True)
+        self.assertLess(rel_err(P.numpy(), want_a), 1e-5)
 
 
 class RecordingCache(unittest.TestCase):

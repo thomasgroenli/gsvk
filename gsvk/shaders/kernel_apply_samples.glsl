@@ -30,15 +30,15 @@
         if (!valid[k]) continue;
         uint sn = sn_k[k];
         [[unroll]] for (int d = 0; d < NDIM; d++) {
-            float xv = x[sn * uint(NDIM) + uint(x_col(d))];
-            if (isnan(xv)) { valid[k] = false; break; }
-            float ipart = floor(xv);
-            ix_int [k][d] = int(ipart);
-            ix_frac[k][d] = xv - ipart;
+            uvec2 xv = x[sn * uint(NDIM) + uint(x_col(d))];
+            float f  = uintBitsToFloat(xv.x);
+            if (isnan(f)) { valid[k] = false; break; }
+            ix_int [k][d] = int(xv.y);
+            ix_frac[k][d] = f;
             /* v9 Phase 3 / 4: no integer bounds check. ix_int can be any
-             * non-negative int — the v5 inner-loop wraps independently
-             * mod coef_period, mod table_period, and mod primal_extent.
-             * NaN remains the canonical skip sentinel. */
+             * int — the v5 inner-loop wraps independently mod coef_period,
+             * mod table_period, and mod primal_extent. A NaN fraction
+             * remains the canonical skip sentinel. */
         }
     }
 

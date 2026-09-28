@@ -31,7 +31,7 @@
  * Shared descriptor-set layout (4 SSBO + 1 UBO; encode-pipeline DSL):
  *
  *   binding 0 SSBO : rank          (int out, n_samples; COUNT_MODE 1, else dummy)
- *   binding 1 SSBO : x_encoded     (float in, n_samples × NDIM)
+ *   binding 1 SSBO : x_encoded     (uvec2 in, n_samples × NDIM: frac bits, interval)
  *   binding 2 SSBO : (unused — encode-pipeline DSL)
  *   binding 3 SSBO : bucket_offsets (int rw, size B+1; used as counts)
  *   binding 4 UBO  : encode meta (.n_samples, .B)
@@ -57,7 +57,7 @@ layout(set = 0, binding = 4, std430) uniform Meta {
     int   kv_offset[MAX_NDIM];
 } meta;
 
-layout(set = 0, binding = 1, std430) readonly buffer XEncoded { float x_encoded[]; };
+layout(set = 0, binding = 1, std430) readonly buffer XEncoded { uvec2 x_encoded[]; };
 layout(set = 0, binding = 3, std430)          buffer Counts   { int   counts   []; };
 layout(set = 0, binding = 0, std430) writeonly buffer Rank     { int   rank     []; };
 
@@ -74,9 +74,9 @@ int positive_modulo(int a, int b) {
 
 /* Flattened multi-dim interval id, row-major over the NDIM axes:
  *   b = (((i_0)·n_1 + i_1)·n_2 + i_2)… ,  i_d ∈ [0, n_intervals[d])
- * where n_intervals[d] = meta.n_knots[d] - 1 and i_d is the floor of the
- * pre-encoded coordinate, wrapped into range (periodic, matching apply's
- * positive_modulo). NaN coordinates (the apply skip sentinel) deterministically
+ * where n_intervals[d] = meta.n_knots[d] - 1 and i_d is the pre-encoded
+ * interval, wrapped into range (periodic, matching apply's
+ * positive_modulo). NaN fractions (the apply skip sentinel) deterministically
  * map to bucket 0 — such samples are dropped by apply regardless of where the
  * permutation places them, so their bucket only affects ordering, not results.
  *
@@ -85,11 +85,11 @@ int positive_modulo(int a, int b) {
 int composite_bucket(uint sn) {
     int b = 0;
     for (int d = 0; d < NDIM; d++) {
-        float xv = x_encoded[sn * uint(NDIM) + uint(d)];
-        if (isnan(xv)) return 0;
+        uvec2 xv = x_encoded[sn * uint(NDIM) + uint(d)];
+        if (isnan(uintBitsToFloat(xv.x))) return 0;
         int nint_d = meta.n_knots[d] - 1;
         if (nint_d <= 0) nint_d = 1;          /* degenerate axis guard */
-        int i_d = positive_modulo(int(floor(xv)), nint_d);
+        int i_d = positive_modulo(int(xv.y), nint_d);
         b = b * nint_d + i_d;
     }
     if (!(b >= 0 && b < meta.B)) b = 0;

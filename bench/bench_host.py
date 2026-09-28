@@ -76,7 +76,7 @@ def main():
         extent = {1: 64, 2: 16, 3: 8}.get(ndim, 6)
         tpb = [gsvk.upload_basis(dev, rng.standard_normal((extent, order, order))
                                  .astype(np.float32)) for _ in range(ndim)]
-        x = dev.tensor(rng.uniform(0, extent, (n, ndim)).astype(np.float32))
+        x = dev.tensor(gsvk.pack_encoded(rng.uniform(0, extent, (n, ndim))))
         primal = dev.tensor(rng.standard_normal((extent,) * ndim + (nch,)).astype(np.float32))
         duals = [dev.zeros((n, nch)) for _ in range(max(PERIODS))]
         calls = [lambda d=d: gsvk.apply(tpb, x, primal, d) for d in duals]
@@ -98,7 +98,7 @@ def main():
             axes = [gsvk.upload_axis(dev, np.linspace(0, 1, 9, dtype=np.float32))
                     for _ in range(ndim)]
             xw = dev.tensor(rng.uniform(0, 1, (n, ndim)).astype(np.float32))
-            xe, xs = dev.zeros((n, ndim)), dev.zeros((n, ndim))
+            xe, xs = dev.zeros((n, ndim), gsvk.ENCODED), dev.zeros((n, ndim), gsvk.ENCODED)
             si = dev.zeros((n,), np.int32)
             bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
             ds, d = dev.zeros((n, nch)), dev.zeros((n, nch))

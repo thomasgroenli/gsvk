@@ -78,6 +78,10 @@ class Stress:
     def check(self, t, what: str) -> None:
         self.counts['read'] += 1
         got, want = t.numpy(), self.M[t.uid]
+        if got.dtype == gsvk.ENCODED:   # the interval exactly, the fraction as a float
+            if not np.array_equal(got['interval'], want['interval']):
+                self.fail(f'MISMATCH on {what} {t.shape} intervals (op #{self.counts.total()})')
+            got, want = got['frac'], want['frac']
         if got.dtype.kind == 'i':
             ok = np.array_equal(got, want)
             err = 0.0 if ok else float(np.abs(got.astype(np.int64) - want).max())
@@ -130,11 +134,11 @@ class Problem:
             kvs.append(np.sort(kv + rng.uniform(0, 0.01, e + 1).astype(F32)))
         self.axes = [gsvk.Axis(s.T(kv)) for kv in kvs]
         self.xw = s.T(self.centers())
-        self.xe = s.Z((self.n, ndim))
+        self.xe = s.Z((self.n, ndim), gsvk.ENCODED)
         # extra encode pairs: more encode signatures than ring slots (evictions)
         self.xw_alt = [s.T(self.centers()) for _ in range(2)]
-        self.xe_alt = [s.Z((self.n, ndim)) for _ in range(2)]
-        self.xs = s.Z((self.n, ndim))
+        self.xe_alt = [s.Z((self.n, ndim), gsvk.ENCODED) for _ in range(2)]
+        self.xs = s.Z((self.n, ndim), gsvk.ENCODED)
         self.si = s.Z((self.n,), np.int32)
         self.bo = s.Z((self.B + 1,), np.int32)
         self.tpb = [self.new_basis(d) for d in range(ndim)]
@@ -162,7 +166,7 @@ class Problem:
         return b
 
     def rand_x(self, n):
-        return np.stack([self.s.rng.uniform(0, e, n) for e in self.ext], 1).astype(F32)
+        return gsvk.pack_encoded(np.stack([self.s.rng.uniform(0, e, n) for e in self.ext], 1))
 
     def centers(self):
         """Unique buckets, samples at interval centres: a deterministic sort order."""

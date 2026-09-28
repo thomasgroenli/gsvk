@@ -21,7 +21,7 @@
  *
  * Shared descriptor-set layout (5 SSBO + 1 UBO):
  *
- *   binding 0 SSBO : x_encoded     (float in, n_samples × NDIM)
+ *   binding 0 SSBO : x_encoded     (uvec2 in, n_samples × NDIM: frac bits, interval)
  *   binding 1 SSBO : bucket_offsets (int in, size B+1)
  *   binding 2 SSBO : cursors        (int rw, per-bucket atomic counter)
  *   binding 3 SSBO : sample_indices (int out, size n_samples)
@@ -47,7 +47,7 @@ layout(set = 0, binding = 4, std430) uniform Meta {
     int   kv_offset[MAX_NDIM];
 } meta;
 
-layout(set = 0, binding = 0, std430) readonly buffer XEncoded    { float x_encoded    []; };
+layout(set = 0, binding = 0, std430) readonly buffer XEncoded    { uvec2 x_encoded    []; };
 layout(set = 0, binding = 1, std430) readonly buffer Offsets     { int   offsets      []; };
 layout(set = 0, binding = 2, std430)          buffer Cursors     { int   cursors      []; };
 layout(set = 0, binding = 3, std430)          buffer SampleIndices { int sample_indices[]; };
@@ -68,11 +68,11 @@ int positive_modulo(int a, int b) {
 int composite_bucket(uint sn) {
     int b = 0;
     for (int d = 0; d < NDIM; d++) {
-        float xv = x_encoded[sn * uint(NDIM) + uint(d)];
-        if (isnan(xv)) return 0;
+        uvec2 xv = x_encoded[sn * uint(NDIM) + uint(d)];
+        if (isnan(uintBitsToFloat(xv.x))) return 0;
         int nint_d = meta.n_knots[d] - 1;
         if (nint_d <= 0) nint_d = 1;          /* degenerate axis guard */
-        int i_d = positive_modulo(int(floor(xv)), nint_d);
+        int i_d = positive_modulo(int(xv.y), nint_d);
         b = b * nint_d + i_d;
     }
     if (!(b >= 0 && b < meta.B)) b = 0;

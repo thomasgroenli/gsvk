@@ -133,7 +133,7 @@ class RecordingCacheHits(unittest.TestCase):
             self.skipTest('encode family needs VK_KHR_push_descriptor')
         axes = [gsvk.upload_axis(dev, np.linspace(0, 1, n + 1, dtype=np.float32)) for n in (6, 5)]
         xw = dev.tensor(self.rng.uniform(0, 1, (500, 2)).astype(np.float32))
-        xe, xs = dev.zeros((500, 2)), dev.zeros((500, 2))
+        xe, xs = dev.zeros((500, 2), gsvk.ENCODED), dev.zeros((500, 2), gsvk.ENCODED)
         si = dev.zeros((500,), np.int32)
         bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
         ds, d = dev.zeros(self.D.shape), dev.zeros(self.D.shape)
@@ -161,7 +161,7 @@ class VariantCount(unittest.TestCase):
         before = None
         for n_samples in (100, 257, 1001):
             for nch in (1, 2, 3, 4):   # one MAX_CACHED_CH tier
-                x = rng.uniform(0, 5, (n_samples, 2)).astype(np.float32)
+                x = gsvk.pack_encoded(rng.uniform(0, 5, (n_samples, 2)))
                 P = dev.zeros((6, 5, nch))
                 gsvk.apply(tpb, dev.tensor(x), P, dev.zeros((n_samples, nch)))
                 if before is None:

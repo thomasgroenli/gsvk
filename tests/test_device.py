@@ -213,10 +213,10 @@ class FreedTensors(unittest.TestCase):
         """Tensors larger than maxStorageBufferRange are refused, not truncated."""
         dev = self.dev
         b = gsvk.upload_basis(dev, tent_coefficients(4))
-        x = dev.tensor(np.full((256, 1), 0.5, np.float32))
+        x = dev.tensor(gsvk.pack_encoded(np.full((256, 1), 0.5)))
         p, d = dev.zeros((4, 1)), dev.zeros((256, 1))
         limit = dev.max_ssbo_bytes
-        dev.max_ssbo_bytes = 512  # dual is 1024 bytes
+        dev.max_ssbo_bytes = 512  # x is 2048 bytes, dual 1024
         try:
             with self.assertRaises(gsvk.InvalidError):
                 gsvk.apply([b], x, p, d)
@@ -264,12 +264,40 @@ class FailurePaths(unittest.TestCase):
         np.testing.assert_array_equal(b.numpy(), 2)
 
 
+class Encoded(unittest.TestCase):
+    """gsvk.ENCODED: host packing, tensor round trip, write guard."""
+
+    def test_pack_unpack(self):
+        x = np.array([-2.25, -0.5, 0.0, 0.75, 1e6 + 0.125, np.nan])
+        e = gsvk.pack_encoded(x)
+        np.testing.assert_array_equal(e['interval'], [-3, -1, 0, 0, 1000000, 0])
+        np.testing.assert_array_equal(e['frac'], np.float32([0.75, 0.5, 0, 0.75, 0.125, np.nan]))
+        np.testing.assert_array_equal(gsvk.unpack_encoded(e), x)
+        with self.assertRaises(gsvk.InvalidError):
+            gsvk.pack_encoded([2.0 ** 31])
+
+    def test_tensor(self):
+        dev = device_under_test()
+        e = gsvk.pack_encoded(np.random.default_rng(0).uniform(-50, 50, (100, 3)))
+        t = dev.tensor(e)
+        self.assertIs(t.dtype, gsvk.ENCODED)
+        self.assertEqual(t.nbytes, 100 * 3 * 8)
+        np.testing.assert_array_equal(t.numpy(), e)
+        # an equal dtype built elsewhere is the canonical object (validators test `is`)
+        u = dev.zeros((4, 1), np.dtype([('frac', '<f4'), ('interval', '<i4')]))
+        self.assertIs(u.dtype, gsvk.ENCODED)
+        with self.assertRaises(gsvk.InvalidError):   # numpy would cast 1.5 to (1.5, 1)
+            t.write(np.zeros((100, 3), np.float32))
+        with self.assertRaises(gsvk.InvalidError):
+            dev.zeros((100, 3)).write(e)
+
+
 class Reference(unittest.TestCase):
     """Sanity of the oracle against the C golden values."""
 
     def test_tent_forward(self):
         c = tent_coefficients(4)
-        x = np.array([[0.5], [1.5], [2.5], [3.5]], np.float32)
+        x = gsvk.pack_encoded([[0.5], [1.5], [2.5], [3.5]])
         p = np.array([[10], [20], [30], [40]], np.float32)
         out = ref.apply([c], [1], [np.array([[0, 1]], np.int32)], x, p, np.zeros((4, 1), np.float32))
         np.testing.assert_allclose(out[:, 0], [15, 25, 35, 25])
@@ -278,7 +306,7 @@ class Reference(unittest.TestCase):
         rng = np.random.default_rng(0)
         coefs = [rng.standard_normal((e, 3, 3)).astype(np.float32) for e in (5, 4)]
         tables = [np.arange(3, dtype=np.int32)[None]] * 2
-        x = np.stack([rng.uniform(0, 5, 200), rng.uniform(0, 4, 200)], 1).astype(np.float32)
+        x = gsvk.pack_encoded(np.stack([rng.uniform(0, 5, 200), rng.uniform(0, 4, 200)], 1))
         p = rng.standard_normal((5, 4, 2)).astype(np.float32)
         d = rng.standard_normal((200, 2)).astype(np.float32)
         Ap = ref.apply(coefs, [1, 1], tables, x, p, np.zeros_like(d))

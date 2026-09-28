@@ -10,6 +10,7 @@ import numpy as np
 
 from .basis import bucket_count
 from .device import Tensor
+from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
 
 #: NTM_MAX_NDIM — sizes the per-dim arrays in the shader meta UBOs.
@@ -17,6 +18,7 @@ MAX_NDIM = 16
 
 _F32 = np.dtype(np.float32)
 _I32 = np.dtype(np.int32)
+_ENC = ENCODED
 
 
 def _tensor(t, what: str) -> Tensor:
@@ -29,6 +31,9 @@ def _tensor(t, what: str) -> Tensor:
 
 def _dtype(t: Tensor, dtype, what: str) -> None:
     if t.dtype != dtype:
+        if dtype == ENCODED:
+            raise InvalidError(f'{what}: dtype {t.dtype}, expected gsvk.ENCODED '
+                               '(gsvk.pack_encoded converts interval + frac floats)')
         raise InvalidError(f'{what}: dtype {t.dtype}, expected {dtype}')
 
 
@@ -121,9 +126,10 @@ def _validate_apply_inputs_detailed(tpb, x_encoded, primal, dual):
         raise ShapeError(f'x_encoded width {x_encoded.shape[1]} != n_basis {len(tpb)}')
     if primal.shape[len(tpb)] != dual.shape[1]:
         raise ShapeError(f'primal channels {primal.shape[-1]} != dual channels {dual.shape[1]}')
-    for t, what in ((x_encoded, 'x_encoded'), (primal, 'primal'), (dual, 'dual')):
+    for t, what, dt in ((x_encoded, 'x_encoded', _ENC), (primal, 'primal', _F32),
+                        (dual, 'dual', _F32)):
         _on(t, device, what)
-        _dtype(t, _F32, what)
+        _dtype(t, dt, what)
         _fits(t, device, what)
     return device
 
@@ -140,9 +146,9 @@ def _validate_encode_inputs_detailed(axes, x_world, x_encoded):
         raise ShapeError(f'x_world {x_world.shape} != x_encoded {x_encoded.shape}')
     if x_world.shape[1] != len(axes):
         raise ShapeError(f'x_world width {x_world.shape[1]} != n_axes {len(axes)}')
-    for t, what in ((x_world, 'x_world'), (x_encoded, 'x_encoded')):
+    for t, what, dt in ((x_world, 'x_world', _F32), (x_encoded, 'x_encoded', _ENC)):
         _on(t, device, what)
-        _dtype(t, _F32, what)
+        _dtype(t, dt, what)
         _fits(t, device, what)
     return device
 
@@ -173,7 +179,7 @@ def _validate_histogram_inputs_detailed(axes, x_encoded, sample_indices, bucket_
     _on(x_encoded, device, 'x_encoded')
     _on(sample_indices, device, 'sample_indices')
     _on(bucket_offsets, device, 'bucket_offsets')
-    _dtype(x_encoded, _F32, 'x_encoded')
+    _dtype(x_encoded, _ENC, 'x_encoded')
     _dtype(sample_indices, _I32, 'sample_indices')
     _dtype(bucket_offsets, _I32, 'bucket_offsets')
     for t, what in ((x_encoded, 'x_encoded'), (sample_indices, 'sample_indices'),
@@ -256,7 +262,7 @@ def _apply_fast(tpb, x, p, du):
     if (len(xs) == 2 and len(ds) == 2 and len(ps) == n + 1
             and xs[0] == ds[0] and xs[1] == n and ps[n] == ds[1]
             and x.device is dev and p.device is dev and du.device is dev
-            and x.dtype is _F32 and p.dtype is _F32 and du.dtype is _F32
+            and x.dtype is _ENC and p.dtype is _F32 and du.dtype is _F32
             and x._finalizer.alive and p._finalizer.alive and du._finalizer.alive
             and x.nbytes <= lim and p.nbytes <= lim and du.nbytes <= lim
             and coef_bytes <= lim and table_bytes <= lim):
@@ -303,7 +309,7 @@ def validate_encode_inputs(axes, x_world, x_encoded):
                     and len(x_world.shape) == 2 and x_world.shape == x_encoded.shape
                     and x_world.shape[1] == len(axes)
                     and x_world.device is dev and x_encoded.device is dev
-                    and x_world.dtype is _F32 and x_encoded.dtype is _F32
+                    and x_world.dtype is _F32 and x_encoded.dtype is _ENC
                     and x_world._finalizer.alive and x_encoded._finalizer.alive
                     and x_world.nbytes <= lim and x_encoded.nbytes <= lim):
                 return dev
@@ -323,7 +329,7 @@ def validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets):
                 if (len(xs) == 2 and len(ss) == 1 and len(bs) == 1
                         and xs[1] == len(axes) and ss[0] >= xs[0]
                         and xe.device is dev and si.device is dev and bo.device is dev
-                        and xe.dtype is _F32 and si.dtype is _I32 and bo.dtype is _I32
+                        and xe.dtype is _ENC and si.dtype is _I32 and bo.dtype is _I32
                         and xe._finalizer.alive and si._finalizer.alive
                         and bo._finalizer.alive
                         and xe.nbytes <= lim and si.nbytes <= lim and bo.nbytes <= lim):

@@ -8,8 +8,9 @@ order with full memory dependencies between submissions, in both the
 synchronous and ``GS_VK_TUNED_ASYNC`` modes.
 
 A :class:`Tensor` is a contiguous, row-major, device-local buffer with
-a shape and a dtype (float32 or int32 — the shaders alias int32 index
-buffers through the same SSBO bindings).
+a shape and a dtype: float32, int32 (the shaders alias int32 index
+buffers through the same SSBO bindings) or :data:`gsvk.ENCODED`, the
+8-byte encoded coordinate.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from . import _vk, knobs
 from ._pool import DevicePool, PoolAlloc
 from ._vk import (RAW_SUCCESS, RAW_TIMEOUT, UINT64_MAX, VOID_P, check, check_raw, cstr,
                   device_command, ptr_to, void_ptr)
+from .encoded import ENCODED
 from .errors import InvalidError
 
 #: Default spin before a host wait blocks, by how the device is waited on
@@ -59,7 +61,7 @@ _vkCmdPipelineBarrier = vk.vkCmdPipelineBarrier
 _VK_SUCCESS = vk.VK_SUCCESS
 _perf_ns = time.perf_counter_ns
 
-_DTYPES = (np.dtype(np.float32), np.dtype(np.int32))
+_DTYPES = (np.dtype(np.float32), np.dtype(np.int32), ENCODED)
 
 _HV = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
 _HC = vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
@@ -948,6 +950,10 @@ class Device:
             a = a.reshape(1)  # np.ascontiguousarray promoted 0-d to (1,); keep that
         if a.shape != tensor.shape:
             raise InvalidError(f'write: array shape {a.shape} != tensor shape {tensor.shape}')
+        if (a.dtype == ENCODED) != (tensor.dtype == ENCODED):
+            # numpy's unsafe cast would fill both fields from a float
+            raise InvalidError(f'write: {a.dtype} array into a {tensor.dtype} tensor '
+                               '(gsvk.pack_encoded makes an ENCODED array)')
         op = 'Tensor.write'
         with self._xfer_lock:
             with self._lock:
@@ -1081,11 +1087,15 @@ class Device:
         return t
 
     def tensor(self, array, dtype=None) -> 'Tensor':
-        """Upload ``array`` into a new tensor (dtype defaults to the array's,
-        which must be float32 or int32 after conversion)."""
+        """Upload ``array`` into a new tensor. The dtype defaults to the
+        array's: ENCODED stays ENCODED, other integers become int32 and
+        everything else float32."""
         a = np.asarray(array)
         if dtype is None:
-            dtype = np.int32 if np.issubdtype(a.dtype, np.integer) else np.float32
+            if a.dtype == ENCODED:
+                dtype = ENCODED
+            else:
+                dtype = np.int32 if np.issubdtype(a.dtype, np.integer) else np.float32
         t = Tensor(self, a.shape, dtype)
         t.write(a)
         return t
@@ -1139,12 +1149,13 @@ _TENSOR_USAGE = (vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRAN
 
 
 class Tensor:
-    """A contiguous device-local float32/int32 buffer with a shape."""
+    """A contiguous device-local float32 / int32 / ENCODED buffer with a shape."""
 
     def __init__(self, device: Device, shape, dtype=np.float32):
         dtype = np.dtype(dtype)
         if dtype not in _DTYPES:
-            raise InvalidError(f'unsupported dtype {dtype} (float32 or int32)')
+            raise InvalidError(f'unsupported dtype {dtype} (float32, int32 or gsvk.ENCODED)')
+        dtype = _DTYPES[_DTYPES.index(dtype)]   # the canonical object: validators test `is`
         shape = tuple(int(s) for s in (shape if np.iterable(shape) else (shape,)))
         if any(s < 0 for s in shape):
             raise InvalidError(f'negative extent in shape {shape}')

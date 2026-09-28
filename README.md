@@ -26,7 +26,7 @@ print(gsvk.devices())                                  # [(index, name, type), .
 # (stride 1, identity table) unless you pass stride= / table=.
 tpb = [gsvk.upload_basis(dev, coefs_x), gsvk.upload_basis(dev, coefs_y)]
 
-x_enc  = dev.tensor(x_encoded)                         # (n_samples, ndim) float32
+x_enc  = dev.tensor(gsvk.pack_encoded(x))             # (n_samples, ndim) gsvk.ENCODED
 primal = dev.tensor(grid)                              # (*extents, n_channels)
 dual   = dev.zeros((n_samples, n_channels))
 
@@ -34,6 +34,14 @@ gsvk.apply(tpb, x_enc, primal, dual)                   # dual   += A(x) primal
 gsvk.apply(tpb, x_enc, primal, dual, adjoint=True)     # primal += Aᵀ(x) dual
 values = dual.numpy()
 ```
+
+Encoded coordinates are `gsvk.ENCODED`: per sample and dim, the interval
+index (int32) and the fraction across it (float32), kept apart so the
+fraction has full float32 precision at any interval index (genspline's C
+ABI stores one float32 `interval + frac`, which keeps 24 − log2(interval)
+bits of the fraction). `gsvk.pack_encoded(x)` splits `interval + frac`
+coordinates, in float64 if you have them; `gsvk.unpack_encoded` joins them.
+A NaN fraction marks a sample for `apply` to skip.
 
 `apply` **accumulates** into its output, like every genspline kernel.
 Pass `accumulate=False` for a plain evaluation: the output is overwritten,
@@ -50,7 +58,7 @@ The sort-layout fast path composes the same way as the C ABI:
 
 ```python
 axes = [gsvk.upload_axis(dev, kv) for kv in knot_vectors]
-gsvk.encode(axes, x_world, x_enc)                      # world → interval + frac
+gsvk.encode(axes, x_world, x_enc)                      # world → (interval, frac)
 si = dev.zeros((n,), np.int32)
 bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
 gsvk.histogram(axes, x_enc, si, bo)                    # counting sort, composite key
@@ -113,7 +121,7 @@ cheaper than another permute.
 |------------------------------------|-------------------------------------------------------|
 | `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
 | `gs_basis_1d` / `gs_tpb`           | `gsvk.Basis1D` / a list of them                       |
-| `ntm_tensor` on the Vulkan platform| `gsvk.Tensor` (device-local, float32 or int32)        |
+| `ntm_tensor` on the Vulkan platform| `gsvk.Tensor` (device-local, float32, int32 or ENCODED) |
 | `apply`, `encode`, `histogram`, `permute` | same names, module-level functions             |
 | `wait_idle`, `release`             | `gsvk.wait_idle()`, `gsvk.release()`                  |
 | (none)                             | `gsvk.flush()`: submit queued work without waiting    |

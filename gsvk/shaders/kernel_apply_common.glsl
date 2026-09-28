@@ -7,10 +7,12 @@
  * naive shader; cpu_naive is the behavioral oracle). Differences from
  * naive, all paired with host-side support:
  *
- *   1. As of ABI v5 apply consumes pre-encoded x: `floor(x[s,d])` is
- *      the interval index, the fractional part the offset. The host
- *      runs a separate encode kernel ahead of time; no kv binding, no
- *      in-shader encode.
+ *   1. As of ABI v5 apply consumes pre-encoded x: the interval index and
+ *      the fraction across it. The host runs a separate encode kernel
+ *      ahead of time; no kv binding, no in-shader encode. gsvk stores
+ *      the two apart (gsvk.ENCODED: frac float bits, then the int32
+ *      interval) where genspline has one float interval + frac, whose
+ *      fraction loses a bit per doubling of the interval index.
  *   2. Sample iteration is always sequential. Whichever layout the
  *      caller has populated x_enc / dual with is what gets walked.
  *      For the sort-order fast path the caller runs histogram and
@@ -204,7 +206,9 @@ layout(set = 0, binding = 5, std430) uniform Meta {
 } meta;
 
 /* SSBO bindings, the same set for both modules:
- *   0: x      — pre-encoded (n_samples, NDIM) float; consumed sequentially
+ *   0: x      — pre-encoded (n_samples, NDIM) uvec2: .x the fraction's float
+ *              bits, .y the int32 interval (gsvk.ENCODED); consumed
+ *              sequentially
  *   1: primal — coefficient grid; read by the forward, written atomically
  *              by the adjoint (declared by each module)
  *   2: dual   — per-sample values; written by the forward, read by the
@@ -213,7 +217,7 @@ layout(set = 0, binding = 5, std430) uniform Meta {
  *              meta.coef_offset[d] picks per-dim slice)
  *   4: table  — concatenated int32 per-dim v5 tables (one buffer for all
  *              dims; meta.table_offset[d] picks per-dim slice). */
-layout(set = 0, binding = 0, std430) readonly buffer XBuffer { float x[]; };
+layout(set = 0, binding = 0, std430) readonly buffer XBuffer { uvec2 x[]; };
 layout(set = 0, binding = 3, std430) readonly buffer CoefsBuffer  { float coefs[];      };
 layout(set = 0, binding = 4, std430) readonly buffer TableBuffer  { int   table_data[]; };
 

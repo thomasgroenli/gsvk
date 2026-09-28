@@ -3,8 +3,10 @@
  *   out[i * stride + c] = in[indices[i] * stride + c]
  *
  * Gather-by-indices. Stride-agnostic: same shader serves x_encoded
- * (stride = ndim) and dual (stride = n_channels) bindings — host sets
- * meta.stride per call. `indices` is always sample_indices (sort
+ * (stride = 2 * ndim: two words per coordinate) and dual (stride =
+ * n_channels) bindings — host sets meta.stride per call. Rows move as
+ * uint words, so no value passes through a float load (an ENCODED
+ * interval is an integer). `indices` is always sample_indices (sort
  * permutation produced by the histogram pipeline).
  *
  * Thread layout: one thread per output ELEMENT (flat over n_samples ×
@@ -16,9 +18,9 @@
  *
  * Dispatch shape: ceil(n_samples * stride / LOCAL_SIZE_X) workgroups.
  *
- *   binding 0 SSBO : in_buf      (float in, n_samples × stride)
+ *   binding 0 SSBO : in_buf      (32-bit words in, n_samples × stride)
  *   binding 1 SSBO : indices     (int   in, n_samples)
- *   binding 2 SSBO : out_buf     (float out, n_samples × stride)
+ *   binding 2 SSBO : out_buf     (32-bit words out, n_samples × stride)
  *   binding 4 UBO  : encode meta (.n_samples, .stride)
  */
 #version 460
@@ -33,14 +35,14 @@ layout(set = 0, binding = 4, std430) uniform Meta {
     int   n_samples;
     int   B;
     int   n_channels;    /* unused here */
-    int   stride;        /* row width in floats (= ndim or = n_channels) */
+    int   stride;        /* row width in words (= 2 * ndim or = n_channels) */
     int   n_knots  [MAX_NDIM];
     int   kv_offset[MAX_NDIM];
 } meta;
 
-layout(set = 0, binding = 0, std430) readonly buffer InBuf   { float in_buf [];        };
+layout(set = 0, binding = 0, std430) readonly buffer InBuf   { uint  in_buf [];        };
 layout(set = 0, binding = 1, std430) readonly buffer Indices { int   indices[];        };
-layout(set = 0, binding = 2, std430)          buffer OutBuf  { float out_buf[];        };
+layout(set = 0, binding = 2, std430)          buffer OutBuf  { uint  out_buf[];        };
 
 void main() {
     uint stride = uint(meta.stride);

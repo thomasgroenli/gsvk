@@ -23,14 +23,15 @@ class Encode(unittest.TestCase):
     def check(self, kvs, x):
         axes = [gsvk.upload_axis(self.dev, kv) for kv in kvs]
         X = self.dev.tensor(x)
-        E = self.dev.zeros(x.shape)
+        E = self.dev.zeros(x.shape, gsvk.ENCODED)
         gsvk.encode(axes, X, E)
         got = E.numpy()
         want = ref.encode(kvs, x)
-        np.testing.assert_allclose(got, want, rtol=0, atol=2e-5)
-        ipart = np.floor(got)
+        np.testing.assert_array_equal(got['interval'], want['interval'])
+        np.testing.assert_allclose(got['frac'], want['frac'], rtol=0, atol=2e-5)
         for d, kv in enumerate(kvs):
-            self.assertTrue(((ipart[:, d] >= 0) & (ipart[:, d] < len(kv) - 1)).all())
+            i = got['interval'][:, d]
+            self.assertTrue(((i >= 0) & (i < len(kv) - 1)).all())
 
     def test_periodic_wrap(self):
         kv = np.array([0, 0.5, 1.25, 2, 3.5], np.float32)
@@ -52,6 +53,23 @@ class Encode(unittest.TestCase):
         x = np.array([[-1], [0.5], [2.5], [4]], np.float32)
         self.check([kv], x)
 
+    def test_fraction_at_large_index(self):
+        """Samples near 0 on [-1, 1] with 2^20 intervals land in intervals
+        near 2^19, where a float32 interval + frac keeps 4 bits of the
+        fraction; the encoded fraction matches float64 to float32 rounding."""
+        n = 1 << 20
+        kv = np.linspace(-1, 1, n + 1).astype(np.float32)
+        x = self.rng.uniform(-1e-3, 1e-3, (4000, 1)).astype(np.float32)
+        self.check([kv], x)
+        E = self.dev.zeros(x.shape, gsvk.ENCODED)
+        gsvk.encode([gsvk.upload_axis(self.dev, kv)], self.dev.tensor(x), E)
+        got = E.numpy()[:, 0]
+        k64, x64 = kv.astype(np.float64), x[:, 0].astype(np.float64)
+        i = np.searchsorted(k64, x64, side='right') - 1
+        np.testing.assert_array_equal(got['interval'], i)
+        np.testing.assert_allclose(got['frac'], (x64 - k64[i]) / (k64[i + 1] - k64[i]),
+                                   rtol=0, atol=1e-6)
+
 
 class Histogram(unittest.TestCase):
     def setUp(self):
@@ -67,7 +85,9 @@ class Histogram(unittest.TestCase):
         gsvk.histogram(axes, self.dev.tensor(x_encoded), si, bo)
         return si.numpy(), bo.numpy()
 
-    def check(self, kvs, x_encoded):
+    def check(self, kvs, x):
+        """``x`` in interval units, packed here."""
+        x_encoded = gsvk.pack_encoded(x)
         si, bo = self.run_histogram(kvs, x_encoded)
         keys = ref.bucket_keys(kvs, x_encoded)
         counts = np.bincount(keys, minlength=len(bo) - 1)
@@ -79,7 +99,7 @@ class Histogram(unittest.TestCase):
     def test_golden_1d(self):
         """apply_cases.c encode_and_sort: [3.5, 0.5, 2.5, 1.5] → [1, 3, 2, 0]."""
         kv = np.arange(5, dtype=np.float32)
-        si, bo = self.run_histogram([kv], np.array([[3.5], [0.5], [2.5], [1.5]], np.float32))
+        si, bo = self.run_histogram([kv], gsvk.pack_encoded([[3.5], [0.5], [2.5], [1.5]]))
         np.testing.assert_array_equal(bo, [0, 1, 2, 3, 4])
         np.testing.assert_array_equal(si, [1, 3, 2, 0])
 
@@ -91,14 +111,14 @@ class Histogram(unittest.TestCase):
         """B > SCAN_TILE exercises all three scan passes across workgroups."""
         kvs = [np.arange(n + 1, dtype=np.float32) for n in (40, 30, 11)]  # B = 13200
         x = np.stack([self.rng.uniform(0, len(kv) - 1, 30000) for kv in kvs], 1)
-        self.check(kvs, x.astype(np.float32))
+        self.check(kvs, x)
 
     def test_negative_coordinates_non_pow2(self):
         """floor(x) < 0 wraps into [0, n) (count and indices used GLSL `%`,
         undefined for negative operands)."""
         kvs = [np.arange(n + 1, dtype=np.float32) for n in (5, 13)]
         x = np.stack([self.rng.uniform(-3 * (len(kv) - 1), len(kv) - 1, 5000) for kv in kvs], 1)
-        self.check(kvs, x.astype(np.float32))
+        self.check(kvs, x)
 
     def test_nan_goes_to_bucket_zero(self):
         kv = np.arange(9, dtype=np.float32)
@@ -133,11 +153,11 @@ class Histogram(unittest.TestCase):
             if key not in tensors:
                 axes = [gsvk.upload_axis(self.dev, kv)]
                 B = gsvk.bucket_count(axes)
-                tensors[key] = (axes, self.dev.tensor(x.astype(np.float32)),
+                tensors[key] = (axes, self.dev.tensor(gsvk.pack_encoded(x)),
                                 self.dev.zeros((len(x),), np.int32), self.dev.zeros((B + 1,), np.int32))
             axes, xe, si, bo = tensors[key]
             gsvk.histogram(axes, xe, si, bo)
-            keys = ref.bucket_keys([kv], x.astype(np.float32))
+            keys = ref.bucket_keys([kv], gsvk.pack_encoded(x))
             np.testing.assert_array_equal(bo.numpy(), np.concatenate(
                 ([0], np.cumsum(np.bincount(keys, minlength=len(kv) - 1)))))
             self.assertTrue((np.diff(keys[si.numpy()]) >= 0).all())
@@ -146,12 +166,15 @@ class Histogram(unittest.TestCase):
         axes = [gsvk.upload_axis(self.dev, np.arange(5, dtype=np.float32))]
         si = self.dev.zeros((10,), np.int32)
         bo = self.dev.zeros((5,), np.int32)
-        gsvk.histogram(axes, self.dev.tensor(np.array([[3.5], [0.5]], np.float32)), si, bo)
+        gsvk.histogram(axes, self.dev.tensor(gsvk.pack_encoded([[3.5], [0.5]])), si, bo)
         np.testing.assert_array_equal(si.numpy()[:2], [1, 0])
 
     def test_validation(self):
         axes = [gsvk.upload_axis(self.dev, np.arange(5, dtype=np.float32))]
-        xe = self.dev.zeros((4, 1))
+        xe = self.dev.zeros((4, 1), gsvk.ENCODED)
+        with self.assertRaises(gsvk.InvalidError):   # float32: genspline's interval + frac
+            gsvk.histogram(axes, self.dev.zeros((4, 1)), self.dev.zeros((4,), np.int32),
+                           self.dev.zeros((5,), np.int32))
         with self.assertRaises(gsvk.ShapeError):
             gsvk.histogram(axes, xe, self.dev.zeros((4,), np.int32), self.dev.zeros((4,), np.int32))
         with self.assertRaises(gsvk.ShapeError):
@@ -224,12 +247,13 @@ class SortedApply(unittest.TestCase):
         axes = [gsvk.upload_axis(dev, np.arange(5, dtype=np.float32))]
         tpb = [gsvk.upload_basis(dev, tent_coefficients(4))]
         x = dev.tensor(np.array([[3.5], [0.5], [2.5], [1.5]], np.float32))
-        xe, xs = dev.zeros((4, 1)), dev.zeros((4, 1))
+        xe, xs = dev.zeros((4, 1), gsvk.ENCODED), dev.zeros((4, 1), gsvk.ENCODED)
         primal = dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         dual, dual_s = dev.zeros((4, 1)), dev.zeros((4, 1))
         si, bo = dev.zeros((4,), np.int32), dev.zeros((5,), np.int32)
         gsvk.encode(axes, x, xe)
-        np.testing.assert_allclose(xe.numpy()[:, 0], [3.5, 0.5, 2.5, 1.5], atol=1e-6)
+        np.testing.assert_allclose(gsvk.unpack_encoded(xe.numpy())[:, 0], [3.5, 0.5, 2.5, 1.5],
+                                   atol=1e-6)
         gsvk.histogram(axes, xe, si, bo)
         gsvk.permute(xe, xs, si)
         gsvk.apply(tpb, xs, primal, dual_s)
@@ -246,12 +270,12 @@ class SortedApply(unittest.TestCase):
         tpb = upload_tpb(dev, coefs, strides, tables)
         n = len(xw)
 
-        xe = dev.zeros(xw.shape)
+        xe = dev.zeros(xw.shape, gsvk.ENCODED)
         gsvk.encode(axes, dev.tensor(xw), xe)
         si = dev.zeros((n,), np.int32)
         bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
         gsvk.histogram(axes, xe, si, bo)
-        xs = dev.zeros(xw.shape)
+        xs = dev.zeros(xw.shape, gsvk.ENCODED)
         gsvk.permute(xe, xs, si)
         x_enc = xe.numpy()
 

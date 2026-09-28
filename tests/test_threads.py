@@ -23,7 +23,7 @@ THREADS = 10     # more than the 8 cached apply recordings: evictions interleave
 def _worker(dev, tpb, coefs, primal, primal_np, seed, iters, errors):
     rng = np.random.default_rng(seed)
     n = 1500 + 97 * seed
-    x_np = rng.uniform(0, 12, (n, 2)).astype(np.float32)
+    x_np = gsvk.pack_encoded(rng.uniform(0, 12, (n, 2)))
     d_np = rng.standard_normal((n, 3)).astype(np.float32)
     tables = [np.arange(4, dtype=np.int32)[None]] * 2
     want_f = ref.apply(coefs, [1, 1], tables, x_np, primal_np, np.zeros_like(d_np), False)
