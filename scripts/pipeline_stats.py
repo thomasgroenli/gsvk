@@ -49,7 +49,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
              dim0_cache=knobs.dim0_cache(ndim, 4, 1, tk, adjoint, mcc),
              cluster_add=1 if adjoint and n_channels <= 256 else 0, overwrite=0,
              coalesce_dual=knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg),
-             combo_split0=1, combo_split1=1, x_col_lo=xlo, x_col_hi=xhi)
+             combo_split0=1, combo_split1=1, x_col_lo=xlo, x_col_hi=xhi, nact=ndim)
     return tuple(v[f] for f in (_abi.ADJ_SPEC_FIELDS if adjoint else _abi.FWD_SPEC_FIELDS))
 
 

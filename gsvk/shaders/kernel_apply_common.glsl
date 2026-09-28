@@ -112,14 +112,19 @@ layout(constant_id = 16) const int SPEC_DEGP1_HI = 0;   /* see SPEC_DEGP1_LO */
  * in front of every x load cost small dispatches 6-14%. Default: identity. */
 layout(constant_id = 18) const int SPEC_X_COL_LO = 0x76543210;
 layout(constant_id = 19) const int SPEC_X_COL_HI = -19088744;   /* 0xFEDCBA98 */
+/* SPEC_NACT: dims 0 .. NACT-1 have order > 1 (the host sorts the dims by
+ * descending order); the rest have order 1, so the combo loop evaluates them
+ * once. 0 = every dim (default). */
+layout(constant_id = 20) const int SPEC_NACT = 0;
+const int NACT = (SPEC_NACT >= 1 && SPEC_NACT <= NDIM) ? SPEC_NACT : NDIM;
 /* DIM0_CACHE (NDIM >= 2): dim 0's factors depend only on the sample and
  * i0, not on the outer combo, so each lane evaluates its DIM0_CACHE =
  * order[0] / COMBO_SPLIT0 of them (weight and primal offset; the combo
  * split is forward-only, so the adjoint caches all order[0]) once per
  * sample into registers, and the inner combo loop, unrolled, reads them
- * instead of re-evaluating dim 0 on every outer iteration (4D, order 4:
- * 196 factor evaluations per sample instead of 448). 0 = evaluate dim 0
- * in the loop. At most DIM0_CACHE_MAX. */
+ * instead of re-evaluating dim 0 on every outer iteration (4D, order 4,
+ * with the stacked outer dims: 88 factor evaluations per sample instead of
+ * 340). 0 = evaluate dim 0 in the loop. At most DIM0_CACHE_MAX. */
 layout(constant_id = 17) const int DIM0_CACHE = 0;
 const int DIM0_CACHE_MAX = 16;
 const int I0_UNROLL = DIM0_CACHE > 0 ? DIM0_CACHE : 1;   /* inner-loop unroll */
@@ -284,6 +289,27 @@ void dim_factor(int d, int idx, int ix, float frac, int p_off_row, out float w, 
     int wrap = s - ((s >= pext_d) ? pext_d : 0) + ((s < 0) ? pext_d : 0);
     if (uint(wrap) >= uint(pext_d)) wrap = positive_modulo(s, pext_d);
     p = wrap * meta.pstride[d];
+}
+
+/* One level of the combo loop's stacked partial products: wpart[d] is the
+ * product of the factors of dims d .. NDIM-1 at their current indices, ppart
+ * the sum of their primal offsets. Re-evaluates dim d at idx on top of dim
+ * d + 1's partial product. Inlined; `d` is a compile-time constant at every
+ * call site. */
+void stack_dim(int d, int idx, inout float wpart[NDIM][TILE_K], inout int ppart[NDIM][TILE_K],
+               bool valid[TILE_K], int ix_int[TILE_K][NDIM], float ix_frac[TILE_K][NDIM],
+               int p_off_base[TILE_K][NDIM]) {
+    int up = min(d + 1, NDIM - 1);          /* dim d's parent; unused for the top dim */
+    [[unroll]] for (int k = 0; k < TILE_K; k++) {
+        float wu = (d + 1 < NDIM) ? wpart[up][k] : 1.0;
+        int   pu = (d + 1 < NDIM) ? ppart[up][k] : 0;
+        wpart[d][k] = wu; ppart[d][k] = pu;
+        if (!valid[k]) continue;
+        float w; int pd;
+        dim_factor(d, idx, ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
+        wpart[d][k] = w * wu;
+        ppart[d][k] = pd + pu;
+    }
 }
 
 /* Stage the coefficients in shared memory once per workgroup (USE_SMEM);

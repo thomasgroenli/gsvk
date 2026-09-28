@@ -16,12 +16,13 @@ INT32_MAX = 0x7FFFFFFF
 
 # Apply spec constants as (field, constant_id), in the order of the spec
 # tuple the host builds for each module. The ids are shared by the forward
-# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-19);
+# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-20);
 # 11 was IS_ADJOINT, retired when the directions became separate modules.
 _APPLY_COMMON_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
                       ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
                       ('stride', 8), ('degp1_lo', 9), ('identity_mask', 10),
-                      ('degp1_hi', 16), ('dim0_cache', 17), ('x_col_lo', 18), ('x_col_hi', 19))
+                      ('degp1_hi', 16), ('dim0_cache', 17), ('x_col_lo', 18), ('x_col_hi', 19),
+                      ('nact', 20))
 FWD_SPEC = _APPLY_COMMON_SPEC + (('overwrite', 12), ('coalesce_dual', 13),
                                  ('combo_split0', 14), ('combo_split1', 15))
 ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6),)

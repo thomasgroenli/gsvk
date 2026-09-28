@@ -116,7 +116,7 @@ SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K
              'overwrite': 'OVERWRITE', 'coalesce_dual': 'COALESCE_DUAL',
              'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
              'degp1_hi': 'SPEC_DEGP1_HI', 'dim0_cache': 'DIM0_CACHE',
-             'x_col_lo': 'SPEC_X_COL_LO', 'x_col_hi': 'SPEC_X_COL_HI'}
+             'x_col_lo': 'SPEC_X_COL_LO', 'x_col_hi': 'SPEC_X_COL_HI', 'nact': 'SPEC_NACT'}
 _OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
 
 

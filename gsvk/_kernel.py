@@ -532,6 +532,9 @@ class Kernel:
         # and read-only, so the mask cannot go stale) skip the table load.
         identity_mask = sum(1 << d for d, b in enumerate(ptpb) if b.table.identity)
         x_col_lo, x_col_hi = pack_x_col(perm)
+        # Spec id 20: dims with order > 1 come first after the sort; the
+        # combo loop evaluates the order-1 dims after them once.
+        nact = max(1, sum(1 for b in ptpb if b.coefficients.shape[1] > 1))
 
         coalesce = knobs.coalesce_dual(n_channels, ndim, adjoint, max_cached_ch,
                                        max_register_ch, self.dev.type == 'cpu')
@@ -544,7 +547,7 @@ class Kernel:
                  smem_floats=smem_floats, max_register_ch=max_register_ch,
                  table_period=spec_table_period, stride=spec_stride, degp1_lo=degp1_lo,
                  identity_mask=identity_mask, degp1_hi=degp1_hi, dim0_cache=dim0_cache,
-                 x_col_lo=x_col_lo, x_col_hi=x_col_hi)
+                 x_col_lo=x_col_lo, x_col_hi=x_col_hi, nact=nact)
         if adjoint:
             slot, v['cluster_add'] = self.adj_slot, cluster_add
             spec = tuple(v[f] for f in ADJ_SPEC_FIELDS)

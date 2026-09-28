@@ -348,6 +348,27 @@ class Randomized(unittest.TestCase):
         for f in forwards[1:]:
             np.testing.assert_array_equal(f, forwards[0])
 
+    def test_order_one_dims(self):
+        """Dims with order 1 sort last and are evaluated once, outside the
+        combo loop's odometer (spec id 20): some, all but one, and all dims."""
+        for extents, orders in (([5, 4, 3, 4], (4, 1, 1, 2)), ([4, 5, 3], (1, 1, 3)),
+                                ([3, 4, 5], (1, 1, 1))):
+            coefs, strides, tables, x, primal, dual = random_problem(
+                self.rng, extents, 4, 900, 3)
+            coefs = [c[:, :o] for c, o in zip(coefs, orders)]
+            tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
+            tpb, X = upload_tpb(self.dev, coefs, strides, tables), self.dev.tensor(x)
+            for adjoint in (False, True):
+                with self.subTest(orders=orders, adjoint=adjoint):
+                    if adjoint:
+                        out = self.dev.zeros(primal.shape)
+                        gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
+                    else:
+                        out = self.dev.zeros(dual.shape)
+                        gsvk.apply(tpb, X, self.dev.tensor(primal), out)
+                    want = expected(coefs, strides, tables, x, primal, dual, adjoint)
+                    self.assertLess(rel_err(out.numpy(), want), TOL)
+
     def test_mixed_degrees(self):
         """degp1 differing per dim: each dim's Horner unrolls on its own
         (spec ids 9 / 16), degp1 > 15 falls back to the loop, and dims 8+
