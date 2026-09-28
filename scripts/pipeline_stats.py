@@ -42,7 +42,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     mcc, reg = knobs.channel_tier(n_channels, ndim)
     lo, hi = _abi.pack_degp1([degp1] * ndim)
     xlo, xhi = _abi.pack_x_col(range(ndim))
-    tk = knobs.tile_k_value(ndim)
+    tk = knobs.tile_k_value(ndim, adjoint and n_channels <= 256 and grouped)
     v = dict(ndim=ndim, max_cached_ch=mcc, tile_k=tk,
              wg_size=wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), smem_floats=1,
              max_register_ch=reg, table_period=1, stride=1, degp1_lo=lo,

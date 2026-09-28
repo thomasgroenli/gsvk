@@ -24,13 +24,13 @@ exposes more per-thread instruction-level parallelism (independent
 dependency chains in the combo loop) but linearly grows per-thread live
 state (`acc[K][N_CHANNELS]` / `dv[K][N_CHANNELS]`), risking register spill.
 
-Default from `tile_k_value(ndim)`:
+Default from `tile_k_value(ndim, grouped_scatter)`:
 
-| ndim | TILE_K |
-|---|---|
-| 1 | 2 |
-| 2 | 2 |
-| ≥ 3 | 1 |
+| ndim | forward; adjoint without the grouped scatter | adjoint, grouped scatter |
+|---|---|---|
+| 1 | 2 | 2 |
+| 2 | 2 | 2 |
+| ≥ 3 | 1 | 2 |
 
 Override via `GS_VK_TUNED_TILE_K`.
 
@@ -50,6 +50,26 @@ binding constraint, not the regfile size. Desktop Ada (RTX 4090 / L40S)
 not measured; the existing K=1 default is the safe bet there too unless
 a sweep proves otherwise. Override via `GS_VK_TUNED_TILE_K=1|2|4|8` to
 re-sweep on new hardware.
+
+**The adjoint's grouped scatter (gsvk).** With CLUSTER_ADD on in the
+grouped module, a lane sums its TILE_K samples before each combo's shuffle
+tree (§1.11), so K=2 runs half the trees per sample. RTX A6000, 1e6 sorted
+samples, order 4, SG_FULL on, GPU minimum against K=1:
+
+| ndim | 1 ch | 4 ch | 8 ch | 16 ch | 32 ch |
+|---|---:|---:|---:|---:|---:|
+| 1 | −37% | −20% | −10% | −4% | −6% |
+| 2 | −20% | −16% | −24% | −26% | −25% |
+| 3 | −19% | −29% | −21% | −18% | −18% |
+| 4 | −19% | −20% | −19% | −13% | −13% |
+
+- K=3 is no better than K=2.
+- K=4 is 2.4–7.9× slower than K=1 from 2D up.
+- Without the grouped scatter (sparse cells, 3–10 samples per cell,
+  CLUSTER_ADD off), K=2 is −2% to +4% in 3D / 4D (slower in 9 of 10
+  cases), so those keep K=1.
+- 1D / 2D keep K=2 there too, although it costs 1–6% from 4 channels
+  (and gains 7–11% at 1 channel).
 
 ### 1.2 `WG_SIZE` — workgroup width
 
@@ -1168,8 +1188,8 @@ genspline wrapped here as if the axis were periodic: below kv_lo went to the las
 
 Both directions cost about the same amount per combo for every sample,
 with order^ndim combos. RTX A6000, `bench/bench_apply.py`, 1e6 sorted
-samples, order 4, 4 channels, before SG_FULL. GPU median ÷ combos, µs
-per combo per 1e6 samples:
+samples, order 4, 4 channels, before SG_FULL and the adjoint's TILE_K 2.
+GPU median ÷ combos, µs per combo per 1e6 samples:
 
 | | 1D | 2D | 3D | 4D |
 |---|---:|---:|---:|---:|
@@ -1197,6 +1217,11 @@ recipe) shows the difference:
   registers, but the adjoint must sum across lanes for every combo.
   About 28 more were the convergence masks of the per-channel fallback,
   which SG_FULL removes (§1.11).
+
+With SG_FULL and TILE_K 2 for the grouped scatter (§1.1), RTX A6000, same
+setup, GPU minimum, the adjoint gains −12% (1D), −27% (2D), −46% (3D) and
+−47% (4D). adj / fwd at 4D goes from 3.4 to 1.8. The rest of the gap is
+the tree.
 
 ## 3. Driver / SPIR-V quirks
 
@@ -1344,7 +1369,7 @@ code changes.
 
 | Env var | Default | Range | Effect |
 |---|---|---|---|
-| `GS_VK_TUNED_TILE_K` | from `tile_k_value(ndim)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
+| `GS_VK_TUNED_TILE_K` | from `tile_k_value(ndim, grouped_scatter)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
 | `GS_VK_TUNED_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
 | `GS_VK_TUNED_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
 | `GS_VK_TUNED_MAX_WGS` | 65535 | ≥ 1 | Cap on dispatched WG count (grid-stride loop handles overflow) |

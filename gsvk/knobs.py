@@ -96,12 +96,19 @@ def _tile_k_env() -> int | None:
     return None if v is None else _clamp(v, 1, 16)
 
 
-def tile_k_value(ndim: int) -> int:
-    """TILE_K spec const: samples per apply thread. §1.1."""
+def tile_k_value(ndim: int, grouped_scatter: bool = False) -> int:
+    """TILE_K spec const: samples per apply thread. §1.1.
+
+    grouped_scatter: the adjoint's grouped CLUSTER_ADD scatter, which sums a
+    lane's TILE_K samples before each combo's shuffle tree, so K=2 halves the
+    trees per sample. RTX A6000, 1e6 sorted samples, order 4, 1-32 channels:
+    3D -18..-29% and 4D -13..-20% against K=1; K=3 is no better and K=4
+    collapses from 2D up. Without it the adjoint keeps the forward's rule
+    (sparse cells, CLUSTER_ADD off: K=2 costs up to 4% in 3D / 4D)."""
     env = _tile_k_env()
     if env is not None:
         return env
-    return 1 if ndim >= 3 else 2
+    return 2 if grouped_scatter or ndim < 3 else 1
 
 
 @cache

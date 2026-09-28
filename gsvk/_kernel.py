@@ -508,7 +508,6 @@ class Kernel:
             num_combos *= order
         meta[2] = num_combos
 
-        tile_k = knobs.tile_k_value(ndim)
         smem_floats = knobs.smem_floats_for_call(0, lay.coef_floats, self.max_smem_floats_per_wg)
         max_cached_ch, max_register_ch = knobs.channel_tier(n_channels, ndim,
                                                             self.dev.type == 'cpu')
@@ -520,6 +519,7 @@ class Kernel:
                            if adjoint else 0)
         if not (adjoint and self.cluster_add_ok):
             cluster_add = 0
+        tile_k = knobs.tile_k_value(ndim, bool(cluster_add) and self.group_reduce)
         # v5-addressing fold (spec ids 7, 8): bake a table_period / stride
         # shared by every dim; 0 / INT32_MAX select the general UBO path.
         periods = {b.table.shape[0] for b in tpb}
