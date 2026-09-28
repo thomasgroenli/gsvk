@@ -77,47 +77,48 @@ def apply(coefficients, strides, tables, x_encoded, primal, dual, adjoint=False)
     return primal if adjoint else dual
 
 
-def _locate(base, x):
-    """Interval index and fraction of each ``x`` in knot vector ``base``."""
-    n_int = len(base) - 1
-    n = np.clip(np.searchsorted(base, x, side='right') - 1, 0, n_int - 1)
-    lo, hi = base[n], base[n + 1]
-    width = (hi - lo).astype(_f32)
+def _locate(base, w):
+    """Interval index and fraction of each ``w`` in [base[0], base[-1]):
+    the width is positive; a ghost interval (an infinite knot) has fraction 0."""
+    n = np.clip(np.searchsorted(base, w, side='right') - 1, 0, len(base) - 2)
+    lo = base[n]
+    width = (base[n + 1] - lo).astype(_f32)
     with np.errstate(invalid='ignore', divide='ignore'):
-        f = ((x - lo) / width).astype(_f32)
-    f[(width == 0) | np.isnan(f)] = 0
+        f = np.where(np.isinf(width), _f32(0), (w - lo) / width).astype(_f32)
     return n, f
 
 
 def encode(kvs, x_world):
     """``gs_encode_host``: world coords → (interval, frac) per dim, as
-    :data:`gsvk.ENCODED`."""
+    :data:`gsvk.ENCODED`, the fraction in [0, 1]. NaN, and an infinite
+    coordinate on a periodic axis, get a NaN fraction (apply skips it)."""
     x = np.asarray(x_world, _f32)
     out = np.empty(x.shape, ENCODED)
     for d, kv in enumerate(kvs):
         base = np.asarray(kv, _f32)
-        n_int = len(base) - 1
         xs = x[:, d]
-        a = base[0]
-        ext = _f32(base[-1] - a)
-        if np.isfinite(ext):
-            xx = xs.copy()
-            below = xx < a
-            n_periods = np.ceil((a - xx[below]) / ext).astype(_f32)
-            xx[below] = xx[below] + n_periods * ext
-            diff = (xx - a).astype(_f32)
-            q = np.floor(diff / ext).astype(_f32)
-            r = (diff - q * ext).astype(_f32)
-            w = (r + a).astype(_f32)
-            w[~((w >= a) & (w < base[-1]))] = a      # rounded out of the period (or NaN)
-            inside = (xs >= a) & (xs < base[-1])     # located as given: no round trip via a
-            w[inside] = xs[inside]
+        lo, hi = base[0], base[-1]
+        period = _f32(hi - lo)
+        skip = np.isnan(xs)
+        if np.isfinite(period):
+            # Take whole periods off until w is in [lo, hi); none inside.
+            w = xs.copy()
+            out_ = ~((xs >= lo) & (xs < hi)) & ~skip
+            with np.errstate(invalid='ignore'):
+                k = np.floor((xs[out_] - lo) / period)
+                # xs - k * period rounded once, as the shader's fma
+                w[out_] = (xs[out_].astype(np.float64)
+                           - k.astype(np.float64) * np.float64(period)).astype(_f32)
+            skip |= np.isnan(w)                       # xs = +-inf
+            w[skip] = lo
+            w[~((w >= lo) & (w < hi))] = lo           # within rounding of the seam
             n, f = _locate(base, w)
         else:
-            n, f = _locate(base, xs)
-            below, above = xs < base[0], xs >= base[-1]
-            n[below], f[below] = n_int - 1, 0
+            n, f = _locate(base, np.clip(xs, lo, np.nextafter(hi, lo)))
+            below, above = xs < lo, xs >= hi          # as KnotVector.encode
+            n[below], f[below] = len(base) - 2, 0
             n[above], f[above] = 0, 0
+        n[skip], f[skip] = 0, np.nan
         out['interval'][:, d], out['frac'][:, d] = n, f
     return out
 

@@ -1,9 +1,9 @@
 /* gs_kernel_vulkan_tuned — encode compute shader.
  *
- * Per-sample x_world → x_encoded transform. Each entry encodes via
- * KnotVector.encode (binary search on kv, periodic wrap, interval index
- * in [0, n_intervals_d) and the fraction across it). No histogram, no
- * sort — the output preserves caller's sample order.
+ * Per-sample x_world → x_encoded transform, KnotVector.encode's mapping
+ * (periodic wrap, binary search on kv): the interval index in
+ * [0, n_intervals_d) and the fraction across it, in [0, 1]. No histogram,
+ * no sort — the output preserves caller's sample order.
  *
  * x_encoded is gsvk.ENCODED: per (sample, dim) a uvec2, .x the fraction's
  * float bits and .y the interval, so the fraction keeps float32 precision
@@ -63,43 +63,41 @@ int bisect_locate_idx(int kv_off, int n_knots, float xv) {
 /* One encoded coordinate: the fraction's bits, then the interval. */
 uvec2 encoded(int n, float f) { return uvec2(floatBitsToUint(f), uint(n)); }
 
-uvec2 locate_one(int kv_off, int n_knots, float xv) {
-    int   n     = bisect_locate_idx(kv_off, n_knots, xv);
+/* Interval n and fraction of w, given kv_lo <= w < kv_hi: the bisection
+ * then has kv[n] <= w < kv[n+1], so the width is positive and the fraction
+ * in [0, 1] (1 only by rounding). A ghost interval (an infinite knot) has
+ * fraction 0. */
+uvec2 locate_one(int kv_off, int n_knots, float w) {
+    int   n     = bisect_locate_idx(kv_off, n_knots, w);
     float lo    = kv[kv_off + n];
-    float hi    = kv[kv_off + n + 1];
-    float width = hi - lo;
-    if (width == 0.0) return encoded(n, 0.0);
-    float f = (xv - lo) / width;
-    if (isnan(f))     return encoded(n, 0.0);
-    return encoded(n, f);
+    float width = kv[kv_off + n + 1] - lo;
+    return encoded(n, isinf(width) ? 0.0 : (w - lo) / width);
 }
 
-/* Mirrors KnotVector.encode. The interval lies in [0, n_intervals) and
- * the fraction in [0, 1]: apply evaluates the fraction as given. */
+/* World coordinate -> (interval, fraction), as KnotVector.encode maps it.
+ * NaN, and an infinite coordinate on a periodic axis, have no position:
+ * NaN fraction, which apply skips. */
 uvec2 encode_one(int kv_off, int n_knots, float xv) {
-    float kv_lo = kv[kv_off];
-    float kv_hi = kv[kv_off + n_knots - 1];
-    float ext   = kv_hi - kv_lo;
-    int   n_int = n_knots - 1;
-    if (!isinf(ext)) {
-        /* Periodic. A sample inside the period is located as given: taking
-         * kv_lo off and adding it back would round it to ulp(kv_lo). */
-        if (xv >= kv_lo && xv < kv_hi) return locate_one(kv_off, n_knots, xv);
-        float xx = xv;
-        if (xx < kv_lo) {
-            float n_periods = ceil((kv_lo - xx) / ext);
-            xx = xx + n_periods * ext;
+    float kv_lo  = kv[kv_off];
+    float kv_hi  = kv[kv_off + n_knots - 1];
+    float period = kv_hi - kv_lo;
+    if (isnan(xv)) return encoded(0, xv);
+    if (!isinf(period)) {
+        /* Periodic: take whole periods off until w is in [kv_lo, kv_hi).
+         * Inside, that is none and x is located as given. */
+        precise float w = xv;
+        if (!(w >= kv_lo && w < kv_hi)) {
+            float k = floor((xv - kv_lo) / period);
+            w = fma(-k, period, xv);            /* xv - k * period, one rounding */
+            if (isnan(w)) return encoded(0, w); /* xv = +-inf */
+            /* Still outside only when xv is within rounding of the seam,
+             * where kv_hi and kv_lo are the same point. */
+            if (!(w >= kv_lo && w < kv_hi)) w = kv_lo;
         }
-        float diff = xx - kv_lo;
-        float q_f  = floor(diff / ext);
-        float r    = diff - q_f * ext;
-        float w    = r + kv_lo;
-        /* Rounding can leave w just outside the period, where the fraction
-         * would leave [0, 1]; kv_hi is kv_lo one period on. NaN lands here. */
-        if (!(w >= kv_lo && w < kv_hi)) w = kv_lo;
         return locate_one(kv_off, n_knots, w);
     }
-    if (xv <  kv_lo) return encoded(n_int - 1, 0.0);
+    /* An infinite end knot: out of range as KnotVector.encode has it. */
+    if (xv <  kv_lo) return encoded(n_knots - 2, 0.0);
     if (xv >= kv_hi) return encoded(0, 0.0);
     return locate_one(kv_off, n_knots, xv);
 }

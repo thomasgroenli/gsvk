@@ -1107,7 +1107,12 @@ A sample within an ulp of an interval's right end also rounds into the next inte
 
 On a domain anchored at 0, a float32 world coordinate already has the float32 `i + f` quantization (the two round at the same magnitude), so encoding it is lossless either way. The pair keeps precision that the input has: host-side float64 coordinates, or world coordinates better resolved than their interval index (a domain centred on 0). A float64 `x_world` for `encode` would extend that to the GPU encode path (§7).
 
-**Encode's periodic wrap.** For a finite knot vector, encode located every sample at `(x − kv_lo) + kv_lo`, which rounds an in-range sample to ulp(kv_lo): for knots on [−1, 1] that is the float32 `i + f` loss again. In-range samples are now located as given. Wrapped samples that round just outside the period are clamped into it, so the fraction stays in [0, 1]. Apply no longer renormalizes the fraction, so encode has to guarantee that range.
+**Encode on a periodic axis.** A knot vector with finite ends is periodic, with period P = kv_hi − kv_lo. Encode takes whole periods off x until it lies in [kv_lo, kv_hi), then finds its interval and fraction:
+- *x inside the period:* nothing is taken off; x is located as given. genspline computed `(x − kv_lo) + kv_lo` for every sample, which in float32 is not x. With knots on [−1, 1], x = 0.001 came back rounded to ulp(1) = 1.2e-7, 1/16 of an interval at 2^20 intervals.
+- *x outside:* w = x − k·P, with k = floor((x − kv_lo) / P) and one rounding (fma). w is only as precise as x.
+- *w just outside [kv_lo, kv_hi):* possible only when x is within rounding of a seam, and there kv_hi and kv_lo are the same point, so w = kv_lo.
+
+The fraction is therefore always in [0, 1], which apply needs: it takes the fraction as given, where genspline's `floor` quietly moved an out-of-range fraction into the neighbouring interval. NaN, and ±∞ on a periodic axis, have no position: they encode to a NaN fraction, which apply skips (genspline put them at interval 0, fraction 0).
 
 **What it costs: bytes.** x doubles, 4 → 8 bytes per dim. RTX 3090, 1e6 sorted samples, GPU median, ENCODED / float32, interleaved in one process (two runs agree within 1%):
 

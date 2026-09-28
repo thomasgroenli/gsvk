@@ -41,7 +41,8 @@ fraction has full float32 precision at any interval index (genspline's C
 ABI stores one float32 `interval + frac`, which keeps 24 − log2(interval)
 bits of the fraction). `gsvk.pack_encoded(x)` splits `interval + frac`
 coordinates, in float64 if you have them; `gsvk.unpack_encoded` joins them.
-A NaN fraction marks a sample for `apply` to skip.
+A NaN fraction marks a sample for `apply` to skip; `encode` gives one to
+NaN world coordinates.
 
 `apply` **accumulates** into its output, like every genspline kernel.
 Pass `accumulate=False` for a plain evaluation: the output is overwritten,

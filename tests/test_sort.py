@@ -20,18 +20,21 @@ class Encode(unittest.TestCase):
         self.dev = device_under_test()
         self.rng = np.random.default_rng(3)
 
-    def check(self, kvs, x):
-        axes = [gsvk.upload_axis(self.dev, kv) for kv in kvs]
-        X = self.dev.tensor(x)
+    def encode(self, kvs, x):
         E = self.dev.zeros(x.shape, gsvk.ENCODED)
-        gsvk.encode(axes, X, E)
+        gsvk.encode([gsvk.upload_axis(self.dev, kv) for kv in kvs], self.dev.tensor(x), E)
         got = E.numpy()
+        for d, kv in enumerate(kvs):   # what apply relies on: in range, or a NaN fraction
+            i, f = got['interval'][:, d], got['frac'][:, d]
+            self.assertTrue(((i >= 0) & (i < len(kv) - 1)).all())
+            self.assertTrue((np.isnan(f) | ((f >= 0) & (f <= 1))).all())
+        return got
+
+    def check(self, kvs, x):
+        got = self.encode(kvs, x)
         want = ref.encode(kvs, x)
         np.testing.assert_array_equal(got['interval'], want['interval'])
         np.testing.assert_allclose(got['frac'], want['frac'], rtol=0, atol=2e-5)
-        for d, kv in enumerate(kvs):
-            i = got['interval'][:, d]
-            self.assertTrue(((i >= 0) & (i < len(kv) - 1)).all())
 
     def test_periodic_wrap(self):
         kv = np.array([0, 0.5, 1.25, 2, 3.5], np.float32)
@@ -52,6 +55,47 @@ class Encode(unittest.TestCase):
         kv = np.array([0, 1, 2, 3, np.inf], np.float32)
         x = np.array([[-1], [0.5], [2.5], [4]], np.float32)
         self.check([kv], x)
+
+    def test_nan_and_inf_are_skipped(self):
+        """NaN has no position, nor has +-inf on a periodic axis: NaN fraction.
+        On an axis with an infinite end knot, +-inf is an ordinary position."""
+        x = np.array([[np.nan], [np.inf], [-np.inf], [0.3]], np.float32)
+        periodic = np.array([0, 0.5, 1.25, 2, 3.5], np.float32)
+        got = self.encode([periodic], x)[:, 0]
+        np.testing.assert_array_equal(np.isnan(got['frac']), [True, True, True, False])
+        self.check([periodic], x)
+        ghosts = np.array([-np.inf, 0, 1, np.inf], np.float32)
+        got = self.encode([ghosts], x)[:, 0]
+        np.testing.assert_array_equal(np.isnan(got['frac']), [True, False, False, False])
+        self.check([ghosts], x)
+
+    def test_wrap_lands_in_the_period(self):
+        """Samples a few ulps either side of every seam, up to 1000 periods
+        out: the fraction in [0, 1] and the position that of x modulo the
+        period, to x's own precision."""
+        kv = np.array([0, 0.5, 1.25, 2, 3.5], np.float32) - np.float32(0.75)
+        lo, P = np.float64(kv[0]), np.float64(kv[-1] - kv[0])
+        seams = (kv[0] + np.arange(-1000, 1001) * P).astype(np.float32)
+        x = np.concatenate([seams, np.nextafter(seams, np.float32(-np.inf)),
+                            np.nextafter(seams, np.float32(np.inf)),
+                            np.nextafter(np.nextafter(seams, np.float32(np.inf)),
+                                         np.float32(np.inf))])[:, None]
+        got = self.encode([kv], x)[:, 0]
+        k64 = kv.astype(np.float64)
+        pos = k64[got['interval']] + got['frac'] * np.diff(k64)[got['interval']]
+        want = lo + np.mod(x[:, 0].astype(np.float64) - lo, P)
+        err = np.abs(pos - want)
+        err = np.minimum(err, P - err)                  # periodic distance
+        tol = 2 * np.spacing(np.abs(x[:, 0])).astype(np.float64) + np.spacing(np.float32(P))
+        self.assertTrue((err <= tol).all(), err.max())
+
+    def test_whole_period_shifts(self):
+        """x and x + j * period (both exact in float32) encode identically."""
+        kv = np.array([0, 0.5, 1.25, 2, 3.5, 4], np.float32)      # period 4
+        base = np.array([0, 77, 128, 435, 512, 1021], np.float32) / 256   # exact up to +-2^15
+        x = (base[None, :] + 4 * np.arange(-50, 51)[:, None]).astype(np.float32).reshape(-1, 1)
+        got = self.encode([kv], x)[:, 0].reshape(101, len(base))
+        self.assertTrue((got == got[50]).all())
 
     def test_fraction_at_large_index(self):
         """Samples near 0 on [-1, 1] with 2^20 intervals land in intervals
