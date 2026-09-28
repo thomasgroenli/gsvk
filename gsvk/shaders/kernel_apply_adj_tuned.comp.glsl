@@ -433,31 +433,33 @@ void main() {
             }
         }
 
-        /* Two-level combo loop: dims >= 1 change only once per
-         * order[0] combos, so their factors are evaluated in the outer
-         * loop and only dim 0 per inner iteration (4D, order 4: 448
-         * factor evaluations per sample instead of 1024). NDIM == 1
-         * folds the outer loop to a single pass. The forward's four
-         * levels are not used here: extra loop levels cost the 1D
-         * adjoint, and other shapes tripped the NVIDIA grouped-scatter
-         * fault (TUNING §1.11, §2.5). */
+        /* Combo loop: an odometer over dims 1 .. NACT-1 around dim 0, as in
+         * the forward: each dim is re-evaluated once per change of its index
+         * (stack_dim), and the order-1 dims from NACT up once per sample.
+         * Every lane steps the same combos, so the loop control around the
+         * scatter's subgroup operations is subgroup-uniform. */
         int n_outer = (NDIM == 1) ? 1
                     : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
         int idx_d[NDIM];
         [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
+        float wpart[NDIM][TILE_K];
+        int   ppart[NDIM][TILE_K];
+        [[unroll]] for (int d = NDIM - 1; d >= NACT; d--)
+            stack_dim(d, 0, wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+        int top = NACT - 1;                /* the first step evaluates dims 1 .. NACT-1 */
 
         [[loop]] for (int o = 0; o < n_outer; o++) {
+          if (top > 1) {                   /* dim 1 wrapped: the dims above it changed too */
+              [[unroll]] for (int d = NACT - 1; d >= 2; d--)
+                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+          }
+          if (NACT > 1)
+              stack_dim(1, idx_d[min(1, NDIM - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
           float wrest[TILE_K];
           int   prest[TILE_K];
           [[unroll]] for (int k = 0; k < TILE_K; k++) {
-              wrest[k] = 1.0; prest[k] = 0;
-              if (!valid[k]) continue;
-              [[unroll]] for (int d = 1; d < NDIM; d++) {
-                  float w; int pd;
-                  dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
-                  wrest[k] *= w;
-                  prest[k] += pd;
-              }
+              wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
+              prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
           }
           [[loop]] for (int i0b = 0; i0b < meta.order[0]; i0b += I0_UNROLL)   /* see forward */
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
@@ -502,7 +504,8 @@ void main() {
             }
 
           }
-          [[unroll]] for (int d = 1; d < NDIM; d++) {
+          [[unroll]] for (int d = 1; d < NACT; d++) {
+              top = d;
               idx_d[d]++;
               if (idx_d[d] < meta.order[d]) break;
               idx_d[d] = 0;
@@ -531,31 +534,33 @@ void main() {
             }
         }
 
-        /* Two-level combo loop: dims >= 1 change only once per
-         * order[0] combos, so their factors are evaluated in the outer
-         * loop and only dim 0 per inner iteration (4D, order 4: 448
-         * factor evaluations per sample instead of 1024). NDIM == 1
-         * folds the outer loop to a single pass. The forward's four
-         * levels are not used here: extra loop levels cost the 1D
-         * adjoint, and other shapes tripped the NVIDIA grouped-scatter
-         * fault (TUNING §1.11, §2.5). */
+        /* Combo loop: an odometer over dims 1 .. NACT-1 around dim 0, as in
+         * the forward: each dim is re-evaluated once per change of its index
+         * (stack_dim), and the order-1 dims from NACT up once per sample.
+         * Every lane steps the same combos, so the loop control around the
+         * scatter's subgroup operations is subgroup-uniform. */
         int n_outer = (NDIM == 1) ? 1
                     : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
         int idx_d[NDIM];
         [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
+        float wpart[NDIM][TILE_K];
+        int   ppart[NDIM][TILE_K];
+        [[unroll]] for (int d = NDIM - 1; d >= NACT; d--)
+            stack_dim(d, 0, wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+        int top = NACT - 1;                /* the first step evaluates dims 1 .. NACT-1 */
 
         [[loop]] for (int o = 0; o < n_outer; o++) {
+          if (top > 1) {                   /* dim 1 wrapped: the dims above it changed too */
+              [[unroll]] for (int d = NACT - 1; d >= 2; d--)
+                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+          }
+          if (NACT > 1)
+              stack_dim(1, idx_d[min(1, NDIM - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
           float wrest[TILE_K];
           int   prest[TILE_K];
           [[unroll]] for (int k = 0; k < TILE_K; k++) {
-              wrest[k] = 1.0; prest[k] = 0;
-              if (!valid[k]) continue;
-              [[unroll]] for (int d = 1; d < NDIM; d++) {
-                  float w; int pd;
-                  dim_factor(d, idx_d[d], ix_int[k][d], ix_frac[k][d], p_off_base[k][d], w, pd);
-                  wrest[k] *= w;
-                  prest[k] += pd;
-              }
+              wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
+              prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
           }
           [[loop]] for (int i0b = 0; i0b < meta.order[0]; i0b += I0_UNROLL)   /* see forward */
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
@@ -600,7 +605,8 @@ void main() {
             }
 
           }
-          [[unroll]] for (int d = 1; d < NDIM; d++) {
+          [[unroll]] for (int d = 1; d < NACT; d++) {
+              top = d;
               idx_d[d]++;
               if (idx_d[d] < meta.order[d]) break;
               idx_d[d] = 0;

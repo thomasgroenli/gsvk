@@ -936,7 +936,7 @@ to answer is: *do merged vs split pipelines differ in regs/thread?* If
 they're equal → compiler already optimizes; if split is smaller and still
 no wall-clock win → bottleneck isn't occupancy.
 
-### 2.5 Combo-loop factor hoisting: dim-0 cache — gsvk
+### 2.5 Combo-loop factor hoisting: dim-0 cache and stacked partial products — gsvk
 
 #### Dim-0 factor cache (`DIM0_CACHE`, spec constant 17)
 
@@ -971,10 +971,42 @@ RTX 3090, 1e6 sorted samples, order 4. GPU min, new / old, interleaved in one pr
 - **Registers.** Forward variants grow by up to 12 registers without spilling.
 - **Limit.** The host caps the cache at `DIM0_CACHE_MAX` (16) entries across the TILE_K samples.
 
+#### Dims ≥ 1: stacked partial products
+
+Both directions run one odometer over dims 1 .. NACT−1 around dim 0 (the dim-0 cache or the inner loop).
+
+**How it works.**
+- `wpart[d]` holds the product of the factors of dims d .. NDIM−1 at their current indices; `ppart[d]` holds the sum of their primal offsets.
+- A step changes dims 1 .. `top`. Only those are re-evaluated, from the highest down, each on top of its unchanged parent (`stack_dim`). So each dim is evaluated once per change of its index, for any NDIM.
+- Dim 1 changes on every step, and the dims above it only when it wraps. The loop tests `top > 1` once per step instead of once per dim.
+- The dims from NACT up have order 1 (spec constant 20, `SPEC_NACT`). They sort last (§2.6), and are evaluated once per sample, outside the odometer.
+- The loop control is uniform across a subgroup: every lane steps the same combos, and the adjoint has no combo split.
+
+**Evaluations per sample.** With the dim-0 cache, o₀ + Σ_{d≥1} Π_{e≥d} oₑ (4D order 4: 88; the two-level loop 196, the four-level one 88).
+- **Keep the cache.** Dim 0 changes on every combo, so without it the count is 340.
+- **Keep the sort.** A brute force over 3,004 random order sets found the descending sort optimal, with and without the cache.
+- **Why not cache every dim.** One evaluation per factor (Σ oᵈ, 16) would mean caching every dim's factors under runtime indices, which puts them in local memory.
+
+**Measured.** RTX 3090, sorted samples, GPU min, stacked / two-level (and / four-level for the forward):
+
+| | fwd 1e6, 4 ch | / four-level | fwd 1e6, 32 ch | fwd 4096 samples | adj 1e6, 4 ch | adj 1e6, 32 ch | adj 4096 samples |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1D / 2D | 0.99–1.01 | 0.99–1.00 | 1.00 | 0.98–1.01 | 1.00 | 1.00 | 1.00 |
+| 3D order 4 / 3 | 0.91 / 0.95 | 1.06 / 1.04 | 0.98 | 1.04 / 1.00 | 0.99 / 0.99 | 1.01 / 0.99 | 1.00 / 0.99 |
+| 4D order 4 / 2 | 0.76 / 0.90 | 0.98 / 1.00 | 0.92 / 0.99 | 0.96 / 1.01 | 0.93 / 0.96 | 0.99 / 1.02 | 1.00 / 1.01 |
+| 5D order 4 | 0.68 | 1.00 | 0.87 | 0.87 | 0.89 | 0.99 | 1.00 |
+| 6D [4,4,4,1,1,1] | 0.83 | 1.01 | 0.99 | 0.99 | 0.99 | 1.01 | 0.98 |
+| 6D order 2 | 0.79 | 1.01 | 0.99 | 1.12 | 1.00 | 1.00 | 1.01 |
+
+**Remaining costs.**
+- **Against four levels.** Close to them everywhere, except 3D at 4 channels (+4–6%) and small n (up to +7%).
+- **Against two levels.** Low orders at small n lose, up to +12% at 6D order 2: the inner loop is short there, so the bookkeeping shows.
+- **Before the fast path and NACT,** the loop was 14% behind four levels on [4,4,4,1,1,1].
+- **Registers.** 3D–6D adjoint variants grow by 8–16 registers. 6D at 4 ch and 4D at 32 ch spill 32 bytes, with no measurable cost.
+
 #### Outer dims: multi-level loops (tried, removed)
 
-Both directions use the two-level loop: dims ≥ 1 are evaluated once per
-outer step, dim 0 from the cache.
+Before the stacked partial products, both directions used the two-level loop: dims ≥ 1 evaluated once per outer step, dim 0 from the cache.
 
 **What was tried.**
 - The forward shipped for a while with a four-level loop: dims ≥ 3 (an odometer), then dim 2, then dim 1, each level evaluating its factor once per step.
@@ -1006,7 +1038,7 @@ At small n it gained 0–11%, except 4D order 2 at +3%.
 - **Scope.** The gain was confined to the 3D / 4D forward at low channel counts.
 - **Readability.** It was the hardest code in the shader, and it was duplicated in the prologue and the epilogue.
 - **Position dependence.** Its saving depended on which dims had the high orders. Orders [4,4,4,1,1,1] took 27 factor evaluations per sample, and the same problem as [1,1,1,4,4,4] took 321.
-- **What replaces it.** The host now sorts the dims instead (§2.6), which makes the dim-0 cache position-independent.
+- **What replaces it.** The stacked partial products above, one loop for any NDIM, and the host's dim sort (§2.6).
 
 **Adjoint forms tried**, gaining 3–11% in 3D / 4D at 4 channels:
 - **Four levels:** cost the 1D adjoint 2.6–4.1%.
