@@ -6,6 +6,8 @@ class matching the status code they would have returned.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .basis import bucket_count
@@ -15,6 +17,10 @@ from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
 
 #: NTM_MAX_NDIM — sizes the per-dim arrays in the shader meta UBOs.
 MAX_NDIM = 16
+
+#: Bound on Π order, apply's combos per sample: an int32 in the apply meta
+#: UBO (num_combos) and the combo loop's trip count.
+_I32_MAX = 2 ** 31 - 1
 
 _F32 = np.dtype(np.float32)
 _I32 = np.dtype(np.int32)
@@ -107,6 +113,9 @@ def validate_tpb(tpb):
         _on(c, device, f'tpb[{d}].coefficients')
     _fits_total([b.coefficients for b in tpb], device, 'tpb[*].coefficients')
     _fits_total([b.table for b in tpb], device, 'tpb[*].table')
+    combos = math.prod(b.coefficients.shape[1] for b in tpb)
+    if combos > _I32_MAX:
+        raise InvalidError(f'tpb: Π(order) = {combos} combos per sample > INT32_MAX')
     return device
 
 
@@ -238,6 +247,7 @@ def _apply_fast(tpb, x, p, du):
         return None
     dev = None
     coef_bytes = table_bytes = 0
+    combos = 1
     for b in tpb:
         c, tb = b.coefficients, b.table
         if type(c) is not _T or type(tb) is not _T:
@@ -252,6 +262,7 @@ def _apply_fast(tpb, x, p, du):
             return None
         coef_bytes += c.nbytes
         table_bytes += tb.nbytes
+        combos *= cs[1]
     if type(x) is not _T or type(p) is not _T or type(du) is not _T:
         return None
     xs, ps, ds = x.shape, p.shape, du.shape
@@ -262,7 +273,7 @@ def _apply_fast(tpb, x, p, du):
             and x.dtype is _ENC and p.dtype is _F32 and du.dtype is _F32
             and x._finalizer.alive and p._finalizer.alive and du._finalizer.alive
             and x.nbytes <= lim and p.nbytes <= lim and du.nbytes <= lim
-            and coef_bytes <= lim and table_bytes <= lim):
+            and coef_bytes <= lim and table_bytes <= lim and combos <= _I32_MAX):
         return dev
     return None
 

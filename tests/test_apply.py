@@ -131,6 +131,7 @@ class Validation(unittest.TestCase):
             'second basis': ([b, mismatched], dev.zeros((4, 2), enc), dev.zeros((4, 4, 1)),
                              self.d),
             'not a tensor': ([b], np.zeros((4, 1), np.float32), self.p, self.d),
+            'combos': self.orders_call([4] * 15 + [2]),
         }
         for name, args in bad.items():
             with self.subTest(name):
@@ -189,6 +190,22 @@ class Validation(unittest.TestCase):
         tpb = [self.b] * (gsvk.MAX_NDIM + 1)
         with self.assertRaises(gsvk.NdimError):
             gsvk.apply(tpb, self.x, self.p, self.d)
+
+    def orders_call(self, orders):
+        """Apply arguments with one basis per order, on a one-cell primal."""
+        dev, n = self.dev, len(orders)
+        tpb = [gsvk.upload_basis(dev, np.ones((1, o, 1), np.float32)) for o in orders]
+        return tpb, dev.zeros((4, n), gsvk.ENCODED), dev.zeros((1,) * n + (1,)), self.d
+
+    def test_combo_count(self):
+        """Π order, the combos per sample, is an int32 on the device: 2^30
+        passes, 2^31 is refused (it overflowed the meta)."""
+        from gsvk import validate as V
+        fits = self.orders_call([4] * 15 + [1])
+        self.assertIs(V._apply_fast(*fits), self.dev)
+        self.assertIs(V._validate_apply_inputs_detailed(*fits), self.dev)
+        with self.assertRaises(gsvk.InvalidError):
+            gsvk.apply(*self.orders_call([4] * 15 + [2]))
 
 
 class Randomized(unittest.TestCase):
