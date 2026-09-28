@@ -189,28 +189,25 @@ def _validate_histogram_inputs_detailed(axes, x_encoded, sample_indices, bucket_
 
 
 def validate_permute_inputs(src, dst, sample_indices):
-    """Returns ``(device, lanes)``, ``lanes`` = 4-byte elements per row.
-
-    Every failure is InvalidError, as the C permute returns NTM_ERR_INVALID.
-    """
+    """Returns ``(device, lanes)``, ``lanes`` = 4-byte elements per row."""
     for t, what in ((src, 'src'), (dst, 'dst'), (sample_indices, 'sample_indices')):
         _tensor(t, f'permute: {what}')
     device = src.device
     if dst.device is not device or sample_indices.device is not device:
         raise DeviceMismatchError('permute: tensors on different devices')
     if src.ndim < 1:
-        raise InvalidError('permute: src needs ndim >= 1')
+        raise NdimError('permute: src needs ndim >= 1')
     if dst.shape != src.shape:
-        raise InvalidError(f'permute: dst {dst.shape} != src {src.shape}')
+        raise ShapeError(f'permute: dst {dst.shape} != src {src.shape}')
     if dst.dtype != src.dtype:
         raise InvalidError(f'permute: dst dtype {dst.dtype} != src dtype {src.dtype}')
     if sample_indices.ndim != 1:
-        raise InvalidError(f'permute: sample_indices ndim {sample_indices.ndim} != 1')
+        raise NdimError(f'permute: sample_indices ndim {sample_indices.ndim} != 1')
     if sample_indices.dtype != _I32:
         raise InvalidError(f'permute: sample_indices dtype {sample_indices.dtype}, expected int32')
     if sample_indices.shape[0] < src.shape[0]:
-        raise InvalidError(f'permute: sample_indices length {sample_indices.shape[0]} < '
-                           f'n_samples {src.shape[0]}')
+        raise ShapeError(f'permute: sample_indices length {sample_indices.shape[0]} < '
+                         f'n_samples {src.shape[0]}')
     if src is dst or src.buffer.value == dst.buffer.value:
         raise InvalidError('permute: src and dst alias')
     if dst is sample_indices or dst.buffer.value == sample_indices.buffer.value:

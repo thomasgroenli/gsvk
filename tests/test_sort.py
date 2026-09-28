@@ -270,18 +270,21 @@ class Permute(unittest.TestCase):
         si = d.tensor(np.arange(4, dtype=np.int32))
         freed = d.zeros((4, 2))
         freed.free()
-        cases = {
-            'float sample_indices': (d.zeros((4, 2)), d.zeros((4, 2)), d.zeros((4,))),
-            'narrow dst': (d.zeros((4, 4)), d.zeros((4, 1)), si),
-            'dst dtype': (d.zeros((4, 2)), d.zeros((4, 2), np.int32), si),
-            'rank-2 sample_indices': (d.zeros((4, 2)), d.zeros((4, 2)),
+        cases = {   # error class as the other validators: rank, shape, anything else
+            'float sample_indices': (gsvk.InvalidError, d.zeros((4, 2)), d.zeros((4, 2)),
+                                     d.zeros((4,))),
+            'rank-0 src': (gsvk.NdimError, d.zeros(()), d.zeros(()), si),
+            'narrow dst': (gsvk.ShapeError, d.zeros((4, 4)), d.zeros((4, 1)), si),
+            'dst dtype': (gsvk.InvalidError, d.zeros((4, 2)), d.zeros((4, 2), np.int32), si),
+            'rank-2 sample_indices': (gsvk.NdimError, d.zeros((4, 2)), d.zeros((4, 2)),
                                       d.zeros((4, 1), np.int32)),
-            'short sample_indices': (d.zeros((4, 2)), d.zeros((4, 2)), d.zeros((3,), np.int32)),
-            'freed src': (freed, d.zeros((4, 2)), si),
-            'dst is sample_indices': (d.zeros((4,), np.int32), si, si),
+            'short sample_indices': (gsvk.ShapeError, d.zeros((4, 2)), d.zeros((4, 2)),
+                                     d.zeros((3,), np.int32)),
+            'freed src': (gsvk.InvalidError, freed, d.zeros((4, 2)), si),
+            'dst is sample_indices': (gsvk.InvalidError, d.zeros((4,), np.int32), si, si),
         }
-        for name, args in cases.items():
-            with self.subTest(name), self.assertRaises(gsvk.InvalidError):
+        for name, (err, *args) in cases.items():
+            with self.subTest(name), self.assertRaises(err):
                 gsvk.permute(*args)
 
     def test_trailing_dims(self):
