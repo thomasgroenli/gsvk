@@ -46,15 +46,33 @@ class Encode(unittest.TestCase):
         x = np.stack([self.rng.uniform(-5, 15, 4000) for _ in kvs], 1).astype(np.float32)
         self.check(kvs, x)
 
-    def test_unbounded_ghosts(self):
-        kv = np.array([-np.inf, 0, 1, 2, np.inf], np.float32)
-        x = np.array([[-5], [0.25], [1.5], [7], [1e30]], np.float32)
+    def expect(self, kv, x, intervals, fracs):
+        x = np.array(x, np.float32)[:, None]
         self.check([kv], x)
+        got = self.encode([kv], x)[:, 0]
+        nan = np.isnan(fracs)
+        np.testing.assert_array_equal(np.isnan(got['frac']), nan)
+        np.testing.assert_array_equal(got['interval'][~nan], np.array(intervals)[~nan])
+        np.testing.assert_array_equal(got['frac'][~nan], np.float32(fracs)[~nan])
 
-    def test_right_saturation(self):
-        kv = np.array([0, 1, 2, 3, np.inf], np.float32)
-        x = np.array([[-1], [0.5], [2.5], [4]], np.float32)
-        self.check([kv], x)
+    def test_unbounded_ghosts(self):
+        """Ghost intervals at both ends: every coordinate has a position,
+        fraction 0 in a ghost interval, +-inf included."""
+        kv = np.array([-np.inf, 0, 1, 2, np.inf], np.float32)
+        self.expect(kv, [-np.inf, -5, 0.25, 1.5, 7, 1e30, np.inf],
+                    [0, 0, 1, 2, 3, 3, 3], [0, 0, 0.25, 0.5, 0, 0, 0])
+
+    def test_non_periodic_bounds(self):
+        """An infinite end knot makes the axis non-periodic: [kv_lo, kv_hi],
+        no wrap; outside it no position (NaN). A finite kv_hi is the end of
+        the last interval of positive width, repeated end knots included."""
+        nan = np.nan
+        self.expect(np.array([0, 1, 2, 3, np.inf], np.float32),
+                    [-1, 0, 0.5, 2.5, 4, np.inf], [0, 0, 0, 2, 3, 3], [nan, 0, 0.5, 0.5, 0, 0])
+        self.expect(np.array([-np.inf, 0, 1, 2], np.float32),
+                    [-np.inf, -5, 1.5, 2, 2.5], [0, 0, 2, 2, 0], [0, 0, 0.5, 1, nan])
+        self.expect(np.array([-np.inf, 0, 1, 2, 2, 2], np.float32),
+                    [1.5, 2, 2.5], [2, 2, 0], [0.5, 1, nan])
 
     def test_nan_and_inf_are_skipped(self):
         """NaN has no position, nor has +-inf on a periodic axis: NaN fraction.
