@@ -35,9 +35,10 @@ COLUMNS = ('Register Count', 'Shared Memory Size', 'Local Memory Size', 'Binary 
 
 
 def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
-                 degp1: int = 4) -> tuple:
+                 degp1: int = 4, subgroup_size: int = 32, grouped: bool = True) -> tuple:
     """The spec tuple Kernel.prepare would pick, for the shared identity tables,
-    stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4)."""
+    stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4),
+    with CLUSTER_ADD on in the adjoint."""
     mcc, reg = knobs.channel_tier(n_channels, ndim)
     lo, hi = _abi.pack_degp1([degp1] * ndim)
     xlo, xhi = _abi.pack_x_col(range(ndim))
@@ -50,6 +51,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
              cluster_add=1 if adjoint and n_channels <= 256 else 0, overwrite=0,
              coalesce_dual=knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg),
              combo_split0=1, combo_split1=1, x_col_lo=xlo, x_col_hi=xhi, nact=ndim)
+    v['sg_full'] = knobs.full_subgroups(v['wg_size'], subgroup_size, v['cluster_add'], grouped)
     return tuple(v[f] for f in (_abi.ADJ_SPEC_FIELDS if adjoint else _abi.FWD_SPEC_FIELDS))
 
 
@@ -87,7 +89,8 @@ def main():
             specs.append((None, direction == 'adj', tuple(int(v) for v in values.split(','))))
     else:
         specs = [(f'{nd}D {"adj" if adj else "fwd"} {ch:3d}ch', adj,
-                  default_spec(nd, ch, adj, wg))
+                  default_spec(nd, ch, adj, wg, subgroup_size=k.subgroup_size,
+                               grouped=k.group_reduce))
                  for ch, nd, adj, wg in itertools.product(args.channels, args.ndim,
                                                           (False, True), args.wg)]
     print(f'{dev}  driver={dev.driver_info}  shaders={slots[False].name}, {slots[True].name}')

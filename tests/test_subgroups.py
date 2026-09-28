@@ -11,10 +11,12 @@ CLUSTER_ADD and the grouped module (a GPU default) are forced on so every
 case takes the grouped path, on llvmpipe too.
 
 On the device under test this runs at the default workgroup size and at
-WG=48 (a partial last subgroup on 32-lane devices). llvmpipe's subgroup
-size follows LP_NATIVE_VECTOR_WIDTH (128/256/512 bits -> 4/8/16 lanes),
-read once per process, so with an llvmpipe device present each width
-runs in a fresh interpreter.
+WG=48 (a partial last subgroup on 32-lane devices). SG_FULL, the host's
+promise of whole subgroups of at least 8 lanes, is also forced on where it
+does not hold: the shader must scatter those subgroups per lane.
+llvmpipe's subgroup size follows LP_NATIVE_VECTOR_WIDTH (128/256/512 bits
+-> 4/8/16 lanes), read once per process, so with an llvmpipe device
+present each width runs in a fresh interpreter.
 """
 
 from __future__ import annotations
@@ -144,6 +146,26 @@ class GroupedAdjoint(unittest.TestCase):
         """48 lanes: on 32-lane devices the second subgroup is half full."""
         self.check({'GS_VK_TUNED_WG_SIZE': '48'})
 
+    def test_full_subgroups(self):
+        """SG_FULL is on for whole subgroups of at least 8 lanes. Forced on
+        over partial ones (WG 48 and 20 on 32-lane devices), the shader's
+        own check scatters them per lane and stays exact."""
+        for wg in (96, 48, 20):
+            env = {**FORCE_CA, 'GS_VK_TUNED_WG_SIZE': str(wg)}
+            for forced in (False, True):
+                with self.subTest(wg=wg, forced=forced), knob_env(self.dev, env), \
+                        mock.patch.object(knobs, 'full_subgroups',
+                                          (lambda *a: 1) if forced else knobs.full_subgroups):
+                    k = gsvk.kernel.kernel_for(self.dev)
+                    lanes = k.subgroup_size
+                    want = int(forced or (k.group_reduce and k.cluster_add_ok and lanes >= 8
+                                          and wg % lanes == 0))
+                    for case, err in run_cases(self.dev):
+                        with self.subTest(case=case):
+                            self.assertLess(err, TOL)
+                    for s in k.adj_slot.variants:
+                        self.assertEqual(dict(zip(ADJ_SPEC_FIELDS, s))['sg_full'], want)
+
     def test_plain_module(self):
         k = self.check({'GS_VK_TUNED_GROUP_REDUCE': '0'})
         self.assertFalse(k.adj_slot.name.endswith('_grp'), k.adj_slot.name)
@@ -210,6 +232,11 @@ if os.environ.get('PARTIAL'):   # 20 lanes: a partial last subgroup at 8 and 16 
     with knob_env(dev, {**FORCE_CA, 'GS_VK_TUNED_WG_SIZE': '20'}):
         for case, err in run_cases(dev):
             print('E', *case, err, 'wg20')
+from unittest import mock   # SG_FULL forced on: 4 lanes are too narrow for it
+from gsvk import knobs
+with mock.patch.object(knobs, 'full_subgroups', lambda *a: 1):
+    for case, err in run_cases(dev):
+        print('E', *case, err, 'sg_full')
 '''
 
 

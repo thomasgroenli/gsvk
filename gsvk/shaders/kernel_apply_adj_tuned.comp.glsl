@@ -58,6 +58,17 @@
  * derivation, and per-device tuning data. */
 layout(constant_id = 6) const int CLUSTER_ADD = 0;
 
+/* SG_FULL (grouped builds, with CLUSTER_ADD): the host dispatches whole
+ * subgroups of at least 8 lanes (WG_SIZE a multiple of the subgroup size).
+ * One- and two-cell groups then always take the four-channel trees, so in
+ * a full chunk the per-channel fallback of scatter_group is empty at
+ * compile time and folds away, with the convergence masks the driver
+ * builds around its subgroupAdd (MATCH.ANY and VOTE per channel on NVIDIA,
+ * run even when the fallback is skipped: TUNING §1.11). A subgroup that is
+ * partial or narrower anyway is scattered per lane (GRP_MIXED), so results
+ * never rest on the host's assumption. */
+layout(constant_id = 21) const int SG_FULL = 0;
+
 /* One invocation per sample (COMBO_SPLIT is forward only). */
 const uint SPLIT_CS = 1u;
 const uint LANES_WG = WG_SIZE;
@@ -236,7 +247,8 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
     pa = subgroupShuffle(pa, lead_a) + ch_base;
     if (two) pb = subgroupShuffle(pb, lead_b) + ch_base;
 
-    int nq = (sg_full && S >= (two ? 8u : 4u)) ? min(QUADS, nch / 4) : 0;
+    /* Under SG_FULL every classified group is full and >= 8 lanes wide. */
+    int nq = (SG_FULL != 0 || (sg_full && S >= (two ? 8u : 4u))) ? min(QUADS, nch / 4) : 0;
     [[unroll]] for (int q = 0; q < QUADS; q++) {
         if (q >= nq) break;
         float a[4];
@@ -350,7 +362,8 @@ void main() {
     uint lead_a = 0u, lead_b = 0u;
     uint inA = 0u, inB = 0u;
     [[unroll]] for (int k = 0; k < TILE_K; k++) if (valid[k]) inA |= 1u << uint(k);
-    if (CLUSTER_ADD != 0) {
+    /* Under SG_FULL a partial or narrow subgroup stays GRP_MIXED. */
+    if (CLUSTER_ADD != 0 && (SG_FULL == 0 || (sg_full && gl_SubgroupSize >= 8u))) {
         bool any_valid = false;
         [[unroll]] for (int k = 0; k < TILE_K; k++) any_valid = any_valid || valid[k];
         if (subgroupAny(any_valid)) {

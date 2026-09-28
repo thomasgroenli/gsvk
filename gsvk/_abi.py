@@ -25,7 +25,7 @@ _APPLY_COMMON_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_siz
                       ('nact', 20))
 FWD_SPEC = _APPLY_COMMON_SPEC + (('overwrite', 12), ('coalesce_dual', 13),
                                  ('combo_split0', 14), ('combo_split1', 15))
-ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6),)
+ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6), ('sg_full', 21))
 FWD_SPEC_FIELDS = tuple(f for f, _ in FWD_SPEC)
 ADJ_SPEC_FIELDS = tuple(f for f, _ in ADJ_SPEC)
 FWD_SPEC_IDS = tuple(i for _, i in FWD_SPEC)

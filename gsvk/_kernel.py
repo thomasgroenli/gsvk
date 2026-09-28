@@ -550,6 +550,8 @@ class Kernel:
                  x_col_lo=x_col_lo, x_col_hi=x_col_hi, nact=nact)
         if adjoint:
             slot, v['cluster_add'] = self.adj_slot, cluster_add
+            v['sg_full'] = knobs.full_subgroups(wg_size, self.subgroup_size, cluster_add,
+                                                self.group_reduce)
             spec = tuple(v[f] for f in ADJ_SPEC_FIELDS)
         else:
             slot = self.fwd_slot

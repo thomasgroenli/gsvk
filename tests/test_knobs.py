@@ -75,6 +75,15 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GS_VK_TUNED_DIM0_CACHE': '0'}):
             self.assertEqual(f(3, 4, 1, 1, False, 4), 0)
 
+    def test_full_subgroups_policy(self):
+        f = knobs.full_subgroups   # (wg_size, subgroup_size, cluster_add, grouped)
+        self.assertEqual(f(96, 32, 1, True), 1)
+        self.assertEqual(f(48, 32, 1, True), 0)    # a partial last subgroup
+        self.assertEqual(f(96, 32, 0, True), 0)    # no grouped scatter to specialize
+        self.assertEqual(f(96, 32, 1, False), 0)
+        self.assertEqual(f(96, 4, 1, True), 0)     # too narrow for the two-cell tree
+        self.assertEqual(f(64, 64, 1, True), 1)
+
     def test_fallbacks(self):
         for env in ({'GS_VK_TUNED_FORCE_CAS': '1'}, {'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'},
                     {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):

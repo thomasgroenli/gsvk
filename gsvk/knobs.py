@@ -405,6 +405,17 @@ def cluster_add_default(n_channels: int, n_samples: int, primal_extent,
     return 1 if n_samples >= thr * cells else 0
 
 
+def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int, grouped: bool) -> int:
+    """SG_FULL spec const (21): 1 when the grouped adjoint's CLUSTER_ADD
+    scatter runs in whole subgroups of at least 8 lanes (WG_SIZE a multiple
+    of the subgroup size). Its four-channel trees are then certain, and the
+    per-channel fallback, with the convergence masks NVIDIA builds around it
+    on every combo, folds out of full chunks. The shader scatters a subgroup
+    that is partial anyway per lane. §1.11."""
+    return int(bool(cluster_add) and grouped and subgroup_size >= 8
+               and wg_size % subgroup_size == 0)
+
+
 NVIDIA_VENDOR_ID = 0x10de
 
 

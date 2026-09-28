@@ -594,6 +594,30 @@ The cluster sum is a `subgroupShuffleXor` butterfly. It is 3–13% faster
 than switching over literal-size `subgroupClusteredAdd`, and it does not
 need the clustered capability.
 
+**Whole subgroups: SG_FULL (spec 21).** The trees need every lane. So
+`scatter_group` checks for a full subgroup at run time, and it keeps a
+per-channel `subgroupAdd` fallback for partial subgroups and for channels
+outside a group of four.
+- **The cost.** NVIDIA builds a convergence mask around each of those
+  `subgroupAdd` calls (two `MATCH.ANY` and a `VOTE.ALL`). It runs them on
+  every combo, even when the fallback is skipped. At 4 channels in 4D that
+  was about 28 of ~100 instructions per combo (§2.8).
+- **The constant.** The host sets SG_FULL (`knobs.full_subgroups`) when the
+  workgroup is a multiple of the subgroup size and the subgroup has at
+  least 8 lanes. The trees are then certain, and in a full chunk the
+  fallback is empty at compile time. The tail chunk keeps it.
+- **The safety net.** A subgroup that is partial or narrower anyway is
+  scattered per lane (GRP_MIXED), so results never rest on the host's
+  assumption. `test_subgroups` forces SG_FULL on over partial subgroups,
+  and on llvmpipe over 4-lane ones.
+
+RTX 3090, 1e6 sorted samples, order 4, 4 channels, GPU minimum against the
+runtime check: 1D −14%, 2D −27%, 3D −25%, 4D −35%. Two cruder variants were
+measured against the same baseline (2D / 3D / 4D):
+- the fallback compiled out everywhere, tail included (exact only for this
+  shape): −23 / −32 / −32%;
+- a uniform `4*nq < nch` guard around it: −13 / −19 / −20%.
+
 On llvmpipe (Zen 2, AVX2) the grouped module is 27–49% faster at the
 native 8 lanes. At 4 lanes it is 21–30% faster in 1D/2D but 28% slower in
 3D, and at 16 lanes it is about 78% slower in 3D/4D. For that reason it is
@@ -1139,6 +1163,40 @@ genspline wrapped here as if the axis were periodic: below kv_lo went to the las
 - *Int64 in the shader* (`unpackUint2x32` on a `uint64_t`): the same bytes, and it needs `shaderInt64`; the `uvec2` read does not.
 - *32-bit fixed point with a per-dim radix* (k = log2(intervals) integer bits): the old bandwidth and uniform accuracy along the axis, 32 − k fraction bits. That is 8 bits more than float32 `i + f` at the far end, but 12 bits at 2^20 intervals against the pair's 24, and it has no NaN to skip with.
 - *Interval implied by the sort* (x_sorted holds only the fraction, the interval from `bucket_offsets`): the old bandwidth at full precision in sorted space, at the price of a bucket lookup per sample.
+
+### 2.8 Why the adjoint scales worse with ndim than the forward — gsvk
+
+Both directions cost about the same amount per combo for every sample,
+with order^ndim combos. RTX A6000, `bench/bench_apply.py`, 1e6 sorted
+samples, order 4, 4 channels, before SG_FULL. GPU median ÷ combos, µs
+per combo per 1e6 samples:
+
+| | 1D | 2D | 3D | 4D |
+|---|---:|---:|---:|---:|
+| fwd | 15.3 | 4.9 | 2.9 | 2.4 |
+| adj | 11.4 | 7.4 | 8.1 | 8.7 |
+
+- **Forward.** Its number keeps falling because a fixed ~40–60 µs is spread
+  over more combos: the DRAM stream of x plus the dual's read and write.
+  The primal (64 KB) stays in cache.
+- **Adjoint.** It is bound by combo work from 2D on, so it grows about 4×
+  per dimension from there.
+
+**Not the atomics.** RTX 3090, same setup, against the adjoint before SG_FULL:
+- a build that keeps the reduction but stores nothing is 4–6% faster;
+- plain stores in place of the atomics are 0–2% faster;
+- CLUSTER_ADD off is 14–43× slower.
+
+**Instructions per combo.** The SASS of the 4D inner loop (the §1.11
+recipe) shows the difference:
+- **Forward:** about 24 instructions per combo: four `LDG`, four `FFMA`
+  and addressing.
+- **Adjoint:** about 100 on the one-cell path. Part is the leader shuffle
+  and the six-shuffle transposed tree, with their selects and adds. That
+  is the reduction over samples: the forward sums over combos in
+  registers, but the adjoint must sum across lanes for every combo.
+  About 28 more were the convergence masks of the per-channel fallback,
+  which SG_FULL removes (§1.11).
 
 ## 3. Driver / SPIR-V quirks
 
