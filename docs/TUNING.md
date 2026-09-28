@@ -1081,6 +1081,53 @@ RTX 3090, 1e6 sorted samples, 4 channels, GPU min, sorted / unsorted, interleave
 
 The adjoint gains less because its atomics dominate. At small n (4096 samples, 1D–4D, uniform orders) the sorted build measures 0.98–1.03 in the forward and 0.99–1.01 in the adjoint.
 
+### 2.7 Encoded coordinates as (frac, interval) pairs — gsvk
+
+genspline's `x_encoded` is one float32 per sample and dim, `interval + frac`. The fraction gets the significand bits the interval leaves, 24 − log2(interval), so B-spline weights lose accuracy toward the far end of a long axis. Cubic value error, unit-scale coefficients, rms:
+
+| interval | float32 `interval + frac` | `gsvk.ENCODED` |
+|---:|---:|---:|
+| 1024 | 2.9e-5 | 1e-8 |
+| 65 536 | 1.5e-3 | 8e-9 |
+| 2^20 | 1.8e-2 | 8e-9 |
+| 2^24 | 0.34 (odd intervals unreachable) | 9e-9 |
+
+A sample within an ulp of an interval's right end also rounds into the next interval. A continuous spline hides that; a discontinuous basis (DG, random per-interval pieces) evaluates the wrong piece.
+
+**The format.** `gsvk.ENCODED` is a numpy structured dtype `[('frac', f4), ('interval', i4)]`: 8 bytes, the fraction's float bits in the low word (the bytes of a little-endian `(interval << 32) | frac_bits`). The shaders read a `uvec2`, so no Int64 capability. Apply takes the interval and fraction as stored (no `floor`); a NaN fraction is the skip marker. `pack_encoded` / `unpack_encoded` convert from and to `interval + frac` floats, splitting in float64.
+
+**What it buys end to end depends on the input.** Position error in interval units vs float64 truth, 2^20 intervals, rms (the reference encoders, float32 math as in the shaders):
+
+| coordinates | float32 `i + f` | ENCODED |
+|---|---:|---:|
+| float32 world, knots [0, 1], far end | 1.8e-2 | 1.8e-2 |
+| float32 world, knots [−1, 1], far end | 2.4e-2 | 9.0e-3 |
+| float32 world, knots [−1, 1], centre | 1.4e-2 | 8.1e-5 |
+| encoded on the host in float64 | 1.8e-2 | 1.3e-8 |
+
+On a domain anchored at 0, a float32 world coordinate already has the float32 `i + f` quantization (the two round at the same magnitude), so encoding it is lossless either way. The pair keeps precision that the input has: host-side float64 coordinates, or world coordinates better resolved than their interval index (a domain centred on 0). A float64 `x_world` for `encode` would extend that to the GPU encode path (§7).
+
+**Encode's periodic wrap.** For a finite knot vector, encode located every sample at `(x − kv_lo) + kv_lo`, which rounds an in-range sample to ulp(kv_lo): for knots on [−1, 1] that is the float32 `i + f` loss again. In-range samples are now located as given. Wrapped samples that round just outside the period are clamped into it, so the fraction stays in [0, 1]. Apply no longer renormalizes the fraction, so encode has to guarantee that range.
+
+**What it costs: bytes.** x doubles, 4 → 8 bytes per dim. RTX 3090, 1e6 sorted samples, GPU median, ENCODED / float32, interleaved in one process (two runs agree within 1%):
+
+| | 1 ch fwd | 1 ch adj | 4 ch fwd | 4 ch adj | 32 ch fwd / adj |
+|---|---:|---:|---:|---:|---:|
+| 1D order 2 | 1.19 (20.0 → 23.9 µs) | 1.01 | 1.09 | 1.14 | 1.00 / 1.00 |
+| 1D order 4 | 1.14 | 1.00 | 1.09 | 1.02 | 1.00 / 1.00 |
+| 2D order 2 | 1.18 | 1.04 | 1.16 | 1.04 | 1.00 / 1.01 |
+| 2D order 4 | 1.05 | 1.01 | 1.08 | 1.01 | 1.00 / 1.00 |
+| 3D, 4D order 4 | 1.00–1.01 | 0.99–1.01 | 1.00–1.01 | 0.99–1.01 | 1.00 / 1.00 |
+
+- The extra time is the extra read, at about DRAM bandwidth (+4 µs for 4 MB in 1D order 2). It shows only where apply is memory-bound: 1D / 2D, low order, few channels.
+- At 4096 samples every case is within 1%.
+- The sort pays more: `permute` of x 1.55–1.75×, `histogram` 1.03–1.13×, `encode` 0.97–1.27× (1D–3D, async wall per call).
+
+**Alternatives considered.**
+- *Int64 in the shader* (`unpackUint2x32` on a `uint64_t`): the same bytes, and it needs `shaderInt64`; the `uvec2` read does not.
+- *32-bit fixed point with a per-dim radix* (k = log2(intervals) integer bits): the old bandwidth and uniform accuracy along the axis, 32 − k fraction bits. That is 8 bits more than float32 `i + f` at the far end, but 12 bits at 2^20 intervals against the pair's 24, and it has no NaN to skip with.
+- *Interval implied by the sort* (x_sorted holds only the fraction, the interval from `bucket_offsets`): the old bandwidth at full precision in sorted space, at the price of a bucket lookup per sample.
+
 ## 3. Driver / SPIR-V quirks
 
 ### 3.1 NVIDIA Windows WDDM workarounds
@@ -1272,6 +1319,12 @@ code changes.
 ## 7. Open follow-ups
 
 - **IS_ADJOINT split**: landed in gsvk (§2.4), since 2026-09 as two SPIR-V modules.
+- **float64 world coordinates for `encode` (gsvk)**: `gsvk.ENCODED` keeps
+  the precision its input has (§2.7), but `encode` takes float32 world
+  coordinates, which on a domain anchored at 0 carry the old float32
+  `interval + frac` loss. A float64 `x_world` (the bisection and the
+  fraction in fp64, a few ops per sample and dim) would carry full
+  precision through the GPU encode path.
 - **WG sweep at n_samples ≥ 1e7**: at that scale 1D fwd transitions from
   launch-overhead bound to compute bound, and WG choice gets real
   leverage. gsvk's per-direction picks (§1.2) were swept at 5e5–1e6.

@@ -12,7 +12,8 @@
  *      ahead of time; no kv binding, no in-shader encode. gsvk stores
  *      the two apart (gsvk.ENCODED: frac float bits, then the int32
  *      interval) where genspline has one float interval + frac, whose
- *      fraction loses a bit per doubling of the interval index.
+ *      fraction loses a bit per doubling of the interval index
+ *      (TUNING §2.7).
  *   2. Sample iteration is always sequential. Whichever layout the
  *      caller has populated x_enc / dual with is what gets walked.
  *      For the sort-order fast path the caller runs histogram and
