@@ -24,8 +24,8 @@
  *      demand, the forward declares no subgroup or atomic capability (so
  *      one build serves every device), and editing one direction leaves
  *      the other's SPIR-V unchanged. Spec constant ids are shared: 0-5,
- *      7-10, 16 and 17 below; 12-15 in the forward, 6 in the adjoint; 11
- *      (the former IS_ADJOINT) is retired.
+ *      7-10, 16-20 and 22-27 below; 12-15 in the forward, 6 and 21 in
+ *      the adjoint; 11 (the former IS_ADJOINT) is retired.
  *   4. NDIM, MAX_CACHED_CH, TILE_K, WG_SIZE, SMEM_FLOATS,
  *      MAX_REGISTER_CH and the rest are specialization constants. The
  *      host caches a VkPipeline per distinct tuple; spec-const folding
@@ -49,7 +49,7 @@
  * enables the latter unconditionally; see ntm/src/platform_vulkan.c. */
 #extension GL_EXT_scalar_block_layout : enable
 
-#define MAX_NDIM 16   /* per-call ndim cap; sizes the per-dim arrays in the meta UBO below */
+#define MAX_NDIM 32   /* per-call ndim cap; sizes the meta UBO's per-dim records below */
 
 /* Spec consts. Default values are placeholders — host always sets
  * them via VkSpecializationInfo. Defaults of 1 keep the shader
@@ -84,11 +84,11 @@ layout(constant_id = 5) const int  MAX_REGISTER_CH = 0;
  * common (LOOKBACK / DG / textbook) cases, with NO per-(k,d) register
  * state (so no occupancy cliff, unlike a runtime hoist).
  *
- *   SPEC_TABLE_PERIOD: 0 = general (read meta.table_period[d]); >=1 =
+ *   SPEC_TABLE_PERIOD: 0 = general (read meta.dim[d].table_period); >=1 =
  *       uniform value. table_period is a tensor shape[0] (always >=1),
  *       so 0 is an unambiguous "general" sentinel. =1 folds the
  *       table_row modulo to 0 (and the table_row*order to nothing).
- *   SPEC_STRIDE: 0x7fffffff = general (read meta.stride[d]); else the
+ *   SPEC_STRIDE: 0x7fffffff = general (read meta.dim[d].stride); else the
  *       uniform stride. =1 folds `ix_int * stride` to `ix_int`. The
  *       sentinel is INT_MAX because 0 / negative strides are valid v5
  *       values, so no small int is safe.
@@ -97,24 +97,30 @@ layout(constant_id = 5) const int  MAX_REGISTER_CH = 0;
  * for identity tables is a separate spec-const flag. */
 layout(constant_id = 7) const int SPEC_TABLE_PERIOD = 0;
 layout(constant_id = 8) const int SPEC_STRIDE       = 0x7fffffff;
-/* SPEC_DEGP1_LO / SPEC_DEGP1_HI: degp1 of each dim, 4 bits per dim (dims
- * 0-7 in LO, 8-15 in HI; dim d at bit 4*(d%8)). A nonzero nibble unrolls
- * that dim's horner(), so its coefficient loads issue back to back instead
- * of one per loop iteration; 0 (degp1 > 15) reads meta.degp1[d] and loops.
- * Dims may differ. */
-layout(constant_id = 9) const int SPEC_DEGP1_LO = 0;
+/* SPEC_DEGP1_0 .. _3: degp1 of each dim, 4 bits per dim, 8 dims a word (dim
+ * d at bit 4*(d%8) of word d/8). A nonzero nibble unrolls that dim's
+ * horner(), so its coefficient loads issue back to back instead of one per
+ * loop iteration; 0 (degp1 > 15) reads meta.dim[d].degp1 and loops. Dims may
+ * differ. */
+layout(constant_id = 9)  const int SPEC_DEGP1_0 = 0;
+layout(constant_id = 16) const int SPEC_DEGP1_1 = 0;
+layout(constant_id = 22) const int SPEC_DEGP1_2 = 0;
+layout(constant_id = 23) const int SPEC_DEGP1_3 = 0;
 /* SPEC_IDENTITY_MASK: bit d set = dim d uses the identity (LOOKBACK) table
  * [[0 .. order-1]], so its table entry is the combo slot itself and the
  * dependent table_data load (and the table-row modulo) disappear. */
 layout(constant_id = 10) const int SPEC_IDENTITY_MASK = 0;
-layout(constant_id = 16) const int SPEC_DEGP1_HI = 0;   /* see SPEC_DEGP1_LO */
-/* SPEC_X_COL_LO / SPEC_X_COL_HI: the column of x holding shader dim d, 4 bits
- * per dim (dims 0-7 in LO, 8-15 in HI; dim d at bit 4*(d%8)). The host runs
- * the dims in descending order of basis order (TUNING §2.6). A spec constant
- * rather than a meta array: the read folds at compile time, where a UBO read
- * in front of every x load cost small dispatches 6-14%. Default: identity. */
-layout(constant_id = 18) const int SPEC_X_COL_LO = 0x76543210;
-layout(constant_id = 19) const int SPEC_X_COL_HI = -19088744;   /* 0xFEDCBA98 */
+/* SPEC_X_COL_0 .. _5: the column of x holding shader dim d, 5 bits per dim,
+ * 6 dims a word (dim d at bit 5*(d%6) of word d/6). The host runs the dims
+ * in descending order of basis order (TUNING §2.6). A spec constant rather
+ * than a meta array: the read folds at compile time, where a UBO read in
+ * front of every x load cost small dispatches 6-14%. Default: identity. */
+layout(constant_id = 18) const int SPEC_X_COL_0 = 0x0A418820;
+layout(constant_id = 19) const int SPEC_X_COL_1 = 0x16A4A0E6;
+layout(constant_id = 24) const int SPEC_X_COL_2 = 0x2307B9AC;
+layout(constant_id = 25) const int SPEC_X_COL_3 = 0x2F6AD272;
+layout(constant_id = 26) const int SPEC_X_COL_4 = 0x3BCDEB38;
+layout(constant_id = 27) const int SPEC_X_COL_5 = 0x000003FE;
 /* SPEC_NACT: dims 0 .. NACT-1 have order > 1 (the host sorts the dims by
  * descending order); the rest have order 1, so the combo loop evaluates them
  * once. 0 = every dim (default). */
@@ -174,13 +180,13 @@ shared float acc_smem[ACC_SMEM_SIZE];
  * v9 Phase 4: dropped `_unused_ndim` (NDIM was always a spec const)
  * and `intervals`; added v5 addressing arrays (`coef_period`, `stride`,
  * `table_period`, `primal_extent`, `table_offset`). Total size:
- * 4 scalars + 9 arrays of MAX_NDIM int32 = 16 + 576 = 592 bytes at
- * MAX_NDIM=16. Comfortably under any device's maxUniformBufferRange
+ * 4 scalars + MAX_NDIM records of 9 int32 = 16 + 1152 = 1168 bytes at
+ * MAX_NDIM=32. Comfortably under any device's maxUniformBufferRange
  * (16 KiB Vulkan-spec floor). `n_channels` rides the UBO instead of a
  * spec const (user-controlled, high-cardinality; pipeline-cache hit-
  * rate dictates this — see md §1.9).
  *
- * Why UBO and not push constants: the meta block is ~592 bytes,
+ * Why UBO and not push constants: the meta block is ~1.2 KB,
  * which exceeds the Vulkan-spec floor of 128 bytes for
  * `maxPushConstantsSize`. Sizing the kernel against the spec floor
  * keeps it portable to implementations that don't raise the limit.
@@ -188,22 +194,27 @@ shared float acc_smem[ACC_SMEM_SIZE];
  * `uniformBufferStandardLayout` feature, enabled by the platform at
  * vkCreateDevice. See md §1.7. */
 /* `adjoint` is written by the host but read by neither module: the
- * direction is the module. The per-dim arrays are in shader dim order: the
- * host sorts the dims by descending order (TUNING §2.6; see x_col()). */
+ * direction is the module. The per-dim records are in shader dim order: the
+ * host sorts the dims by descending order (TUNING §2.6; see x_col()). A
+ * record per dim rather than an array per field keeps a call's fields
+ * together, 36 bytes a dim, whatever MAX_NDIM is (§1.7). */
+struct DimMeta {
+    int coef_period;
+    int order;
+    int degp1;
+    int stride;
+    int table_period;
+    int primal_extent;
+    int pstride;
+    int coef_offset;
+    int table_offset;
+};
 layout(set = 0, binding = 5, std430) uniform Meta {
-    int   n_samples;
-    int   n_channels;
-    int   num_combos;
-    int   adjoint;
-    int   coef_period  [MAX_NDIM];
-    int   order        [MAX_NDIM];
-    int   degp1        [MAX_NDIM];
-    int   stride       [MAX_NDIM];
-    int   table_period [MAX_NDIM];
-    int   primal_extent[MAX_NDIM];
-    int   pstride      [MAX_NDIM];
-    int   coef_offset  [MAX_NDIM];
-    int   table_offset [MAX_NDIM];
+    int     n_samples;
+    int     n_channels;
+    int     num_combos;
+    int     adjoint;
+    DimMeta dim[MAX_NDIM];
 } meta;
 
 /* SSBO bindings, the same set for both modules:
@@ -215,9 +226,9 @@ layout(set = 0, binding = 5, std430) uniform Meta {
  *   2: dual   — per-sample values; written by the forward, read by the
  *              adjoint (declared by each module)
  *   3: coefs  — concatenated polynomial pieces (one buffer for all dims;
- *              meta.coef_offset[d] picks per-dim slice)
+ *              meta.dim[d].coef_offset picks per-dim slice)
  *   4: table  — concatenated int32 per-dim v5 tables (one buffer for all
- *              dims; meta.table_offset[d] picks per-dim slice). */
+ *              dims; meta.dim[d].table_offset picks per-dim slice). */
 layout(set = 0, binding = 0, std430) readonly buffer XBuffer { uvec2 x[]; };
 layout(set = 0, binding = 3, std430) readonly buffer CoefsBuffer  { float coefs[];      };
 layout(set = 0, binding = 4, std430) readonly buffer TableBuffer  { int   table_data[]; };
@@ -230,14 +241,18 @@ float read_coef(int idx) {
 
 /* Column of x holding shader dim d; folds like spec_degp1(). */
 int x_col(int d) {
-    return (((d < 8) ? SPEC_X_COL_LO : SPEC_X_COL_HI) >> (4 * (d & 7))) & 15;
+    int w = (d < 6) ? SPEC_X_COL_0 : (d < 12) ? SPEC_X_COL_1 : (d < 18) ? SPEC_X_COL_2
+          : (d < 24) ? SPEC_X_COL_3 : (d < 30) ? SPEC_X_COL_4 : SPEC_X_COL_5;
+    return (w >> (5 * (d % 6))) & 31;
 }
 
 /* degp1 of dim d baked into the pipeline, or 0. `d` is a compile-time
  * constant at every call site once the dim loops unroll, so this folds
  * like SPEC_IDENTITY_MASK. */
 int spec_degp1(int d) {
-    return (((d < 8) ? SPEC_DEGP1_LO : SPEC_DEGP1_HI) >> (4 * (d & 7))) & 15;
+    int w = (d < 8) ? SPEC_DEGP1_0 : (d < 16) ? SPEC_DEGP1_1 : (d < 24) ? SPEC_DEGP1_2
+          : SPEC_DEGP1_3;
+    return (w >> (4 * (d & 7))) & 15;
 }
 
 /* Polynomial at xv, coefficients low to high at p_off. sdeg = spec_degp1
@@ -279,21 +294,21 @@ int positive_modulo(int a, int b) {
  * compile-time constant at every call site. */
 void dim_factor(int d, int idx, int ix, float frac, int p_off_row, out float w, out int p) {
     int sdeg    = spec_degp1(d);
-    int degp1_d = (sdeg != 0) ? sdeg : meta.degp1[d];
+    int degp1_d = (sdeg != 0) ? sdeg : meta.dim[d].degp1;
     w = horner(p_off_row + idx * degp1_d, sdeg, degp1_d - 1, frac);
-    int stride_d = (SPEC_STRIDE != 0x7fffffff) ? SPEC_STRIDE : meta.stride[d];
-    int tper_d   = (SPEC_TABLE_PERIOD != 0) ? SPEC_TABLE_PERIOD : meta.table_period[d];
-    int pext_d   = meta.primal_extent[d];
+    int stride_d = (SPEC_STRIDE != 0x7fffffff) ? SPEC_STRIDE : meta.dim[d].stride;
+    int tper_d   = (SPEC_TABLE_PERIOD != 0) ? SPEC_TABLE_PERIOD : meta.dim[d].table_period;
+    int pext_d   = meta.dim[d].primal_extent;
     int entry;
     if (((SPEC_IDENTITY_MASK >> d) & 1) != 0) {
         entry = idx;
     } else {
-        entry = table_data[meta.table_offset[d] + positive_modulo(ix, tper_d) * meta.order[d] + idx];
+        entry = table_data[meta.dim[d].table_offset + positive_modulo(ix, tper_d) * meta.dim[d].order + idx];
     }
     int s = ix * stride_d + entry;
     int wrap = s - ((s >= pext_d) ? pext_d : 0) + ((s < 0) ? pext_d : 0);
     if (uint(wrap) >= uint(pext_d)) wrap = positive_modulo(s, pext_d);
-    p = wrap * meta.pstride[d];
+    p = wrap * meta.dim[d].pstride;
 }
 
 /* One level of the combo loop's stacked partial products: wpart[d] is the
@@ -326,7 +341,7 @@ void stack_dim(int d, int idx, inout float wpart[NDIM][TILE_K], inout int ppart[
 void stage_coefs(uint tid) {
     int total_coefs_floats = 0;
     [[unroll]] for (int d = 0; d < NDIM; d++) {
-        total_coefs_floats += meta.coef_period[d] * meta.order[d] * meta.degp1[d];
+        total_coefs_floats += meta.dim[d].coef_period * meta.dim[d].order * meta.dim[d].degp1;
     }
     if (USE_SMEM) {
         for (uint i = tid; i < uint(total_coefs_floats); i += WG_SIZE) {

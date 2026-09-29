@@ -334,8 +334,8 @@ class Randomized(unittest.TestCase):
 
     def test_dim_order_independent(self):
         """The host runs the dims in descending order of basis order, so a
-        problem gets the same pipeline up to x's column map (spec ids 18 /
-        19), and a bit-identical forward, whatever order its axes come in.
+        problem gets the same pipeline up to x's column map (spec ids 18,
+        19, 24-27), and a bit-identical forward, whatever order its axes come in.
         Orders 4 / 2 / 1 with different degrees, in all six axis orders; the
         adjoint against the reference."""
         orders, degp1 = (4, 2, 1), [3, 2, 4]
@@ -357,7 +357,7 @@ class Randomized(unittest.TestCase):
                 gsvk.apply(tpb, X, self.dev.tensor(pp), D)
                 k = gsvk._kernel.kernel_for(self.dev)
                 v = dict(k.last_apply_variant)
-                self.assertEqual([((v['x_col_lo'] >> (4 * d)) & 15) for d in range(3)],
+                self.assertEqual([((v['x_col_0'] >> (5 * d)) & 31) for d in range(3)],
                                  [perm.index(c) for c in (0, 1, 2)])
                 variants.add(tuple(sorted((f, x) for f, x in v.items() if not f.startswith('x_col'))))
                 forwards.append(D.numpy())
@@ -392,12 +392,58 @@ class Randomized(unittest.TestCase):
 
     def test_mixed_degrees(self):
         """degp1 differing per dim: each dim's Horner unrolls on its own
-        (spec ids 9 / 16), degp1 > 15 falls back to the loop, and dims 8+
-        read the second word."""
+        (spec ids 9, 16, 22, 23), degp1 > 15 falls back to the loop, and dims
+        8+ read the second word (test_many_dims: the others)."""
         self.check([9, 7], 3, 2000, 3, degp1=[4, 2])
         self.check([6, 5, 4], 3, 2000, 5, degp1=[2, 4, 3])
         self.check([7, 6], 3, 1500, 2, degp1=[16, 2])
         self.check([2] * 9, 2, 600, 2, degp1=[2, 3, 1, 2, 3, 1, 2, 3, 4])
+
+    def test_many_dims(self):
+        """17 to MAX_NDIM dims, four with order > 1 in random places, so the
+        dim sort moves columns through every word of the column map (spec
+        ids 18, 19, 24-27). Degrees differ per dim up to the last degp1 word,
+        the last dim's > 15 (the loop path); identity and explicit tables
+        and strides 1 / 2 alternate, and the last dim, identity, takes the
+        identity mask's sign bit at 32 dims. NaN rows; both directions."""
+        rng = self.rng
+        for nd in (17, 24, gsvk.MAX_NDIM):
+            orders = np.ones(nd, int)
+            orders[rng.choice(nd - 1, 4, replace=False)] = (4, 3, 2, 2)
+            degp1 = [int(g) for g in rng.integers(1, 6, nd)]
+            degp1[-1] = 17
+            identity = [d % 2 == 0 or d == nd - 1 for d in range(nd)]
+            coefs = [rng.standard_normal((int(rng.integers(1, 4)), o, g)).astype(np.float32)
+                     for o, g in zip(orders, degp1)]
+            tables = [np.arange(o, dtype=np.int32)[None] if i
+                      else rng.integers(-2, 3, (2, o)).astype(np.int32)
+                      for o, i in zip(orders, identity)]
+            strides = [1 if i else int(rng.integers(1, 3)) for i in identity]
+            ones = np.cumsum(orders == 1)
+            extents = [3 if o > 1 else 2 if n <= 8 else 1 for o, n in zip(orders, ones)]
+            x = np.empty((1500, nd), gsvk.ENCODED)
+            x['interval'] = np.stack([rng.integers(-2 * e, 2 * e + 1, len(x)) for e in extents], 1)
+            x['frac'] = rng.uniform(0, 1, x.shape)
+            x['frac'][::37, nd // 2] = np.nan
+            primal = rng.standard_normal((*extents, 3)).astype(np.float32)
+            dual = rng.standard_normal((len(x), 3)).astype(np.float32)
+            tpb = [gsvk.upload_basis(self.dev, c, s, None if i else t)
+                   for c, s, t, i in zip(coefs, strides, tables, identity)]
+            X = self.dev.tensor(x)
+            for adjoint in (False, True):
+                with self.subTest(ndim=nd, adjoint=adjoint):
+                    if adjoint:
+                        out = self.dev.zeros(primal.shape)
+                        gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
+                    else:
+                        out = self.dev.zeros(dual.shape)
+                        gsvk.apply(tpb, X, self.dev.tensor(primal), out)
+                    v = gsvk._kernel.kernel_for(self.dev).last_apply_variant
+                    self.assertEqual(v['nact'], 4)
+                    if nd == 32:
+                        self.assertLess(v['identity_mask'], 0)
+                    want = expected(coefs, strides, tables, x, primal, dual, adjoint)
+                    self.assertLess(rel_err(out.numpy(), want), TOL)
 
     def test_anisotropic_addressing(self):
         """Mixed stride / table period → the general (non-folded) spec path."""

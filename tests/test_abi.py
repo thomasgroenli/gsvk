@@ -37,10 +37,12 @@ def _string(words) -> str:
 
 
 def reflect(spv_name: str) -> dict:
-    """Bindings, meta-block layout, spec ids and local size of one .spv."""
+    """Bindings, meta-block layout (and the fields of a record array in it),
+    spec ids and local size of one .spv."""
     data = (SPIRV / f'{spv_name}.spv').read_bytes()
     w = struct.unpack(f'<{len(data) // 4}I', data)
     names, member_names, consts, arrays, structs, ptrs, vars_ = {}, {}, {}, {}, {}, {}, {}
+    elems = {}
     deco, member_off, stride, composites, local_size = {}, {}, {}, {}, None
     i = 5
     while i < len(w):
@@ -53,6 +55,7 @@ def reflect(spv_name: str) -> dict:
             consts[a[1]] = a[2]
         elif op == _OP_TYPE_ARRAY:
             arrays[a[0]] = a[2]
+            elems[a[0]] = a[1]
         elif op == _OP_TYPE_STRUCT:
             structs[a[0]] = list(a[1:])
         elif op == _OP_TYPE_POINTER:
@@ -71,7 +74,7 @@ def reflect(spv_name: str) -> dict:
             local_size = a[2]
         i += n
 
-    bindings, meta = {}, None
+    bindings, meta, records = {}, None, {}
     for vid, (ty, sc) in vars_.items():
         d = deco.get(vid, {})
         if _DEC_BINDING not in d:
@@ -86,13 +89,17 @@ def reflect(spv_name: str) -> dict:
                 count = consts[arrays[mty]] if mty in arrays else 1
                 size = 4 * count if mty not in arrays else stride[mty] * count
                 fields.append((member_names[(ty, m)], member_off[(ty, m)], count, size))
+                el = elems.get(mty)
+                if el in structs:   # {field: (stride, [(member, offset)])}
+                    records[member_names[(ty, m)]] = (stride[mty], [
+                        (member_names[(el, j)], member_off[(el, j)]) for j in range(len(structs[el]))])
             meta = (d[_DEC_BINDING], fields)
 
     spec = {deco[t][_DEC_SPEC_ID]: names.get(t, '?') for t in deco if _DEC_SPEC_ID in deco[t]}
     for cid, parts in composites.items():  # local_size_x_id: WorkgroupSize builtin
         if deco.get(cid, {}).get(_DEC_BUILTIN) == _BUILTIN_WORKGROUP_SIZE:
             local_size = ('spec', deco[parts[0]][_DEC_SPEC_ID])
-    return dict(bindings=bindings, meta=meta, spec=spec, local_size=local_size)
+    return dict(bindings=bindings, meta=meta, records=records, spec=spec, local_size=local_size)
 
 
 def _kinds(types) -> dict:
@@ -112,12 +119,11 @@ SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K
              'wg_size': 'WG_SIZE', 'smem_floats': 'SMEM_FLOATS',
              'max_register_ch': 'MAX_REGISTER_CH', 'cluster_add': 'CLUSTER_ADD',
              'table_period': 'SPEC_TABLE_PERIOD', 'stride': 'SPEC_STRIDE',
-             'degp1_lo': 'SPEC_DEGP1_LO', 'identity_mask': 'SPEC_IDENTITY_MASK',
+             'identity_mask': 'SPEC_IDENTITY_MASK',
              'overwrite': 'OVERWRITE', 'coalesce_dual': 'COALESCE_DUAL',
              'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
-             'degp1_hi': 'SPEC_DEGP1_HI', 'dim0_cache': 'DIM0_CACHE',
-             'x_col_lo': 'SPEC_X_COL_LO', 'x_col_hi': 'SPEC_X_COL_HI', 'nact': 'SPEC_NACT',
-             'sg_full': 'SG_FULL'}
+             'dim0_cache': 'DIM0_CACHE', 'nact': 'SPEC_NACT', 'sg_full': 'SG_FULL',
+             **{f: f'SPEC_{f.upper()}' for f in A.DEGP1_FIELDS + A.X_COL_FIELDS}}
 _OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
 
 
@@ -143,23 +149,41 @@ class ShaderAbi(unittest.TestCase):
     def test_apply_meta_layout(self):
         want = [(f, 4 * i, 1) for i, f in
                 enumerate(('n_samples', 'n_channels', 'num_combos', 'adjoint'))]
-        want += [(f, 4 * A._AM[f].start, MAX_NDIM) for f in A._APPLY_FIELDS]
+        want.append(('dim', 16, MAX_NDIM))
+        record = [(f, 4 * (A._AM[f].start - 4)) for f in A._APPLY_FIELDS]
         for spv in APPLY_SPVS:
-            binding, fields = reflect(spv)['meta']
+            r = reflect(spv)
+            binding, fields = r['meta']
             with self.subTest(spv=spv):
                 self.assertEqual(binding, A._APPLY_BINDINGS.index(A._UBO))
                 self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
+                self.assertEqual(r['records'], {'dim': (4 * A._AM['order'].step, record)})
                 self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.APPLY_META_INTS)
 
     def test_pack_degp1(self):
-        """Spec ids 9 / 16 hold dim d's degp1 at bits 4*(d%8), as signed
-        int32; the decode below is the shader's spec_degp1()."""
-        degs = [4, 3, 16, 2, 1, 5, 6, 15, 7, 2]
-        lo, hi = A.pack_degp1(degs)
-        self.assertEqual((lo, hi), (0xF6512034 - (1 << 32), 0x27))
+        """Spec ids 9, 16, 22, 23 hold dim d's degp1 at bits 4*(d%8) of word
+        d//8, as signed int32; the decode below is the shader's spec_degp1()."""
+        degs = [4, 3, 16, 2, 1, 5, 6, 15, 7, 2] + [3] * 21 + [9]
+        words = A.pack_degp1(degs)
+        self.assertEqual(tuple(words), A.DEGP1_FIELDS)
+        w = list(words.values())
+        self.assertEqual((w[0], w[3]), (0xF6512034 - (1 << 32), 0x93333333 - (1 << 32)))
         for d, g in enumerate(degs):
-            self.assertEqual(((lo if d < 8 else hi) >> (4 * (d & 7))) & 15, g if g <= 15 else 0)
-        self.assertEqual(A.pack_degp1([4]), (4, 0))
+            self.assertEqual((w[d // 8] >> (4 * (d & 7))) & 15, g if g <= 15 else 0)
+        self.assertEqual(A.pack_degp1([4]), dict(zip(A.DEGP1_FIELDS, (4, 0, 0, 0))))
+
+    def test_pack_identity_mask(self):
+        """Spec id 10: bit d for dim d, as signed int32 (dim 31 the sign bit)."""
+        self.assertEqual(A.pack_identity_mask([False, True, True]), 6)
+        self.assertEqual(A.pack_identity_mask([True] * 32), -1)
+
+    def test_spec_words_hold_max_ndim(self):
+        """The per-dim spec words have room for MAX_NDIM dims: 8 degp1
+        nibbles a word, 6 five-bit columns (0 .. 31) a word, and one int32
+        identity mask."""
+        self.assertGreaterEqual(8 * len(A.DEGP1_FIELDS), MAX_NDIM)
+        self.assertGreaterEqual(6 * len(A.X_COL_FIELDS), MAX_NDIM)
+        self.assertLessEqual(MAX_NDIM, 32)
 
     def test_pipeline_stats_spec(self):
         """scripts/pipeline_stats.py builds its own spec tuples; it must know
@@ -172,14 +196,20 @@ class ShaderAbi(unittest.TestCase):
             self.assertEqual(len(mod.default_spec(3, 4, adjoint, None)), len(fields))
 
     def test_pack_x_col(self):
-        """Spec ids 18 / 19 hold x's column of shader dim d at bits 4*(d%8),
-        as signed int32; the decode below is the shader's x_col()."""
-        perm = [15, 3, 0, 9, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]
-        lo, hi = A.pack_x_col(perm)
+        """Spec ids 18, 19, 24-27 hold x's column of shader dim d at bits
+        5*(d%6) of word d//6; the decode below is the shader's x_col(). The
+        shader's defaults are the identity map."""
+        perm = [(7 * d + 3) % 32 for d in range(32)]
+        words = A.pack_x_col(perm)
+        self.assertEqual(tuple(words), A.X_COL_FIELDS)
+        w = list(words.values())
         for d, col in enumerate(perm):
-            self.assertEqual(((lo if d < 8 else hi) >> (4 * (d & 7))) & 15, col)
-        self.assertEqual(A.pack_x_col(range(8)), (0x76543210, 0))
-        self.assertEqual(A.pack_x_col(range(16)), (0x76543210, 0xFEDCBA98 - (1 << 32)))
+            self.assertEqual((w[d // 6] >> (5 * (d % 6))) & 31, col)
+        self.assertEqual(A.pack_x_col(range(6))['x_col_0'], 0x0A418820)
+        text = (SHADERS / 'kernel_apply_common.glsl').read_text()
+        defaults = {f'x_col_{m[1]}': int(m[2], 16)
+                    for m in re.finditer(r'const int SPEC_X_COL_(\d) = 0x([0-9A-F]+);', text)}
+        self.assertEqual(defaults, A.pack_x_col(range(32)))
 
     def test_encode_meta_layout(self):
         for spv in ENCODE_SPVS:

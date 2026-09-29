@@ -32,6 +32,7 @@ from ._abi import (
     LOCAL_SIZE_X,
     SCAN_TILE,
     pack_degp1,
+    pack_identity_mask,
     pack_x_col,
 )
 from ._perf import _PerfQuery
@@ -486,7 +487,7 @@ class Kernel:
         # (stable), so the dim-0 cache and the combo split go to the dims
         # with the most basis functions whatever order the caller's axes
         # come in. Shader dim i is the caller's dim perm[i]; x is read
-        # through the column map in spec ids 18 / 19. TUNING §2.6.
+        # through the column map in spec ids 18, 19, 24-27. TUNING §2.6.
         perm = sorted(range(ndim), key=lambda d: -tpb[d].coefficients.shape[1])
         ptpb = [tpb[d] for d in perm]
         meta = np.zeros(APPLY_META_INTS, np.int32)
@@ -495,16 +496,16 @@ class Kernel:
         for i, d in enumerate(perm):
             b = tpb[d]
             cp, order, degp1 = b.coefficients.shape
-            meta[_AM['coef_period'].start + i] = cp
-            meta[_AM['order'].start + i] = order
-            meta[_AM['degp1'].start + i] = degp1
-            meta[_AM['stride'].start + i] = b.stride
-            meta[_AM['table_period'].start + i] = b.table.shape[0]
-            meta[_AM['primal_extent'].start + i] = primal.shape[d]
-            meta[_AM['pstride'].start + i] = primal.strides[d]
+            meta[_AM['coef_period']][i] = cp
+            meta[_AM['order']][i] = order
+            meta[_AM['degp1']][i] = degp1
+            meta[_AM['stride']][i] = b.stride
+            meta[_AM['table_period']][i] = b.table.shape[0]
+            meta[_AM['primal_extent']][i] = primal.shape[d]
+            meta[_AM['pstride']][i] = primal.strides[d]
             if ndim > 1:
-                meta[_AM['coef_offset'].start + i] = lay.coef_offsets[d]
-                meta[_AM['table_offset'].start + i] = lay.table_offsets[d]
+                meta[_AM['coef_offset']][i] = lay.coef_offsets[d]
+                meta[_AM['table_offset']][i] = lay.table_offsets[d]
             num_combos *= order
         meta[2] = num_combos
 
@@ -526,12 +527,12 @@ class Kernel:
         strides = {b.stride for b in tpb}
         spec_table_period = periods.pop() if len(periods) == 1 else 0
         spec_stride = strides.pop() if len(strides) == 1 else INT32_MAX
-        # Spec ids 9 / 16: each dim's degp1 in a nibble unrolls its Horner.
-        degp1_lo, degp1_hi = pack_degp1(b.coefficients.shape[2] for b in ptpb)
+        # Spec ids 9, 16, 22, 23: each dim's degp1 in a nibble unrolls its Horner.
+        degp1_words = pack_degp1(b.coefficients.shape[2] for b in ptpb)
         # Spec id 10: dims whose table is the shared identity table (tagged
         # and read-only, so the mask cannot go stale) skip the table load.
-        identity_mask = sum(1 << d for d, b in enumerate(ptpb) if b.table.identity)
-        x_col_lo, x_col_hi = pack_x_col(perm)
+        identity_mask = pack_identity_mask(b.table.identity for b in ptpb)
+        x_col_words = pack_x_col(perm)
         # Spec id 20: dims with order > 1 come first after the sort; the
         # combo loop evaluates the order-1 dims after them once.
         nact = max(1, sum(1 for b in ptpb if b.coefficients.shape[1] > 1))
@@ -545,9 +546,9 @@ class Kernel:
                                       max_cached_ch)
         v = dict(ndim=ndim, max_cached_ch=max_cached_ch, tile_k=tile_k, wg_size=wg_size,
                  smem_floats=smem_floats, max_register_ch=max_register_ch,
-                 table_period=spec_table_period, stride=spec_stride, degp1_lo=degp1_lo,
-                 identity_mask=identity_mask, degp1_hi=degp1_hi, dim0_cache=dim0_cache,
-                 x_col_lo=x_col_lo, x_col_hi=x_col_hi, nact=nact)
+                 table_period=spec_table_period, stride=spec_stride,
+                 identity_mask=identity_mask, dim0_cache=dim0_cache, nact=nact,
+                 **degp1_words, **x_col_words)
         if adjoint:
             slot, v['cluster_add'] = self.adj_slot, cluster_add
             v['sg_full'] = knobs.full_subgroups(wg_size, self.subgroup_size, cluster_add,

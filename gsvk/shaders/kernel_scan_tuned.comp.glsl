@@ -34,7 +34,7 @@
 
 #extension GL_EXT_scalar_block_layout : enable
 
-#define MAX_NDIM 16
+#define MAX_NDIM 32
 #define WG_SIZE  256
 #define SCAN_TILE 4096          /* MUST match scan_reduce / scan_add / host */
 layout(local_size_x = WG_SIZE) in;

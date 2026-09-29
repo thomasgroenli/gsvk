@@ -36,7 +36,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_scalar_block_layout : enable
 
-#define MAX_NDIM 16
+#define MAX_NDIM 32
 #define WG_SIZE  256
 #define SCAN_TILE 4096          /* MUST match scan_reduce / scan / host */
 #define PER_THREAD (SCAN_TILE / WG_SIZE)

@@ -166,9 +166,9 @@ void main() {
          * NDIM == 1 folds the outer loop to a single pass; COMBO_SPLIT1 lanes
          * step dim 1 from st1. */
         int n_outer = (NDIM == 1) ? 1
-                    : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
+                    : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
         if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
-            n_outer = n_outer / meta.order[1] * (meta.order[1] / COMBO_SPLIT1);
+            n_outer = n_outer / meta.dim[1].order * (meta.dim[1].order / COMBO_SPLIT1);
         int idx_d[NDIM];
         [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
         float wpart[NDIM][TILE_K];
@@ -194,7 +194,7 @@ void main() {
           }
           /* With DIM0_CACHE the runtime loop makes one pass and the
            * unrolled one reads the cache at constant j. */
-          [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
+          [[loop]] for (int i0b = st0; i0b < meta.dim[0].order; i0b += COMBO_SPLIT0 * I0_UNROLL)
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
             int i0 = i0b + j * COMBO_SPLIT0;
             float weight[TILE_K];
@@ -228,7 +228,7 @@ void main() {
           [[unroll]] for (int d = 1; d < NACT; d++) {
               top = d;
               idx_d[d] += (d == 1) ? COMBO_SPLIT1 : 1;
-              if (idx_d[d] < meta.order[d]) break;
+              if (idx_d[d] < meta.dim[d].order) break;
               idx_d[d] = (d == 1) ? st1 : 0;
           }
         }
@@ -309,9 +309,9 @@ void main() {
          * NDIM == 1 folds the outer loop to a single pass; COMBO_SPLIT1 lanes
          * step dim 1 from st1. */
         int n_outer = (NDIM == 1) ? 1
-                    : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
+                    : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
         if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
-            n_outer = n_outer / meta.order[1] * (meta.order[1] / COMBO_SPLIT1);
+            n_outer = n_outer / meta.dim[1].order * (meta.dim[1].order / COMBO_SPLIT1);
         int idx_d[NDIM];
         [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
         float wpart[NDIM][TILE_K];
@@ -337,7 +337,7 @@ void main() {
           }
           /* With DIM0_CACHE the runtime loop makes one pass and the
            * unrolled one reads the cache at constant j. */
-          [[loop]] for (int i0b = st0; i0b < meta.order[0]; i0b += COMBO_SPLIT0 * I0_UNROLL)
+          [[loop]] for (int i0b = st0; i0b < meta.dim[0].order; i0b += COMBO_SPLIT0 * I0_UNROLL)
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
             int i0 = i0b + j * COMBO_SPLIT0;
             float weight[TILE_K];
@@ -373,7 +373,7 @@ void main() {
           [[unroll]] for (int d = 1; d < NACT; d++) {
               top = d;
               idx_d[d] += (d == 1) ? COMBO_SPLIT1 : 1;
-              if (idx_d[d] < meta.order[d]) break;
+              if (idx_d[d] < meta.dim[d].order) break;
               idx_d[d] = (d == 1) ? st1 : 0;
           }
         }

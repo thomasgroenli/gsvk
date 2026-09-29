@@ -14,15 +14,22 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
+# Per-dim spec words, enough for MAX_NDIM = 32 dims: each dim's degp1 in 4
+# bits, 8 dims a word; x's column of each dim in 5 bits, 6 dims a word.
+_DEGP1_SPEC = (('degp1_0', 9), ('degp1_1', 16), ('degp1_2', 22), ('degp1_3', 23))
+_X_COL_SPEC = (('x_col_0', 18), ('x_col_1', 19), ('x_col_2', 24), ('x_col_3', 25),
+               ('x_col_4', 26), ('x_col_5', 27))
+DEGP1_FIELDS = tuple(f for f, _ in _DEGP1_SPEC)
+X_COL_FIELDS = tuple(f for f, _ in _X_COL_SPEC)
+
 # Apply spec constants as (field, constant_id), in the order of the spec
 # tuple the host builds for each module. The ids are shared by the forward
-# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-20);
+# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-20, 22-27);
 # 11 was IS_ADJOINT, retired when the directions became separate modules.
 _APPLY_COMMON_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
                       ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
-                      ('stride', 8), ('degp1_lo', 9), ('identity_mask', 10),
-                      ('degp1_hi', 16), ('dim0_cache', 17), ('x_col_lo', 18), ('x_col_hi', 19),
-                      ('nact', 20))
+                      ('stride', 8), ('identity_mask', 10), ('dim0_cache', 17), ('nact', 20),
+                      *_DEGP1_SPEC, *_X_COL_SPEC)
 FWD_SPEC = _APPLY_COMMON_SPEC + (('overwrite', 12), ('coalesce_dual', 13),
                                  ('combo_split0', 14), ('combo_split1', 15))
 ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6), ('sg_full', 21))
@@ -32,32 +39,44 @@ FWD_SPEC_IDS = tuple(i for _, i in FWD_SPEC)
 ADJ_SPEC_IDS = tuple(i for _, i in ADJ_SPEC)
 
 
-def pack_x_col(perm) -> tuple[int, int]:
-    """Spec ids 18 / 19 (SPEC_X_COL_LO / _HI): the column of x holding
-    shader dim d (perm[d]) in bits 4*(d%8).. of LO (d < 8) or HI. The host
-    runs the dims sorted by basis order (TUNING §2.6). Signed int32."""
-    words = [0, 0]
+def _int32(w: int) -> int:
+    """An unsigned 32-bit word as the signed int32 spec data type."""
+    return w - (1 << 32) if w >= 1 << 31 else w
+
+
+def pack_x_col(perm) -> dict[str, int]:
+    """Spec ids 18, 19, 24-27 (SPEC_X_COL_0 .. _5): the column of x holding
+    shader dim d (perm[d]) in bits 5*(d%6).. of word d//6. The host runs the
+    dims sorted by basis order (TUNING §2.6)."""
+    words = [0] * len(X_COL_FIELDS)
     for d, col in enumerate(perm):
-        words[d // 8] |= col << (4 * (d % 8))
-    return tuple(w - (1 << 32) if w >= 1 << 31 else w for w in words)
+        words[d // 6] |= col << (5 * (d % 6))
+    return dict(zip(X_COL_FIELDS, words))
 
 
-def pack_degp1(degp1s) -> tuple[int, int]:
-    """Spec ids 9 / 16 (SPEC_DEGP1_LO / _HI): dim d's degp1 in bits
-    4*(d%8).. of LO (d < 8) or HI, 0 where degp1 > 15 (that dim's Horner
-    then loops). Signed int32, the spec data type."""
-    words = [0, 0]
+def pack_degp1(degp1s) -> dict[str, int]:
+    """Spec ids 9, 16, 22, 23 (SPEC_DEGP1_0 .. _3): dim d's degp1 in bits
+    4*(d%8).. of word d//8, 0 where degp1 > 15 (that dim's Horner then
+    loops). Signed int32, the spec data type."""
+    words = [0] * len(DEGP1_FIELDS)
     for d, g in enumerate(degp1s):
         if g <= 15:
             words[d // 8] |= g << (4 * (d % 8))
-    return tuple(w - (1 << 32) if w >= 1 << 31 else w for w in words)
+    return dict(zip(DEGP1_FIELDS, map(_int32, words)))
 
-# Apply meta UBO (binding 5, std430): 4 scalars + 9 per-dim arrays, indexed
-# by shader dim (TUNING §2.6). §1.7.
+
+def pack_identity_mask(identity) -> int:
+    """Spec id 10 (SPEC_IDENTITY_MASK): bit d set where dim d's table is the
+    shared identity table. Signed int32."""
+    return _int32(sum(1 << d for d, i in enumerate(identity) if i))
+
+# Apply meta UBO (binding 5, std430): 4 scalars, then a record of the 9
+# per-dim fields for each shader dim (TUNING §2.6). _AM[field] selects that
+# field of every record. §1.7.
 _APPLY_FIELDS = ('coef_period', 'order', 'degp1', 'stride', 'table_period',
                  'primal_extent', 'pstride', 'coef_offset', 'table_offset')
 APPLY_META_INTS = 4 + len(_APPLY_FIELDS) * MAX_NDIM
-_AM = {name: slice(4 + i * MAX_NDIM, 4 + (i + 1) * MAX_NDIM)
+_AM = {name: slice(4 + i, APPLY_META_INTS, len(_APPLY_FIELDS))
        for i, name in enumerate(_APPLY_FIELDS)}
 
 # Encode-family meta UBO (binding 4): n_samples, B, n_channels, stride,

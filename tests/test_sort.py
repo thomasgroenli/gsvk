@@ -46,6 +46,16 @@ class Encode(unittest.TestCase):
         x = np.stack([self.rng.uniform(-5, 15, 4000) for _ in kvs], 1).astype(np.float32)
         self.check(kvs, x)
 
+    def test_max_ndim(self):
+        """MAX_NDIM axes of different knot counts: every per-dim slot of the
+        encode meta (n_knots, kv_offset) is read. Intervals of 0.5 to 1.5,
+        so float32 rounding in the wrap stays well inside the fraction
+        tolerance (a random knot pair can be 1e-3 apart)."""
+        kvs = [np.cumsum(self.rng.uniform(0.5, 1.5, n)).astype(np.float32)
+               for n in self.rng.integers(2, 9, gsvk.MAX_NDIM)]
+        x = np.stack([self.rng.uniform(-5, 15, 3000) for _ in kvs], 1).astype(np.float32)
+        self.check(kvs, x)
+
     def expect(self, kv, x, intervals, fracs):
         x = np.array(x, np.float32)[:, None]
         self.check([kv], x)
@@ -173,6 +183,14 @@ class Histogram(unittest.TestCase):
         """B > SCAN_TILE exercises all three scan passes across workgroups."""
         kvs = [np.arange(n + 1, dtype=np.float32) for n in (40, 30, 11)]  # B = 13200
         x = np.stack([self.rng.uniform(0, len(kv) - 1, 30000) for kv in kvs], 1)
+        self.check(kvs, x)
+
+    def test_max_ndim(self):
+        """The composite key over MAX_NDIM axes, most of one interval."""
+        n = np.ones(gsvk.MAX_NDIM, int)
+        n[self.rng.choice(gsvk.MAX_NDIM, 5, replace=False)] = (7, 5, 4, 3, 2)   # B = 840
+        kvs = [np.arange(m + 1, dtype=np.float32) for m in n]
+        x = np.stack([self.rng.uniform(-m, 2 * m, 20000) for m in n], 1)
         self.check(kvs, x)
 
     def test_negative_coordinates_non_pow2(self):

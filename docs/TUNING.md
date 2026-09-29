@@ -214,12 +214,52 @@ with the same no-eviction policy. Apply has one slot per direction (§2.4):
 16 fields for the forward, 13 for the adjoint (`gsvk._abi.FWD_SPEC` /
 `ADJ_SPEC`, which also give each field's constant id).
 
-### 1.7 `MAX_NDIM = 16` (= `NTM_MAX_NDIM`)
+### 1.7 `MAX_NDIM = 32`
 
-Per-call `ndim` ceiling, matched to the NTM-wide tensor cap. Sizes the
-per-dim arrays in both meta UBOs: apply meta is `4 + 9 × MAX_NDIM`
-int32 = 592 bytes, encode meta is `4 + 2 × MAX_NDIM` int32 = 144 bytes
-(gsvk; `gsvk/_abi.py`, checked against the SPIR-V by tests/test_abi.py).
+Per-call `ndim` ceiling. Sizes the per-dim arrays in both meta UBOs:
+apply meta is `4 + 9 × MAX_NDIM` int32 = 1168 bytes, encode meta is
+`4 + 2 × MAX_NDIM` int32 = 272 bytes (gsvk; `gsvk/_abi.py`, checked
+against the SPIR-V by tests/test_abi.py). It also sizes apply's per-dim
+spec words.
+
+**gsvk: 32, up from 16.** The C kernel's cap was the NTM-wide tensor cap
+(`NTM_MAX_NDIM`), 16. gsvk has no such cap, and 32 is where more dims
+stop meaning anything:
+- **The primal fits one storage buffer** (< 4 GiB, so < 2³⁰ floats): at
+  most 30 dims can have an extent of 2 or more.
+- **The combo count is an int32:** Π order ≤ INT32_MAX (validated) allows
+  at most 31 dims of order ≥ 2.
+- **The identity mask** (spec id 10) is one int32, bit d for dim d, so it
+  holds 32 dims (dim 31 is the sign bit).
+
+The per-dim spec words were sized for 16 dims (two words each). They are
+now: degp1 in 4 bits, 8 dims a word (spec ids 9, 16, 22, 23, §2.1); x's
+column in 5 bits, 6 dims a word (ids 18, 19, 24–27, §2.6). Both still
+fold at compile time once the dim loops unroll.
+
+**Apply meta as a record per dim.** The apply meta used to hold one
+MAX_NDIM-long array per field. At MAX_NDIM = 32 that spread a call's reads
+over twice the bytes, and the 1D adjoint ran 1.6–1.8% slower on both GPUs
+with SASS identical except for the constant offsets. Now each dim's nine
+fields are one 36-byte record (`meta.dim[d]`), so the bytes a call reads
+no longer depend on MAX_NDIM. Encode's two per-dim arrays stay arrays.
+
+**Cost of the raise, measured.** RTX 3090 and RTX A6000, 1e6 sorted
+samples, GPU median of interleaved bursts, both builds in one process, and
+each pair run in both orders. An A/A control (the old build against a copy
+of itself) moved ±0.9%.
+- The forward, 1D–16D (order 4 to 4D, 2 at 8D; 4 / 32 ch): within ±1.3%,
+  no consistent sign.
+- The adjoint at 1D, 2D, 4D, 8D, 12D and 16D: within ±1.4%, no consistent sign.
+- The 3D adjoint (order 4, 4 ch): 1.4–1.6% slower in all four runs. Its
+  SASS has the same instruction and register counts and the same mix,
+  scheduled differently after the spec-word change. It was not pursued.
+
+Correctness at ndim 9, 12, 16, 17, 24 and 32: random order patterns,
+shuffled so the column map crosses every spec word; mixed degrees, tables
+and strides; NaN rows; both directions. 2,808 checks over 13 knob settings
+on the RTX 3090, none failing. The adjoint fuzz grid (§1.11) passed
+13,688 / 13,688 for both grouped builds.
 
 **Both metas ride std430 UBOs** — apply at set=0, binding=5; encode at
 set=0, binding=4. One persistently-mapped buffer per ring slot,
@@ -230,12 +270,11 @@ extension (enabled in both shaders). Keeping std430 means the C-side
 `apply_meta_t` / `encode_meta_t` structs are bytewise identical to the
 GLSL blocks — no per-variant packers.
 
-**Why neither meta uses push constants.** Apply's 480-byte block exceeds
-the 128-byte `maxPushConstantsSize` floor (AMD Radeon 610M integrated,
-plenty of mobile/Intel) regardless of MAX_NDIM choice. Encode's 144-byte
-block at MAX_NDIM=16 also exceeds the floor; at MAX_NDIM=14 it'd fit
-exactly, but capping encode lower than apply just to keep push constants
-adds complexity for no measured win. Measurement showed UBO ≈ PC within
+**Why neither meta uses push constants.** Both blocks exceed the 128-byte
+`maxPushConstantsSize` floor (AMD Radeon 610M integrated, plenty of
+mobile/Intel). Apply's did at any MAX_NDIM. Encode's fit only at
+MAX_NDIM ≤ 14, and capping encode below apply just to keep push constants
+added complexity for no measured win. Measurement showed UBO ≈ PC within
 ±2% on NVIDIA (RTX 4070, 5 trials/path) and UBO **+4% faster** than PC
 on the AMD 610M for 1D fwd (with non-overlapping spreads), identical
 elsewhere. With no measured device favoring PC, the dual-path machinery
@@ -813,9 +852,9 @@ After hints, vulkan_tuned 3D fwd went from 25% slower than CUDA to tied.
 `[[unroll]]` annotates loops bounded by NDIM / N_CHANNELS / TILE_K spec
 consts. The combo loop stays `[[loop]]` (runtime bound `meta.num_combos`).
 
-**gsvk: Horner degree per dim (`SPEC_DEGP1_LO` / `_HI`, spec ids 9 / 16).**
+**gsvk: Horner degree per dim (`SPEC_DEGP1_0` .. `_3`, spec ids 9, 16, 22, 23).**
 - **The old limitation.** Horner used to unroll only when every dim shared one degp1. With mixed degrees, every factor evaluation ran a loop bounded by `meta.degp1[d]`.
-- **The change.** Each dim's degp1 now sits in 4 bits: dims 0–7 in id 9, dims 8–15 in id 16. A value above 15 stores 0, and that dim keeps the loop. `spec_degp1(d)` folds once the dim loops unroll, the same way `SPEC_IDENTITY_MASK` does. The driver then unrolls each dim's spec-bounded Horner.
+- **The change.** Each dim's degp1 now sits in 4 bits, 8 dims a word: dims 0–7 in id 9, 8–15 in id 16, 16–23 in id 22, 24–31 in id 23. A value above 15 stores 0, and that dim keeps the loop. `spec_degp1(d)` folds once the dim loops unroll, the same way `SPEC_IDENTITY_MASK` does. The driver then unrolls each dim's spec-bounded Horner.
 - **Unrolling check.** A guarded fixed-length unroll measured the same, which confirms the driver unrolls the spec-bounded form.
 - **Registers.** No variant spills. Mixed variants use 0–7 more registers, and uniform degrees compile as before.
 
@@ -1110,7 +1149,7 @@ Unsorted, a problem's cost therefore depended on the order of the caller's axes.
 **What the host does.**
 - `Kernel.prepare` runs the dims in descending order of basis order. The sort is stable, so equal orders keep the caller's order, and uniform orders are unchanged.
 - The per-dim meta arrays and the per-dim spec constants (degp1 nibbles, identity mask, combo split, dim-0 cache size) are filled in that order.
-- The shader reads x through a column map in spec constants 18 / 19 (`SPEC_X_COL_LO` / `_HI`, 4 bits per dim), so the index folds at compile time.
+- The shader reads x through a column map in spec constants 18, 19, 24–27 (`SPEC_X_COL_0` .. `_5`, 5 bits per dim, 6 dims a word), so the index folds at compile time.
 - **Why not a meta array.** A first version read the map from the meta UBO. That put a dependent UBO load in front of every x load, and cost small dispatches (4096 samples, 4 ch) 6–14% in the forward. At 1e6 samples it was within 0.6%.
 - **Variants.** Uniform orders always get the identity map, so they add no pipeline variants.
 - A problem whose axes are permuted gets the same pipeline up to the column map, and a bit-identical forward. `test_apply.py::test_dim_order_independent` checks that across all six orders of a 4 / 2 / 1 problem.
@@ -1431,6 +1470,13 @@ code changes.
 - **NVIDIA subgroupMin / subgroupMax miscompile (gsvk)**: §1.11 describes
   the cause and the workaround. Re-check newer drivers with the SASS scan
   there. Once fixed, the plain module can have CLUSTER_ADD on NVIDIA again.
+- **Per-thread state past ~10 dims (gsvk)**: the sample loader holds
+  every dim's interval, fraction and primal offset before the combo loop
+  folds the order-1 tail (§2.6) into one partial product. With an order-1
+  tail, 12D and 16D compile to 72–128 registers (RTX 3090, 4 / 32 ch) and
+  already spill a little to local memory. Folding each tail dim as its
+  column loads would keep only the NACT dims live. The defaults (TILE_K,
+  WG, channel tiers) were also measured at 1–4 dims only.
 - **Multi-pass perf-query support**: would require save/restore of
   primal across passes (adj is non-idempotent under multi-submit).
   Currently the kernel only profiles the maximal single-pass counter

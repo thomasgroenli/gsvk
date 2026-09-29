@@ -27,7 +27,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_scalar_block_layout : enable
 
-#define MAX_NDIM 16
+#define MAX_NDIM 32
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 4, std430) uniform Meta {

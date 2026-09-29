@@ -452,7 +452,7 @@ void main() {
          * Every lane steps the same combos, so the loop control around the
          * scatter's subgroup operations is subgroup-uniform. */
         int n_outer = (NDIM == 1) ? 1
-                    : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
+                    : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
         int idx_d[NDIM];
         [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
         float wpart[NDIM][TILE_K];
@@ -474,7 +474,7 @@ void main() {
               wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
               prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
           }
-          [[loop]] for (int i0b = 0; i0b < meta.order[0]; i0b += I0_UNROLL)   /* see forward */
+          [[loop]] for (int i0b = 0; i0b < meta.dim[0].order; i0b += I0_UNROLL)   /* see forward */
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
             int i0 = i0b + j;
             float weight[TILE_K];
@@ -520,7 +520,7 @@ void main() {
           [[unroll]] for (int d = 1; d < NACT; d++) {
               top = d;
               idx_d[d]++;
-              if (idx_d[d] < meta.order[d]) break;
+              if (idx_d[d] < meta.dim[d].order) break;
               idx_d[d] = 0;
           }
         }
@@ -553,7 +553,7 @@ void main() {
          * Every lane steps the same combos, so the loop control around the
          * scatter's subgroup operations is subgroup-uniform. */
         int n_outer = (NDIM == 1) ? 1
-                    : (meta.order[0] > 0 ? meta.num_combos / meta.order[0] : 0);
+                    : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
         int idx_d[NDIM];
         [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
         float wpart[NDIM][TILE_K];
@@ -575,7 +575,7 @@ void main() {
               wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
               prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
           }
-          [[loop]] for (int i0b = 0; i0b < meta.order[0]; i0b += I0_UNROLL)   /* see forward */
+          [[loop]] for (int i0b = 0; i0b < meta.dim[0].order; i0b += I0_UNROLL)   /* see forward */
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
             int i0 = i0b + j;
             float weight[TILE_K];
@@ -621,7 +621,7 @@ void main() {
           [[unroll]] for (int d = 1; d < NACT; d++) {
               top = d;
               idx_d[d]++;
-              if (idx_d[d] < meta.order[d]) break;
+              if (idx_d[d] < meta.dim[d].order) break;
               idx_d[d] = 0;
           }
         }

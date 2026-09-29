@@ -51,10 +51,10 @@
      * [0, primal_extent)), the wrap is a no-op. */
     int p_off_base[TILE_K][NDIM];
     [[unroll]] for (int d = 0; d < NDIM; d++) {
-        int order_d  = meta.order      [d];
-        int degp1_d  = meta.degp1      [d];
-        int co_d     = meta.coef_offset[d];
-        int cper_d   = meta.coef_period[d];
+        int order_d  = meta.dim[d].order;
+        int degp1_d  = meta.dim[d].degp1;
+        int co_d     = meta.dim[d].coef_offset;
+        int cper_d   = meta.dim[d].coef_period;
         [[unroll]] for (int k = 0; k < TILE_K; k++) {
             int coef_row = positive_modulo(ix_int[k][d], cper_d);
             p_off_base[k][d] = co_d + coef_row * order_d * degp1_d;
