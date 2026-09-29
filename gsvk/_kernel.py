@@ -520,7 +520,7 @@ class Kernel:
                            if adjoint else 0)
         if not (adjoint and self.cluster_add_ok):
             cluster_add = 0
-        tile_k = knobs.tile_k_value(ndim, bool(cluster_add) and self.group_reduce)
+        tile_k = knobs.tile_k_value(ndim, bool(cluster_add) and self.group_reduce, n_channels)
         # v5-addressing fold (spec ids 7, 8): bake a table_period / stride
         # shared by every dim; 0 / INT32_MAX select the general UBO path.
         periods = {b.table.shape[0] for b in tpb}

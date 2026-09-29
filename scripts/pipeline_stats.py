@@ -40,7 +40,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4),
     with CLUSTER_ADD on in the adjoint."""
     mcc, reg = knobs.channel_tier(n_channels, ndim)
-    tk = knobs.tile_k_value(ndim, adjoint and n_channels <= 256 and grouped)
+    tk = knobs.tile_k_value(ndim, adjoint and n_channels <= 256 and grouped, n_channels)
     v = dict(ndim=ndim, max_cached_ch=mcc, tile_k=tk,
              wg_size=wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), smem_floats=1,
              max_register_ch=reg, table_period=1, stride=1,

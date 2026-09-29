@@ -76,15 +76,17 @@ class Knobs(unittest.TestCase):
             self.assertEqual(f(3, 4, 1, 1, False, 4), 0)
 
     def test_tile_k_policy(self):
-        f = knobs.tile_k_value     # (ndim, grouped_scatter)
+        f = knobs.tile_k_value     # (ndim, grouped_scatter, n_channels)
         with mock.patch.dict(os.environ):
             os.environ.pop('GS_VK_TUNED_TILE_K', None)
             reset_knobs()
             try:
                 self.assertEqual([f(d) for d in (1, 2, 3, 4)], [2, 2, 1, 1])
                 self.assertEqual([f(d, True) for d in (1, 2, 3, 4)], [2, 2, 2, 2])
-                m = knobs.GROUPED_TILE_K2_MAX_NDIM
-                self.assertEqual([f(d, True) for d in (m, m + 1, 32)], [2, 1, 1])
+                m = knobs.GROUPED_TILE_K2_FEW_CH_MAX_NDIM
+                self.assertEqual([f(d, True, 4) for d in (m, m + 1, 32)], [2, 1, 1])
+                self.assertEqual([f(d, True, 5) for d in (m + 1, 32)], [2, 2])
+                self.assertEqual(f(32, False, 32), 1)
             finally:
                 reset_knobs()
         with self.knob_env({'GS_VK_TUNED_TILE_K': '3'}):

@@ -24,14 +24,14 @@ exposes more per-thread instruction-level parallelism (independent
 dependency chains in the combo loop) but linearly grows per-thread live
 state (`acc[K][N_CHANNELS]` / `dv[K][N_CHANNELS]`), risking register spill.
 
-Default from `tile_k_value(ndim, grouped_scatter)`:
+Default from `tile_k_value(ndim, grouped_scatter, n_channels)`:
 
 | ndim | forward; adjoint without the grouped scatter | adjoint, grouped scatter |
 |---|---|---|
 | 1 | 2 | 2 |
 | 2 | 2 | 2 |
-| 3–12 | 1 | 2 |
-| ≥ 13 | 1 | 1 |
+| 3–16 | 1 | 2 |
+| ≥ 17 | 1 | 2 with more than 4 channels, else 1 |
 
 Override via `GS_VK_TUNED_TILE_K`.
 
@@ -71,19 +71,28 @@ samples, order 4, SG_FULL on, GPU minimum against K=1:
   cases), so those keep K=1.
 - 1D / 2D keep K=2 there too, although it costs 1–6% from 4 channels
   (and gains 7–11% at 1 channel).
-- **Up to 12 dims** (`GROUPED_TILE_K2_MAX_NDIM`). K doubles per-thread
-  state that already grows with ndim (§7). RTX 3090, orders 4,4,4 plus an
-  order-1 tail, SG_FULL on, GPU median against K=1, two runs each:
+- **Few channels, many dims.** K=2 halves the trees, not the per-sample
+  column loads, which grow with ndim. With at most 4 channels K=2 stops at
+  `GROUPED_TILE_K2_FEW_CH_MAX_NDIM` = 16 dims; with more it runs at any
+  ndim. RTX 3090, orders 4,4,4 plus order-1 dims (64 combos), 1e6 sorted
+  samples, K=2 against K=1, with the order-1 dims folded at load (§2.6):
 
-  | ndim | 4 ch | 32 ch | K=2 registers (4 ch) |
-  |---|---:|---:|---:|
-  | 8 | −11% | −10% | 96 |
-  | 12 | −9% | −11% | 128 |
-  | 13 | +3%, +10% | −10% | 128, spills at 32 ch |
-  | 14–16 | −5% to +14%, but 3–7× in one run each | | 128–168 |
-  | 24, 32 | 15–20× slower | | 255, 2–4 KB spilled |
+  | ndim | 1 ch | 4 ch | 8 ch | 16 ch | 32 ch |
+  |---|---:|---:|---:|---:|---:|
+  | 12 | −20% | −15% | −24% | −21% | −22% |
+  | 16 | −12% | −5% | −20% | −19% | −22% |
+  | 18 | −6% | +4% | −16% | −17% | |
+  | 20 | −6% | +4% | −15% | −17% | −20% |
+  | 24 | +2% | +15% | −12% | −16% | −19% |
+  | 32 | +15% | +26% | −6% | −9% | −14% |
 
-  K=1 timed the same in every run; K=2 from 14D did not.
+  One channel breaks even near 22 dims, so the rule gives up to 6% there
+  (18–22 dims). More combos per sample should favour K=2 further.
+- **Before the fold** every dim's state was live at once, so K=2 grew with
+  ndim: 168 registers from 16D, and from 23D 255 with 2 KB of spill, 9–20×
+  slower (1c60548 capped K=2 at 12 dims for that). Its note of 3–7× outliers
+  at 14–16D was wrong: they did not recur on an idle GPU and came from
+  another process sharing it.
 
 ### 1.2 `WG_SIZE` — workgroup width
 
@@ -1443,7 +1452,7 @@ code changes.
 
 | Env var | Default | Range | Effect |
 |---|---|---|---|
-| `GS_VK_TUNED_TILE_K` | from `tile_k_value(ndim, grouped_scatter)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
+| `GS_VK_TUNED_TILE_K` | from `tile_k_value(ndim, grouped_scatter, n_channels)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
 | `GS_VK_TUNED_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
 | `GS_VK_TUNED_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
 | `GS_VK_TUNED_MAX_WGS` | 65535 | ≥ 1 | Cap on dispatched WG count (grid-stride loop handles overflow) |
