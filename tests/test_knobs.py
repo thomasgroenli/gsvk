@@ -52,7 +52,8 @@ class Knobs(unittest.TestCase):
                     {'GS_VK_TUNED_SMEM_CAP': '4096'}, {'GS_VK_TUNED_CA_MAX_NCH': '100000'},
                     {'GS_VK_TUNED_CA_MAX_NCH': '0'}, {'GS_VK_TUNED_CA_MIN_SPC': '0'},
                     {'GS_VK_TUNED_GROUP_REDUCE': '0', 'GS_VK_TUNED_CA_MIN_SPC': '0'},
-                    {'GS_VK_TUNED_COALESCE_DUAL': '1'}, {'GS_VK_TUNED_COALESCE_DUAL': '0'}):
+                    {'GS_VK_TUNED_COALESCE_DUAL': '1'}, {'GS_VK_TUNED_COALESCE_DUAL': '0'},
+                    {'GS_VK_TUNED_RESIDENCY_CAP': '1', 'GS_VK_TUNED_CA_MAX_NCH': '0'}):
             with self.subTest(env=env), self.knob_env(env):
                 self.probe()
 
@@ -76,21 +77,63 @@ class Knobs(unittest.TestCase):
             self.assertEqual(f(3, 4, 1, 1, False, 4), 0)
 
     def test_tile_k_policy(self):
-        f = knobs.tile_k_value     # (ndim, grouped_scatter, n_channels)
+        f = knobs.tile_k_value     # (ndim, grouped_scatter, n_channels, samples_per_cell, span)
+        dense = 129                # past a K=2 subgroup's default span, 96 + 32
         with mock.patch.dict(os.environ):
             os.environ.pop('GS_VK_TUNED_TILE_K', None)
             reset_knobs()
             try:
                 self.assertEqual([f(d) for d in (1, 2, 3, 4)], [2, 2, 1, 1])
-                self.assertEqual([f(d, True) for d in (1, 2, 3, 4)], [2, 2, 2, 2])
+                self.assertEqual([f(d, True, 4, dense) for d in (1, 2, 3, 4)], [2, 2, 2, 2])
+                # Sparser, a K=2 subgroup spans too many cells: K=1 in every ndim.
+                self.assertEqual([f(d, True, 4, dense - 1) for d in (1, 2, 3, 4)], [1, 1, 1, 1])
+                # The span follows the workgroup and subgroup (WG 64, 64 lanes: 128).
+                self.assertEqual((f(3, True, 4, 100, 64 + 32), f(3, True, 4, 150, 96 + 64)), (2, 1))
                 m = knobs.GROUPED_TILE_K2_FEW_CH_MAX_NDIM
-                self.assertEqual([f(d, True, 4) for d in (m, m + 1, 32)], [2, 1, 1])
-                self.assertEqual([f(d, True, 5) for d in (m + 1, 32)], [2, 2])
-                self.assertEqual(f(32, False, 32), 1)
+                self.assertEqual([f(d, True, 4, dense) for d in (m, m + 1, 32)], [2, 1, 1])
+                self.assertEqual([f(d, True, 5, dense) for d in (m + 1, 32)], [2, 2])
+                self.assertEqual(f(32, False, 32, dense), 1)
             finally:
                 reset_knobs()
         with self.knob_env({'GS_VK_TUNED_TILE_K': '3'}):
-            self.assertEqual(f(4, True), 3)
+            self.assertEqual(f(4, True, 4, 1.0), 3)
+
+    def test_cluster_add_policy(self):
+        f = knobs.cluster_add_default   # (n_channels, n_samples, extents, grouped, subgroup)
+        thr = knobs.CA_MIN_SAMPLES_PER_CELL
+        with mock.patch.dict(os.environ):
+            os.environ.pop('GS_VK_TUNED_CA_MIN_SPC', None)
+            reset_knobs()
+            try:
+                for extents in ((64,), (8, 8), (4, 4, 4)):   # the same threshold in every ndim
+                    n = 64 * thr
+                    self.assertEqual((f(4, n, extents, True), f(4, n - 1, extents, True)), (1, 0))
+                self.assertEqual(f(4, 64 * 32, (64,), True, 64), 0)   # a subgroup's worth
+                self.assertEqual(f(4, 64 * 64, (64,), True, 64), 1)
+                p = knobs.CA_MIN_SAMPLES_PER_CELL_PLAIN
+                self.assertEqual((f(4, 64 * p, (64,)), f(4, 64 * p - 1, (64,))), (1, 0))
+                self.assertEqual(f(257, 10**6, (8,), True), 0)
+            finally:
+                reset_knobs()
+
+    def test_residency_cap_policy(self):
+        f = knobs.residency_cap     # (adjoint, cluster_add, primal_bytes, sm_count)
+        big = knobs.RESIDENCY_CAP_MIN_PRIMAL_BYTES
+        with mock.patch.dict(os.environ):
+            os.environ.pop('GS_VK_TUNED_RESIDENCY_CAP', None)
+            reset_knobs()
+            try:
+                self.assertEqual(f(True, 0, big, 82), 82)
+                self.assertEqual(f(True, 0, big - 1, 82), 0)
+                self.assertEqual(f(True, 1, big, 82), 0)    # CLUSTER_ADD on: needs occupancy
+                self.assertEqual(f(False, 0, big, 82), 0)   # the forward
+                self.assertEqual(f(True, 0, big, 0), 0)     # no SM count
+            finally:
+                reset_knobs()
+        with self.knob_env({'GS_VK_TUNED_RESIDENCY_CAP': '1'}):
+            self.assertEqual(f(True, 0, 4, 82), 82)
+        with self.knob_env({'GS_VK_TUNED_RESIDENCY_CAP': '0'}):
+            self.assertEqual(f(True, 0, big, 82), 0)
 
     def test_full_subgroups_policy(self):
         f = knobs.full_subgroups   # (wg_size, subgroup_size, cluster_add, grouped)

@@ -163,6 +163,19 @@ def _extension_names(phys) -> set[str]:
     return {cstr(e.extensionName) for e in arr}
 
 
+def _sm_count(phys, exts: set[str]) -> int:
+    """Streaming multiprocessors, from VK_NV_shader_sm_builtins; 0 where the
+    device does not report them (knobs.residency_cap is then off)."""
+    if 'VK_NV_shader_sm_builtins' not in exts:
+        return 0
+    sm = vk.VkPhysicalDeviceShaderSMBuiltinsPropertiesNV(
+        sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV)
+    p2 = vk.VkPhysicalDeviceProperties2(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                        pNext=void_ptr(sm))
+    vk.vkGetPhysicalDeviceProperties2(phys, p2.ref)
+    return int(sm.shaderSMCount)
+
+
 def _pick_queue_family(phys) -> int:
     """First compute-or-transfer family, preferring compute+graphics (ntm's rule)."""
     n = vk.uint32()
@@ -238,6 +251,7 @@ class Device:
         # Optional extensions worth opting into — same probe as ntm:
         # atomic-float adjoint, push descriptors, performance counters.
         exts = _extension_names(phys)
+        self.sm_count = _sm_count(phys, exts)
         af = vk.VkPhysicalDeviceShaderAtomicFloatFeaturesEXT(
             sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT)
         pq = vk.VkPhysicalDevicePerformanceQueryFeaturesKHR(

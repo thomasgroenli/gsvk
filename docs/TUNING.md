@@ -24,14 +24,17 @@ exposes more per-thread instruction-level parallelism (independent
 dependency chains in the combo loop) but linearly grows per-thread live
 state (`acc[K][N_CHANNELS]` / `dv[K][N_CHANNELS]`), risking register spill.
 
-Default from `tile_k_value(ndim, grouped_scatter, n_channels)`:
+Default from `tile_k_value(ndim, grouped_scatter, n_channels, samples_per_cell)`:
 
 | ndim | forward; adjoint without the grouped scatter | adjoint, grouped scatter |
 |---|---|---|
-| 1 | 2 | 2 |
-| 2 | 2 | 2 |
-| 3–16 | 1 | 2 |
-| ≥ 17 | 1 | 2 with more than 4 channels, else 1 |
+| 1 | 2 | 2 above 128 samples per cell, else 1 |
+| 2 | 2 | 2 above 128 samples per cell, else 1 |
+| 3–16 | 1 | 2 above 128 samples per cell, else 1 |
+| ≥ 17 | 1 | 2 above 128 samples per cell with more than 4 channels, else 1 |
+
+128 is a K=2 subgroup's span at the defaults, WG_SIZE + subgroup size
+(96 + 32); the host uses the actual sizes.
 
 Override via `GS_VK_TUNED_TILE_K`.
 
@@ -55,7 +58,8 @@ re-sweep on new hardware.
 **The adjoint's grouped scatter (gsvk).** With CLUSTER_ADD on in the
 grouped module, a lane sums its TILE_K samples before each combo's shuffle
 tree (§1.11), so K=2 runs half the trees per sample. RTX A6000, 1e6 sorted
-samples, order 4, SG_FULL on, GPU minimum against K=1:
+samples, order 4, SG_FULL on, 244+ samples per cell (the bench's extents),
+GPU minimum against K=1:
 
 | ndim | 1 ch | 4 ch | 8 ch | 16 ch | 32 ch |
 |---|---:|---:|---:|---:|---:|
@@ -71,6 +75,29 @@ samples, order 4, SG_FULL on, GPU minimum against K=1:
   cases), so those keep K=1.
 - 1D / 2D keep K=2 there too, although it costs 1–6% from 4 channels
   (and gains 7–11% at 1 channel).
+- **Samples per cell.** A lane's TILE_K samples are a workgroup apart
+  (`sn = chunk_base + k · WG_SIZE + tid`), so a K=2 subgroup holds two
+  32-sample runs that span WG_SIZE + 32 = 128 consecutive samples at WG
+  96. With no more samples per cell than that span, some subgroups cover
+  three or more cells, classify as mixed and scatter per lane, where
+  same-address atomics serialise. So the grouped scatter takes K=2 only
+  above the span, in every ndim, and K=1 otherwise. RTX 3090, 1e6 sorted
+  samples, order 4, 4 ch, CLUSTER_ADD on, adjoint ms, K=2 / K=1:
+
+  | samples per cell | 1D | 2D | 3D | 4D |
+  |---|---|---|---|---|
+  | 32–37 | 0.36 / 0.059 | 1.46 / 0.165 | 5.35 / 0.61 | 20.4 / 1.97 |
+  | 64–72 | 0.35 / 0.045 | 1.39 / 0.132 | 4.98 / 0.50 | 17.4 / 1.77 |
+  | 96–131 | 0.16 / 0.044 | 0.136 / 0.122 | 0.380 / 0.480 | 5.40 / 1.69 |
+  | 150–192 | 0.040 / 0.042 | 0.098 / 0.119 | 0.347 / 0.476 | 1.34 / 1.63 |
+  | 256 | 0.039 / 0.042 | 0.096 / 0.118 | 0.325 / 0.460 | 1.25 / 1.58 |
+
+  The crossover is the span: 1D at 128 and 2D at 127 samples per cell
+  still favour K=1 (by 4% and 10%), 3D at 131 favours K=2 (by 26%). A
+  first threshold of 150 cost 3D at 131 25%.
+
+  The bench's extents gave 244+ samples per cell, where this never shows;
+  `bench_apply.py --spc` sweeps it (found by another session, gsvk-53).
 - **Few channels, many dims.** K=2 halves the trees, not the per-sample
   column loads, which grow with ndim. With at most 4 channels K=2 stops at
   `GROUPED_TILE_K2_FEW_CH_MAX_NDIM` = 16 dims; with more it runs at any
@@ -190,6 +217,41 @@ effect. The numbers above are steady-state across `--repeat=10` (late
 repeats fully ramped). `nvidia-smi -lgc/-lmc` clock-locking is not
 permitted for the current user, so ramp-controlled `--repeat` + matched
 within-session A/B is the only reliable protocol here.
+
+**gsvk: residency cap for per-lane-atomic adjoints.** An adjoint with
+CLUSTER_ADD off scatters with per-lane atomics, which are fire-and-forget.
+On a large primal, full occupancy floods the memory system with them, and
+fewer resident workgroups finish sooner. `knobs.residency_cap` runs such an
+adjoint at one workgroup per SM (grid x × y) once the primal reaches
+`RESIDENCY_CAP_MIN_PRIMAL_BYTES` = 96 MiB. The SM count comes from
+`VK_NV_shader_sm_builtins` (82 on the RTX 3090, 84 on the A6000); where it
+is not reported, there is no cap. `GS_VK_TUNED_RESIDENCY_CAP` overrides.
+
+What decides it is the primal's size, not channels or sort order. RTX 3090,
+3D, order 4, 1e6 sorted samples, CLUSTER_ADD off, one workgroup per SM
+against uncapped:
+
+| primal | 4 ch | 16 ch |
+|---|---:|---:|
+| 16–32 MiB | 1.06–1.12 | |
+| 64 MiB | 0.95 | 1.04 |
+| 128 MiB | 0.36 | 0.37 |
+| 255–511 MiB | | 0.14–0.18 |
+
+- **Sorted or not, 2D–16D:** at a 268 MiB primal, two workgroups per SM ran
+  0.24–0.58× uncapped (4D unsorted 0.29×, 32 channels 0.24×). Gains kept
+  growing to one workgroup per SM and, in some configs, to half, with half
+  the SMs idle: the memory system is the bottleneck, not the SMs.
+- **Not L2 capacity alone:** a 17 MiB primal, three times the 6 MB L2,
+  does not gain. The switch between 64 and 128 MiB suggests translation
+  (TLB) reach; the driver exposes no counters to confirm it.
+- **Not same-address contention:** dense primals with CLUSTER_ADD forced
+  off (64 KiB, every lane of a cell on one address) moved 0.8–1.1× under
+  any cap.
+- **Everything else wants occupancy:** CLUSTER_ADD-on adjoints ran up to
+  2.7× slower at two workgroups per SM, and dense forwards up to 5×.
+  Sparse sorted forwards gained up to 30% at four to eight workgroups per SM;
+  they keep the natural count for now (§7).
 
 ### 1.5 `TIMELINE_SPIN_BUDGET_NS = 64 µs`
 
@@ -787,19 +849,23 @@ The fault came back with the combo-loop work of §2.5, at a tile inside the guar
 
 **CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on when
 the average number of samples per primal cell reaches
-`CA_MIN_SAMPLES_PER_CELL` (`knobs.py`), with `n_channels ≤ 256`. The
-threshold is 48 in 1D, 32 in 2D and 16 in 3D and above; subgroups wider
-than 32 lanes need at least one subgroup's worth. The plain module keeps
-32.
+`CA_MIN_SAMPLES_PER_CELL` = 16 (`knobs.py`) in every ndim, with
+`n_channels ≤ 256`; subgroups wider than 32 lanes need at least one
+subgroup's worth. The plain module keeps 32.
 
-Sweep on an RTX 3090, sorted, 4 channels (CLUSTER_ADD = 1 vs 0):
+Below 150 samples per cell the grouped scatter runs at TILE_K 1 (§1.1).
+There, RTX 3090, sorted, 4 channels, CLUSTER_ADD = 1 against 0:
 
-| ndim | below the threshold | at or above the threshold |
-|---|---|---|
-| 1 | +6% at 16/cell, +3% at 32 | −8% at 48 |
-| 2 | +3% at 8, +0..3% at 16 | −1% at 32 |
-| 3 | +0.5% at 8 | −15% at 16, −66% at 24 |
-| 4 | −1% at 8 | −12% at 16, −86% at 32 |
+| ndim | below 16 | 16 | 20–27 | 28–37 |
+|---|---|---|---|---|
+| 1 | +1% at 8 | −19% | −66% at 24 | −86% at 32 |
+| 2 | +1% at 8, −4% at 12 | −20% | −47% at 20, −68% at 24 | −82% at 28, −90% at 32 |
+| 3 | +2% at 8, 0% at 12 | −17% | −47% at 21, −68% at 24 | −89% at 32 |
+| 4 | +1% at 8, 0% at 13 | −13% | −48% at 21, −80% at 27 | −90% at 37 |
+
+The former 1D and 2D thresholds (48, 32) were measured at TILE_K 2, where
+a subgroup spans four times as many samples, and CLUSTER_ADD paid only
+from there.
 
 **Rejected alternatives:**
 
@@ -1456,6 +1522,7 @@ code changes.
 | `GS_VK_TUNED_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
 | `GS_VK_TUNED_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
 | `GS_VK_TUNED_MAX_WGS` | 65535 | ≥ 1 | Cap on dispatched WG count (grid-stride loop handles overflow) |
+| `GS_VK_TUNED_RESIDENCY_CAP` | on for per-lane-atomic adjoints from a 96 MiB primal, where the SM count is known | `0`, `1` | *New in gsvk.* One workgroup per SM (grid x × y); `0` disables, `1` applies it at any primal size. See §1.4 |
 | `GS_VK_TUNED_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |
 | `GS_VK_TUNED_PERF` | unset | any value enables | Print HW counters for every (ndim, direction) on its first apply call. Requires the driver to support `VK_KHR_performance_query` |
 | `GS_VK_TUNED_CACHE_DIR` | unset | directory path | Persist the per-device `VkPipelineCache` blob across runs. File name `gs_vk_pipeline_cache_v<vendor>_d<device>_dv<driver>.bin` under the given dir. Saves ~5 ms × first-call-per-variant of cold-start SPIR-V → SASS compile after the first run. Driver validates and silently rejects stale blobs on load |
@@ -1474,7 +1541,7 @@ code changes.
 | `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
-| `GS_VK_TUNED_CA_MIN_SPC` | 48 / 32 / 16 (1D / 2D / ≥3D) with the grouped module, 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
+| `GS_VK_TUNED_CA_MIN_SPC` | 16 with the grouped module, 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
 | `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Take the allocated-descriptor-set apply path even when `VK_KHR_push_descriptor` is present. Like a device without the extension, this also makes encode / histogram / permute unavailable. |
@@ -1514,14 +1581,17 @@ code changes.
 - **NVIDIA subgroupMin / subgroupMax miscompile (gsvk)**: §1.11 describes
   the cause and the workaround. Re-check newer drivers with the SASS scan
   there. Once fixed, the plain module can have CLUSTER_ADD on NVIDIA again.
-- **Residency of atomic-bound adjoints (gsvk)**: with CLUSTER_ADD off
-  and many combos (16D, 8 active order-2 dims, 4 ch, RTX 3090), capping
-  resident workgroups at 82 SMs × 6 made the adjoint 16–25% faster than
-  the occupancy limit allows (82.9 → 70.0 ms before §2.6's fold,
-  88.4 → 66.6 ms after), since fewer per-lane atomics contend in L2. A
-  cap on dispatched workgroups for per-lane-atomic variants wants a sweep
-  over combos, channels and density. The defaults (WG, channel tiers)
-  were also measured at 1–4 dims only.
+- **Density (gsvk)**: the adjoint's regime turns on samples per cell
+  (§1.1, §1.4, §1.11). Open from the 2026-09-29 sweeps:
+  - A lane's TILE_K samples are a workgroup apart. Adjacent samples per
+    lane would let a K=2 subgroup cover 64 contiguous samples, keeping K=2's
+    gain down to about 64 samples per cell.
+  - Below about 16 samples per cell every path scatters per lane at about
+    65–70 G atomics/s, and the adjoint is 13–27× the forward. Only a
+    segmented subgroup reduction over any number of cells would help.
+  - The residency cap was measured on the RTX 3090 only, and sparse sorted
+    forwards gained up to 30% at four to eight workgroups per SM.
+  - The WG and channel-tier defaults were measured at 1–4 dims only.
 - **Multi-pass perf-query support**: would require save/restore of
   primal across passes (adj is non-idempotent under multi-submit).
   Currently the kernel only profiles the maximal single-pass counter

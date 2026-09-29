@@ -101,25 +101,34 @@ def _tile_k_env() -> int | None:
 GROUPED_TILE_K2_FEW_CH_MAX_NDIM = 16
 
 
-def tile_k_value(ndim: int, grouped_scatter: bool = False, n_channels: int = 0) -> int:
+def tile_k_value(ndim: int, grouped_scatter: bool = False, n_channels: int = 0,
+                 samples_per_cell: float = 0.0, k2_span: int = 128) -> int:
     """TILE_K spec const: samples per apply thread. §1.1.
 
     grouped_scatter: the adjoint's grouped CLUSTER_ADD scatter, which sums a
     lane's TILE_K samples before each combo's shuffle tree, so K=2 halves the
-    trees per sample. RTX A6000, 1e6 sorted samples, order 4, 1-32 channels:
-    3D -18..-29% and 4D -13..-20% against K=1; K=3 is no better and K=4
-    collapses from 2D up. It does not halve the per-sample column loads,
-    which grow with ndim, so with few channels the loads win at high ndim:
-    RTX 3090, orders 4,4,4 plus order-1 dims, K=2 against K=1 is -6..-24%
-    from 8 channels at 12-32D, and at <= 4 channels -5..-27% up to 16D but
-    +4..+26% from 18D. Without the grouped scatter the adjoint keeps the
-    forward's rule (sparse cells, CLUSTER_ADD off: K=2 costs up to 4% in
-    3D / 4D)."""
+    trees per sample. RTX A6000, 1e6 sorted samples, order 4, 1-32 channels,
+    at 244+ samples per cell: 3D -18..-29% and 4D -13..-20% against K=1; K=3
+    is no better and K=4 collapses from 2D up.
+    - Samples per cell: a lane's TILE_K samples are a workgroup apart, so a
+      K=2 subgroup's samples span k2_span = WG_SIZE + subgroup size
+      consecutive samples (128 at the adjoint's WG 96 with 32 lanes). With
+      no more samples per cell than that, some subgroups cover three or more
+      cells and scatter per lane: K=2 is 6-10x slower than K=1 at 32-100
+      samples per cell in 1D-4D (RTX 3090, 4 ch), and it wins just past the
+      span (3D at 131). So K=2 only above k2_span, in every ndim.
+    - Channels: K=2 does not halve the per-sample column loads, which grow
+      with ndim. Orders 4,4,4 plus order-1 dims, K=2 against K=1: -6..-24%
+      from 8 channels at 12-32D; at <= 4 channels -5..-27% up to 16D but
+      +4..+26% from 18D.
+    Without the grouped scatter the adjoint keeps the forward's rule (sparse
+    cells, CLUSTER_ADD off: K=2 costs up to 4% in 3D / 4D)."""
     env = _tile_k_env()
     if env is not None:
         return env
-    if grouped_scatter and (n_channels > 4 or ndim <= GROUPED_TILE_K2_FEW_CH_MAX_NDIM):
-        return 2
+    if grouped_scatter:
+        wide = n_channels > 4 or ndim <= GROUPED_TILE_K2_FEW_CH_MAX_NDIM
+        return 2 if wide and samples_per_cell > k2_span else 1
     return 2 if ndim < 3 else 1
 
 
@@ -384,12 +393,15 @@ def cluster_add_env_decision(n_channels: int) -> int | None:
     return 1 if n_channels <= thr else 0
 
 
-# Samples per primal cell from which CLUSTER_ADD pays, by ndim, for the
-# grouped (_grp) adjoint. Measured on sorted input, 4 channels, 32-lane
-# subgroups (RTX 3090): 3D at 24/cell runs 830 -> 242 us with it; 2D costs
-# +33% at 40/cell below 32; 1D breaks even near 48. The per-atomic probe of
-# the plain module pays from about one subgroup's worth (32).
-CA_MIN_SAMPLES_PER_CELL = {1: 48, 2: 32, 3: 16}
+# Samples per primal cell from which CLUSTER_ADD pays for the grouped
+# (_grp) adjoint, at TILE_K 1 (which tile_k_value picks up to a K=2
+# subgroup's span, 128 samples per cell at the defaults). RTX 3090, sorted input, 4 channels, 32-lane
+# subgroups, against per-lane atomics: 0.81x / 0.80x / 0.83x / 0.87x at 16
+# per cell in 1D / 2D / 3D / 4D and 0.10-0.14x at 32; even at 8-13. The
+# former 48 (1D) and 32 (2D) were measured at TILE_K 2. The
+# per-atomic probe of the plain module pays from about one subgroup's worth
+# (32).
+CA_MIN_SAMPLES_PER_CELL = 16
 CA_MIN_SAMPLES_PER_CELL_PLAIN = 32
 
 
@@ -409,7 +421,7 @@ def cluster_add_default(n_channels: int, n_samples: int, primal_extent,
         return 0
     thr = _ca_min_spc_env()
     if thr is None and grouped:
-        thr = CA_MIN_SAMPLES_PER_CELL[min(max(len(primal_extent), 1), 3)]
+        thr = CA_MIN_SAMPLES_PER_CELL
         if subgroup_size > 32:
             thr = max(thr, subgroup_size)
     elif thr is None:
@@ -433,6 +445,32 @@ def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int, grouped: 
     that is partial anyway per lane. §1.11."""
     return int(bool(cluster_add) and grouped and subgroup_size >= 8
                and wg_size % subgroup_size == 0)
+
+
+#: Primal size from which a per-lane-atomic adjoint runs one workgroup per
+#: SM (residency_cap). §1.4.
+RESIDENCY_CAP_MIN_PRIMAL_BYTES = 96 << 20
+
+
+@cache
+def _residency_cap_env() -> int | None:
+    return _int_env('GS_VK_TUNED_RESIDENCY_CAP')
+
+
+def residency_cap(adjoint: bool, cluster_add: int, primal_bytes: int, sm_count: int) -> int:
+    """Most apply workgroups (grid x times y), 0 for no cap. A per-lane-atomic
+    adjoint (CLUSTER_ADD off) on a primal of RESIDENCY_CAP_MIN_PRIMAL_BYTES or
+    more runs one workgroup per SM. Its atomics are fire-and-forget, and at
+    full occupancy they flood the memory system: RTX 3090, 3D, 4 / 16
+    channels, 2.8-7x faster capped at 128 MiB and up, neutral at 64 MiB, 5-12%
+    slower at 32 MiB and below; sorted or not. It needs the SM count
+    (VK_NV_shader_sm_builtins), so it is off elsewhere.
+    GS_VK_TUNED_RESIDENCY_CAP: 0 disables it, 1 applies it at any primal
+    size. §1.4."""
+    env = _residency_cap_env()
+    if not adjoint or cluster_add or sm_count <= 0 or env == 0:
+        return 0
+    return sm_count if env == 1 or primal_bytes >= RESIDENCY_CAP_MIN_PRIMAL_BYTES else 0
 
 
 NVIDIA_VENDOR_ID = 0x10de

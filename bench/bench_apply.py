@@ -22,6 +22,11 @@ gsvk.reference, and the adjoint passes a float64 dot test
 the same GPU (NVIDIA only) and flags GPU-time dispersion (p90/min > 1.25)
 as time-slicing.
 
+The default extents (EXTENT) give 244+ samples per cell. --spc sets the
+average samples per cell instead, extent round((n / spc) ** (1 / ndim)):
+the adjoint's TILE_K, CLUSTER_ADD and residency defaults all turn on density
+(TUNING §1.1, §1.4, §1.11), so sweep it, e.g. --spc 1 16 32 64 256.
+
     python bench/bench_apply.py --device 1 --ndim 1 2 3 4 --channels 4 32 \\
         --mode sync async --json out.json
 """
@@ -113,10 +118,13 @@ def provenance(dev, args) -> dict:
 class Problem:
     """One sorted apply problem plus the host copies the gate needs."""
 
-    def __init__(self, dev, ndim: int, order: int, n: int, n_channels: int, seed: int = 0):
+    def __init__(self, dev, ndim: int, order: int, n: int, n_channels: int, seed: int = 0,
+                 spc: float | None = None):
         rng = np.random.default_rng(seed)
         self.ndim, self.n, self.order, self.n_channels = ndim, n, order, n_channels
-        extent = self.extent = EXTENT.get(ndim, 4)
+        extent = self.extent = (EXTENT.get(ndim, 4) if spc is None
+                                else max(2, round((n / spc) ** (1.0 / ndim))))
+        self.spc = n / extent ** ndim
         kvs = [np.linspace(0, 1, extent + 1, dtype=np.float32) for _ in range(ndim)]
         axes = [gsvk.upload_axis(dev, kv) for kv in kvs]
         self.coefs = [rng.standard_normal((extent, order, order)).astype(np.float32)
@@ -222,7 +230,8 @@ def run_config(dev, prob: Problem, adjoint: bool, args, warm_s: float, gate) -> 
     variant = dict(k.last_apply_variant)
     floor = timed(dev, prob.call(adjoint, floor=True), args, 0.1)
     gpu = gpu_times(dev, fn, args.ts_calls)
-    row = {'ndim': prob.ndim, 'extent': prob.extent, 'n_samples': prob.n,
+    row = {'ndim': prob.ndim, 'extent': prob.extent, 'samples_per_cell': prob.spc,
+           'n_samples': prob.n,
            'channels': prob.n_channels, 'order': prob.order, 'adjoint': adjoint,
            'mode': args.current_mode, 'variant': variant, 'first_call_ms': first_ms,
            'wall_us': {k_: v * 1e6 for k_, v in stats(wall).items()},
@@ -249,13 +258,14 @@ def fmt_row(r: dict) -> str:
                                       or r['gate']['adj_dot_rel_err'] > 1e-4) else ''))
     v = r['variant']
     return (f'  {r["ndim"]}D {"adj" if r["adjoint"] else "fwd"} {r["channels"]:3d}ch '
+            f'{r["samples_per_cell"]:6.0f}spc '
             f'{w["min"]:9.1f} {w["med"]:9.1f} {w["p90"]:9.1f} | {gpu} | {over} | '
             f'{r["floor_us"]:7.1f} | {r["first_call_ms"]:7.1f} | {r["msamples_per_s"]:8.1f} | '
             f'tk={v.get("tile_k")} wg={v.get("wg_size")} mcc={v.get("max_cached_ch")} '
             f'ca={v.get("cluster_add")}{flags}')
 
 
-HEADER = (f'  {"config":12s} {"µs min":>9} {"med":>9} {"p90":>9} | '
+HEADER = (f'  {"config":22s} {"µs min":>9} {"med":>9} {"p90":>9} | '
           f'{"µs  min":>9} {"med":>9} {"p90":>9} | {"over µs":>8} | {"floor":>7} | '
           f'{"1st ms":>7} | {"MS/s":>8} | variant')
 
@@ -267,6 +277,8 @@ def main():
     ap.add_argument('--channels', type=int, nargs='+', default=[4])
     ap.add_argument('--order', type=int, default=4)
     ap.add_argument('--n-samples', type=int, default=1_000_000)
+    ap.add_argument('--spc', type=float, nargs='+', default=[None],
+                    help='average samples per cell (default: the EXTENT table)')
     ap.add_argument('--mode', nargs='+', choices=('sync', 'async'), default=['sync'])
     ap.add_argument('--warm', type=float, default=8.0,
                     help='pre-warm seconds before the first config (GPU clock ramp)')
@@ -294,16 +306,17 @@ def main():
         print(HEADER)
         for n_channels in args.channels:
             for ndim in args.ndim:
-                prob = Problem(dev, ndim, args.order, args.n_samples, n_channels)
-                gate = prob.gate(dev)
-                for adjoint in (False, True):
-                    warm_s = args.config_warm if warmed else max(args.warm, args.config_warm)
-                    warmed = True
-                    r = run_config(dev, prob, adjoint, args, warm_s, gate)
-                    rows.append(r)
-                    print(fmt_row(r), flush=True)
-                del prob
-                dev.wait_idle()
+                for spc in args.spc:
+                    prob = Problem(dev, ndim, args.order, args.n_samples, n_channels, spc=spc)
+                    gate = prob.gate(dev)
+                    for adjoint in (False, True):
+                        warm_s = args.config_warm if warmed else max(args.warm, args.config_warm)
+                        warmed = True
+                        r = run_config(dev, prob, adjoint, args, warm_s, gate)
+                        rows.append(r)
+                        print(fmt_row(r), flush=True)
+                    del prob
+                    dev.wait_idle()
     if args.json:
         with open(args.json, 'w') as f:
             json.dump({**prov, 'rows': rows}, f, indent=1, default=str)

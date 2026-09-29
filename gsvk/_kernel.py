@@ -8,6 +8,7 @@ import collections
 import ctypes
 import itertools
 import logging
+import math
 import sys
 
 import numpy as np
@@ -520,7 +521,12 @@ class Kernel:
                            if adjoint else 0)
         if not (adjoint and self.cluster_add_ok):
             cluster_add = 0
-        tile_k = knobs.tile_k_value(ndim, bool(cluster_add) and self.group_reduce, n_channels)
+        # Average samples per primal cell: TILE_K 2 for the grouped scatter
+        # needs a subgroup's two sample runs, WG_SIZE + subgroup size
+        # samples, to span at most two cells (§1.1).
+        samples_per_cell = n_samples / max(1, math.prod(primal.shape[:ndim]))
+        tile_k = knobs.tile_k_value(ndim, bool(cluster_add) and self.group_reduce, n_channels,
+                                    samples_per_cell, wg_size + self.subgroup_size)
         # v5-addressing fold (spec ids 7, 8): bake a table_period / stride
         # shared by every dim; 0 / INT32_MAX select the general UBO path.
         periods = {b.table.shape[0] for b in tpb}
@@ -568,10 +574,17 @@ class Kernel:
         prep.meta, prep.lay, prep.pipe = meta, lay, pipe
         prep.variant = dict(v, adjoint=int(bool(adjoint)))
         group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
+        # A per-lane-atomic adjoint on a large primal runs one workgroup per
+        # SM, x times y (§1.4).
+        cap = knobs.residency_cap(adjoint, cluster_add, primal.nbytes, self.dev.sm_count)
+        if cap:
+            group_x = min(group_x, cap)
         # Channel chunks across gl_WorkGroupID.y when the samples alone leave
         # the GPU underfilled (small n, many channels).
         group_y = min(knobs.chunk_split(n_channels, max_cached_ch, group_x, self.dev.type == 'cpu'),
                       self.max_group_y)
+        if cap:
+            group_x = max(1, min(group_x, cap // group_y))
         prep.groups = (group_x, group_y)
         prep.ndim, prep.n_samples, prep.adjoint = ndim, n_samples, bool(adjoint)
         prep.overwrite = not accumulate

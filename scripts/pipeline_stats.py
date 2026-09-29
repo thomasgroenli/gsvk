@@ -35,14 +35,17 @@ COLUMNS = ('Register Count', 'Shared Memory Size', 'Local Memory Size', 'Binary 
 
 
 def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
-                 degp1: int = 4, subgroup_size: int = 32, grouped: bool = True) -> tuple:
+                 degp1: int = 4, subgroup_size: int = 32, grouped: bool = True,
+                 samples_per_cell: float = 256.0) -> tuple:
     """The spec tuple Kernel.prepare would pick, for the shared identity tables,
     stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4),
-    with CLUSTER_ADD on in the adjoint."""
+    with CLUSTER_ADD on in the adjoint, at the bench's density (256 samples
+    per cell, which decides the grouped adjoint's TILE_K)."""
     mcc, reg = knobs.channel_tier(n_channels, ndim)
-    tk = knobs.tile_k_value(ndim, adjoint and n_channels <= 256 and grouped, n_channels)
-    v = dict(ndim=ndim, max_cached_ch=mcc, tile_k=tk,
-             wg_size=wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc), smem_floats=1,
+    wg_size = wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc)
+    tk = knobs.tile_k_value(ndim, adjoint and n_channels <= 256 and grouped, n_channels,
+                            samples_per_cell, wg_size + subgroup_size)
+    v = dict(ndim=ndim, max_cached_ch=mcc, tile_k=tk, wg_size=wg_size, smem_floats=1,
              max_register_ch=reg, table_period=1, stride=1,
              identity_mask=_abi.pack_identity_mask([True] * ndim),
              dim0_cache=knobs.dim0_cache(ndim, 4, 1, tk, adjoint, mcc),

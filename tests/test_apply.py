@@ -270,6 +270,27 @@ class Randomized(unittest.TestCase):
                     want = expected(coefs, strides, tables, x, primal, dual, True)
                     self.assertLess(rel_err(P.numpy(), want + primal if accumulate else want), TOL)
 
+    def test_residency_cap(self):
+        """A per-lane-atomic adjoint on a large primal runs one workgroup per
+        SM, grid x times y, and stays exact. The size threshold is lowered and
+        an SM count stood in, so a small problem takes the path on any
+        device; 40 channels give three channel chunks over y."""
+        coefs, strides, tables, x, primal, dual = random_problem(self.rng, [9, 7], 3, 3001, 40)
+        x['frac'][::53, 0] = np.nan
+        tpb, X = upload_tpb(self.dev, coefs, strides, tables), self.dev.tensor(x)
+        want = expected(coefs, strides, tables, x, primal, dual, True)
+        for sms in (5, 1):
+            with self.subTest(sms=sms), knob_env(self.dev, {'GS_VK_TUNED_CA_MAX_NCH': '0'}), \
+                    mock.patch.object(gsvk.knobs, 'RESIDENCY_CAP_MIN_PRIMAL_BYTES', 0), \
+                    mock.patch.object(self.dev, 'sm_count', sms):
+                P = self.dev.tensor(primal)
+                gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True, accumulate=False)
+                preps = [p for p in gsvk._kernel.kernel_for(self.dev).preps.values() if p.adjoint]
+                self.assertEqual(len(preps), 1)
+                gx, gy = preps[0].groups
+                self.assertLessEqual(gx * gy, max(sms, gy))
+                self.assertLess(rel_err(P.numpy(), want), TOL)
+
     def test_combo_split(self):
         """Forward with CS = 1..16 invocations per sample (dims 0 and 1 split):
         partial sums meet in the staging tile. Mixed orders, a channel tail,
