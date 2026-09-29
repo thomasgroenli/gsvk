@@ -30,7 +30,8 @@ Default from `tile_k_value(ndim, grouped_scatter)`:
 |---|---|---|
 | 1 | 2 | 2 |
 | 2 | 2 | 2 |
-| ≥ 3 | 1 | 2 |
+| 3–12 | 1 | 2 |
+| ≥ 13 | 1 | 1 |
 
 Override via `GS_VK_TUNED_TILE_K`.
 
@@ -70,6 +71,19 @@ samples, order 4, SG_FULL on, GPU minimum against K=1:
   cases), so those keep K=1.
 - 1D / 2D keep K=2 there too, although it costs 1–6% from 4 channels
   (and gains 7–11% at 1 channel).
+- **Up to 12 dims** (`GROUPED_TILE_K2_MAX_NDIM`). K doubles per-thread
+  state that already grows with ndim (§7). RTX 3090, orders 4,4,4 plus an
+  order-1 tail, SG_FULL on, GPU median against K=1, two runs each:
+
+  | ndim | 4 ch | 32 ch | K=2 registers (4 ch) |
+  |---|---:|---:|---:|
+  | 8 | −11% | −10% | 96 |
+  | 12 | −9% | −11% | 128 |
+  | 13 | +3%, +10% | −10% | 128, spills at 32 ch |
+  | 14–16 | −5% to +14%, but 3–7× in one run each | | 128–168 |
+  | 24, 32 | 15–20× slower | | 255, 2–4 KB spilled |
+
+  K=1 timed the same in every run; K=2 from 14D did not.
 
 ### 1.2 `WG_SIZE` — workgroup width
 

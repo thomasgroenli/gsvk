@@ -83,6 +83,8 @@ class Knobs(unittest.TestCase):
             try:
                 self.assertEqual([f(d) for d in (1, 2, 3, 4)], [2, 2, 1, 1])
                 self.assertEqual([f(d, True) for d in (1, 2, 3, 4)], [2, 2, 2, 2])
+                m = knobs.GROUPED_TILE_K2_MAX_NDIM
+                self.assertEqual([f(d, True) for d in (m, m + 1, 32)], [2, 1, 1])
             finally:
                 reset_knobs()
         with self.knob_env({'GS_VK_TUNED_TILE_K': '3'}):

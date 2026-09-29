@@ -96,6 +96,11 @@ def _tile_k_env() -> int | None:
     return None if v is None else _clamp(v, 1, 16)
 
 
+#: Most dims at which the grouped adjoint scatter takes TILE_K 2. Per-thread
+#: state doubles with K and grows with ndim; past this K=2 spills. §1.1.
+GROUPED_TILE_K2_MAX_NDIM = 12
+
+
 def tile_k_value(ndim: int, grouped_scatter: bool = False) -> int:
     """TILE_K spec const: samples per apply thread. §1.1.
 
@@ -103,12 +108,17 @@ def tile_k_value(ndim: int, grouped_scatter: bool = False) -> int:
     lane's TILE_K samples before each combo's shuffle tree, so K=2 halves the
     trees per sample. RTX A6000, 1e6 sorted samples, order 4, 1-32 channels:
     3D -18..-29% and 4D -13..-20% against K=1; K=3 is no better and K=4
-    collapses from 2D up. Without it the adjoint keeps the forward's rule
-    (sparse cells, CLUSTER_ADD off: K=2 costs up to 4% in 3D / 4D)."""
+    collapses from 2D up. Up to GROUPED_TILE_K2_MAX_NDIM dims only: with an
+    order-1 tail (RTX 3090, 4 ch) K=2 is -9% at 12D, +3..+10% at 13D, erratic
+    from 14D (up to 7x) and 15-20x slower at 24D / 32D, where it spills.
+    Without the grouped scatter the adjoint keeps the forward's rule (sparse
+    cells, CLUSTER_ADD off: K=2 costs up to 4% in 3D / 4D)."""
     env = _tile_k_env()
     if env is not None:
         return env
-    return 2 if grouped_scatter or ndim < 3 else 1
+    if grouped_scatter and ndim <= GROUPED_TILE_K2_MAX_NDIM:
+        return 2
+    return 2 if ndim < 3 else 1
 
 
 @cache
