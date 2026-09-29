@@ -198,6 +198,40 @@ class GroupedAdjoint(unittest.TestCase):
                 want = expected(coefs, [1], tables, x, primal, dual, True)
                 self.assertLess(rel_err(p.numpy(), want), TOL)
 
+    def test_order_one_dims(self):
+        """Order-1 dims are folded as they load, and the classification
+        compares them through their combined offset. Six active cells, so
+        most subgroups are grouped; within a cell the order-1 intervals are
+        random: dims of extent 1 wrap them all to one offset (one group),
+        the extent-3 dim keeps three apart (a classification that ignored
+        it scatters to the leader's addresses). Order-1 dims first in the
+        caller's order, so the dim sort moves them; NaN rows; TILE_K 1 and
+        2, both modules."""
+        rng = np.random.default_rng(8)
+        orders, extents, nch, n = (1, 3, 1, 2, 1), (1, 6, 3, 5, 1), 5, 6000
+        coefs = [rng.standard_normal((e, o, 3)).astype(np.float32) for o, e in zip(orders, extents)]
+        tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
+        strides = [1] * len(orders)
+        x = np.empty((n, len(orders)), gsvk.ENCODED)
+        x['interval'] = np.stack([rng.integers(-3, 2 * e + 3, n) for e in extents], 1)
+        x['interval'][:, 1] = rng.integers(-1, 2, n)    # six active cells, so most
+        x['interval'][:, 3] = rng.integers(0, 2, n)     # subgroups hold one or two
+        x['frac'] = rng.uniform(0, 1, x.shape)
+        x = x[np.lexsort((x['interval'][:, 3], x['interval'][:, 1]))]
+        x['frac'][rng.choice(n, 90, replace=False), rng.integers(0, len(orders), 90)] = np.nan
+        dual = rng.standard_normal((n, nch)).astype(np.float32)
+        primal = np.zeros((*extents, nch), np.float32)
+        want = expected(coefs, strides, tables, x, primal, dual, True)
+        for tk in ('1', '2'):
+            for group in ('1', '0'):
+                env = {**FORCE_CA, 'GS_VK_TUNED_TILE_K': tk, 'GS_VK_TUNED_GROUP_REDUCE': group}
+                with self.subTest(tile_k=tk, group=group), knob_env(self.dev, env):
+                    tpb = upload_tpb(self.dev, coefs, strides, tables)
+                    p = self.dev.zeros(primal.shape)
+                    gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
+                    self.assertEqual(gsvk.kernel.kernel_for(self.dev).last_apply_variant['nact'], 2)
+                    self.assertLess(rel_err(p.numpy(), want), TOL)
+
     def test_knob_grid(self):
         """Both modules across non-default workgroup, TILE_K and tier shapes."""
         cases = [CASES[i] for i in (2, 4, 7, 9, 10)]

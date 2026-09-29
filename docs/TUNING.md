@@ -639,6 +639,11 @@ once per grid-stride step, instead of probing min/max/any around every
 - **two cells:** the subgroup straddles one sort boundary;
 - **mixed:** per-lane atomics.
 
+A cell is compared by its key: the active dims' intervals, then the
+order-1 dims' combined primal offset (§2.6). Equal keys give equal
+addresses for every combo. Samples whose order-1 dims differ but wrap to
+one offset share a group.
+
 One- and two-cell groups reduce four channels at once in a transposed
 shuffle tree, whose shape comes from `gl_SubgroupSize`. Channels outside
 a full group of four, and partial subgroups (a workgroup size that is not
@@ -1178,6 +1183,22 @@ RTX 3090, 1e6 sorted samples, 4 channels, GPU min, sorted / unsorted, interleave
 
 The adjoint gains less because its atomics dominate. At small n (4096 samples, 1D–4D, uniform orders) the sorted build measures 0.98–1.03 in the forward and 0.99–1.01 in the adjoint.
 
+**Order-1 dims folded as they load.** The dims from NACT up have order 1, so they contribute one factor per sample.
+- **Before:** the sample loader held every dim's interval, fraction and coefficient-row offset, and the combo loop folded the order-1 dims into its root partial product (in the adjoint, once per channel chunk). The grouped scatter compared every dim's interval. Per-thread state grew with NDIM × TILE_K, not with the active dims. At 23D the grouped adjoint's TILE_K 2 hit 255 registers and 2 KB of spill and ran 20× slower (§1.1).
+- **Now:** the loader keeps the NACT active dims and folds each order-1 dim into `w_tail` / `p_tail` as its column loads, last dim first, the order the stacked products took, so the numerics are unchanged. The stack's root is `w_tail`, and the classification compares `p_tail` (§1.11).
+- **Registers** (RTX 3090, adjoint, orders 4,4,4 plus order-1 dims, 4 ch): flat at 48 (K=1) and 64 (K=2) from 4D to 32D, where they had climbed to 128 and 255.
+
+Adjoint, best of TILE_K 1 / 2 against the same before, RTX 3090, 1e6 sorted samples, orders 4,4,4 plus order-1 dims, CLUSTER_ADD on:
+
+| | 4D | 8D | 12D | 16D | 20D | 24D | 32D |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 ch | 1.00 | 0.88 | 0.90 | 0.85 | 0.80 | 0.75 | 0.55 |
+| 32 ch | 0.93 | 0.87 | 0.84 | 0.76 | 0.76 | 0.67 | 0.61 |
+
+Default knobs, interleaved in-process A/B, both orders: 1D–8D within ±1.5% (one 1D adjoint run read +2.8%, its reverse −0.3%); 12D (3 active dims) forward −14%, adjoint −3%.
+
+One regression: 16D with 8 active order-2 dims (256 combos), CLUSTER_ADD off, 4 ch, adjoint +7%. SASS is shorter (2698 against 3586 instructions, spill stores 4 against 21) and needs 64 registers instead of 80. More workgroups are then resident, and the per-lane atomics contend. At equal residency (`GS_VK_TUNED_MAX_WGS` = 82 SMs × 8) it is 4% faster. See §7 for the residency cap this points to.
+
 ### 2.7 Encoded coordinates as (frac, interval) pairs — gsvk
 
 genspline's `x_encoded` is one float32 per sample and dim, `interval + frac`. The fraction gets the significand bits the interval leaves, 24 − log2(interval), so B-spline weights lose accuracy toward the far end of a long axis. Cubic value error, unit-scale coefficients, rms:
@@ -1484,13 +1505,14 @@ code changes.
 - **NVIDIA subgroupMin / subgroupMax miscompile (gsvk)**: §1.11 describes
   the cause and the workaround. Re-check newer drivers with the SASS scan
   there. Once fixed, the plain module can have CLUSTER_ADD on NVIDIA again.
-- **Per-thread state past ~10 dims (gsvk)**: the sample loader holds
-  every dim's interval, fraction and primal offset before the combo loop
-  folds the order-1 tail (§2.6) into one partial product. With an order-1
-  tail, 12D and 16D compile to 72–128 registers (RTX 3090, 4 / 32 ch) and
-  already spill a little to local memory. Folding each tail dim as its
-  column loads would keep only the NACT dims live. The defaults (TILE_K,
-  WG, channel tiers) were also measured at 1–4 dims only.
+- **Residency of atomic-bound adjoints (gsvk)**: with CLUSTER_ADD off
+  and many combos (16D, 8 active order-2 dims, 4 ch, RTX 3090), capping
+  resident workgroups at 82 SMs × 6 made the adjoint 16–25% faster than
+  the occupancy limit allows (82.9 → 70.0 ms before §2.6's fold,
+  88.4 → 66.6 ms after), since fewer per-lane atomics contend in L2. A
+  cap on dispatched workgroups for per-lane-atomic variants wants a sweep
+  over combos, channels and density. The defaults (WG, channel tiers)
+  were also measured at 1–4 dims only.
 - **Multi-pass perf-query support**: would require save/restore of
   primal across passes (adj is non-idempotent under multi-submit).
   Currently the kernel only profiles the maximal single-pass counter

@@ -162,19 +162,18 @@ void main() {
          * their offsets (stack_dim). A step changes dims 1 .. top, so only
          * those are re-evaluated, from the highest down: each dim once per
          * change of its index, for any NDIM (4D, order 4: 88 evaluations per
-         * sample). Dims from NACT up have order 1 and are evaluated once.
-         * NDIM == 1 folds the outer loop to a single pass; COMBO_SPLIT1 lanes
-         * step dim 1 from st1. */
-        int n_outer = (NDIM == 1) ? 1
+         * sample). Dims from NACT up have order 1: the sample loader folded
+         * them into w_tail / p_tail, the stack's root. NACT == 1 folds the
+         * outer loop to a single pass; COMBO_SPLIT1 lanes step dim 1 from
+         * st1. */
+        int n_outer = (NACT == 1) ? 1
                     : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
-        if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
+        if (COMBO_SPLIT1 > 1)   /* only with dim 1 active (host) */
             n_outer = n_outer / meta.dim[1].order * (meta.dim[1].order / COMBO_SPLIT1);
-        int idx_d[NDIM];
-        [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
-        float wpart[NDIM][TILE_K];
-        int   ppart[NDIM][TILE_K];
-        [[unroll]] for (int d = NDIM - 1; d >= NACT; d--)
-            stack_dim(d, 0, wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+        int idx_d[NACT];
+        [[unroll]] for (int d = 0; d < NACT; d++) idx_d[d] = (d == 1) ? st1 : 0;
+        float wpart[NACT][TILE_K];
+        int   ppart[NACT][TILE_K];
         int top = NACT - 1;                /* the first step evaluates dims 1 .. NACT-1 */
 
         [[loop]] for (int o = 0; o < n_outer; o++) {
@@ -182,15 +181,17 @@ void main() {
            * wraps (top > 1). */
           if (top > 1) {
               [[unroll]] for (int d = NACT - 1; d >= 2; d--)
-                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                                     w_tail, p_tail);
           }
           if (NACT > 1)
-              stack_dim(1, idx_d[min(1, NDIM - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+              stack_dim(1, idx_d[min(1, NACT - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                        w_tail, p_tail);
           float wrest[TILE_K];
           int   prest[TILE_K];
           [[unroll]] for (int k = 0; k < TILE_K; k++) {
-              wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
-              prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
+              wrest[k] = (NACT > 1) ? wpart[min(1, NACT - 1)][k] : w_tail[k];
+              prest[k] = (NACT > 1) ? ppart[min(1, NACT - 1)][k] : p_tail[k];
           }
           /* With DIM0_CACHE the runtime loop makes one pass and the
            * unrolled one reads the cache at constant j. */
@@ -305,19 +306,18 @@ void main() {
          * their offsets (stack_dim). A step changes dims 1 .. top, so only
          * those are re-evaluated, from the highest down: each dim once per
          * change of its index, for any NDIM (4D, order 4: 88 evaluations per
-         * sample). Dims from NACT up have order 1 and are evaluated once.
-         * NDIM == 1 folds the outer loop to a single pass; COMBO_SPLIT1 lanes
-         * step dim 1 from st1. */
-        int n_outer = (NDIM == 1) ? 1
+         * sample). Dims from NACT up have order 1: the sample loader folded
+         * them into w_tail / p_tail, the stack's root. NACT == 1 folds the
+         * outer loop to a single pass; COMBO_SPLIT1 lanes step dim 1 from
+         * st1. */
+        int n_outer = (NACT == 1) ? 1
                     : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
-        if (COMBO_SPLIT1 > 1)   /* only with NDIM >= 2 (host) */
+        if (COMBO_SPLIT1 > 1)   /* only with dim 1 active (host) */
             n_outer = n_outer / meta.dim[1].order * (meta.dim[1].order / COMBO_SPLIT1);
-        int idx_d[NDIM];
-        [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = (d == 1) ? st1 : 0;
-        float wpart[NDIM][TILE_K];
-        int   ppart[NDIM][TILE_K];
-        [[unroll]] for (int d = NDIM - 1; d >= NACT; d--)
-            stack_dim(d, 0, wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+        int idx_d[NACT];
+        [[unroll]] for (int d = 0; d < NACT; d++) idx_d[d] = (d == 1) ? st1 : 0;
+        float wpart[NACT][TILE_K];
+        int   ppart[NACT][TILE_K];
         int top = NACT - 1;                /* the first step evaluates dims 1 .. NACT-1 */
 
         [[loop]] for (int o = 0; o < n_outer; o++) {
@@ -325,15 +325,17 @@ void main() {
            * wraps (top > 1). */
           if (top > 1) {
               [[unroll]] for (int d = NACT - 1; d >= 2; d--)
-                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                                     w_tail, p_tail);
           }
           if (NACT > 1)
-              stack_dim(1, idx_d[min(1, NDIM - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+              stack_dim(1, idx_d[min(1, NACT - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                        w_tail, p_tail);
           float wrest[TILE_K];
           int   prest[TILE_K];
           [[unroll]] for (int k = 0; k < TILE_K; k++) {
-              wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
-              prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
+              wrest[k] = (NACT > 1) ? wpart[min(1, NACT - 1)][k] : w_tail[k];
+              prest[k] = (NACT > 1) ? ppart[min(1, NACT - 1)][k] : p_tail[k];
           }
           /* With DIM0_CACHE the runtime loop makes one pass and the
            * unrolled one reads the cache at constant j. */

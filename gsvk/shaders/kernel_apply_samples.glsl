@@ -2,8 +2,9 @@
  * forward and adjoint main(). A textual fragment, not a shader: each
  * module includes it at the top of its grid-stride loop body. From
  * `chunk_base`, `tid`, LANES_WG and SPLIT_CS it declares sn_k, valid,
- * in_range, ix_int, ix_frac and p_off_base. One copy matters here: the
- * defined-for-every-k handling below is load-bearing on NVIDIA
+ * in_range, ix_int, ix_frac and p_off_base for the NACT active dims, and
+ * w_tail / p_tail for the order-1 dims after them. One copy matters here:
+ * the defined-for-every-k handling below is load-bearing on NVIDIA
  * (TUNING §1.11). */
     /* Pure sequential iteration. Sample layout in `x` is the
      * caller's choice (typically histogram → `permute` into sort
@@ -14,8 +15,15 @@
     uint  sn_k   [TILE_K];
     bool  valid  [TILE_K];
     bool  in_range[TILE_K];
-    int   ix_int [TILE_K][NDIM];
-    float ix_frac[TILE_K][NDIM];
+    int   ix_int [TILE_K][NACT];
+    float ix_frac[TILE_K][NACT];
+    /* The order-1 dims NACT .. NDIM-1 have one factor per sample: their
+     * product and the sum of their primal offsets are folded here as each
+     * column loads, so those dims hold no state past the load and the
+     * per-thread state grows with NACT, not NDIM (TUNING §1.1). Folded from
+     * the last dim down, the order the stacked products took before. */
+    float w_tail [TILE_K];
+    int   p_tail [TILE_K];
 
     /* Every per-sample value below is defined for every k, valid or not:
      * NVIDIA's compiler has produced wrong adjoints from undefined values in
@@ -23,13 +31,15 @@
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
         sn_k[k]  = chunk_base + uint(k) * LANES_WG + tid / SPLIT_CS;
         valid[k] = in_range[k] = (int(sn_k[k]) < meta.n_samples);
-        [[unroll]] for (int d = 0; d < NDIM; d++) { ix_int[k][d] = 0; ix_frac[k][d] = 0.0; }
+        [[unroll]] for (int d = 0; d < NACT; d++) { ix_int[k][d] = 0; ix_frac[k][d] = 0.0; }
+        w_tail[k] = 1.0;
+        p_tail[k] = 0;
     }
 
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
         if (!valid[k]) continue;
         uint sn = sn_k[k];
-        [[unroll]] for (int d = 0; d < NDIM; d++) {
+        [[unroll]] for (int d = 0; d < NACT; d++) {
             uvec2 xv = x[sn * uint(NDIM) + uint(x_col(d))];
             float f  = uintBitsToFloat(xv.x);
             if (isnan(f)) { valid[k] = false; break; }
@@ -40,23 +50,25 @@
              * mod table_period, and mod primal_extent. A NaN fraction
              * remains the canonical skip sentinel. */
         }
+        if (!valid[k]) continue;
+        [[unroll]] for (int d = NDIM - 1; d >= NACT; d--) {
+            uvec2 xv = x[sn * uint(NDIM) + uint(x_col(d))];
+            float f  = uintBitsToFloat(xv.x);
+            if (isnan(f)) { valid[k] = false; break; }
+            float w; int pd;
+            dim_factor(d, 0, int(xv.y), f, coef_row_offset(d, int(xv.y)), w, pd);
+            w_tail[k] = w * w_tail[k];
+            p_tail[k] = pd + p_tail[k];
+        }
     }
 
-    /* v9 Phase 4: p_off_base now uses coef_row (= positive_modulo
-     * of ix_int over coef_period) instead of ix_int directly —
-     * coef_period and primal_extent are independent integers and
-     * the coefficient row is indexed mod coef_period (= shape[0]
-     * of the coefficients tensor). Under default LOOKBACK
-     * (coef_period = primal_extent and ix_int already in
-     * [0, primal_extent)), the wrap is a no-op. */
-    int p_off_base[TILE_K][NDIM];
-    [[unroll]] for (int d = 0; d < NDIM; d++) {
-        int order_d  = meta.dim[d].order;
-        int degp1_d  = meta.dim[d].degp1;
-        int co_d     = meta.dim[d].coef_offset;
-        int cper_d   = meta.dim[d].coef_period;
-        [[unroll]] for (int k = 0; k < TILE_K; k++) {
-            int coef_row = positive_modulo(ix_int[k][d], cper_d);
-            p_off_base[k][d] = co_d + coef_row * order_d * degp1_d;
-        }
+    /* v9 Phase 4: p_off_base is the coefficient row's offset, the row
+     * indexed mod coef_period (= shape[0] of the coefficients tensor), not
+     * by ix_int directly: coef_period and primal_extent are independent.
+     * Under default LOOKBACK (coef_period = primal_extent and ix_int
+     * already in [0, primal_extent)), the wrap is a no-op. */
+    int p_off_base[TILE_K][NACT];
+    [[unroll]] for (int d = 0; d < NACT; d++) {
+        [[unroll]] for (int k = 0; k < TILE_K; k++)
+            p_off_base[k][d] = coef_row_offset(d, ix_int[k][d]);
     }

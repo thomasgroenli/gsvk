@@ -186,6 +186,11 @@ void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
  * address. Tree shapes follow gl_SubgroupSize. */
 const int GRP_MIXED = 0, GRP_ONE = 1, GRP_TWO = 2;
 const int QUADS = MAX_REGISTER_CH / 4;
+/* A sample's cell key for the classification: the active dims' intervals,
+ * then the order-1 dims' combined offset when there are any. `d` is a
+ * compile-time constant at every use. */
+const int N_CELL_KEY = NACT < NDIM ? NACT + 1 : NACT;
+#define CELL_KEY(K, D) ((D) < NACT ? ix_int[K][min(D, NACT - 1)] : p_tail[K])
 
 /* Butterfly sum over aligned clusters of `cs` lanes (a power of two). */
 float cluster_sum(float v, uint cs) {
@@ -350,7 +355,10 @@ void main() {
 #ifdef SG_GROUP
     /* Classify the group (see scatter_group). Every branch condition is a
      * vote, so `grp` is subgroup-uniform. Addresses depend on a sample only
-     * through its cell, so equal cells mean equal addresses for every combo.
+     * through its active dims' intervals and its order-1 dims' combined
+     * offset p_tail (cell_key), so equal keys mean equal addresses for every
+     * combo. Samples in different cells whose order-1 dims wrap to the same
+     * offset share a group too.
      *
      * Cells are compared with the leader's (shuffle) and the per-lane
      * results combined with subgroupAll; no subgroupMin / subgroupMax.
@@ -372,11 +380,11 @@ void main() {
             lead_a = subgroupBallotFindLSB(subgroupBallot(any_valid));
             int kf = -1;
             [[unroll]] for (int k = TILE_K - 1; k >= 0; k--) if (valid[k]) kf = k;
-            [[unroll]] for (int d = 0; d < NDIM; d++) {
+            [[unroll]] for (int d = 0; d < N_CELL_KEY; d++) {
                 int ixl = 0;
-                [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kf) ixl = ix_int[k][d];
+                [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kf) ixl = CELL_KEY(k, d);
                 int ixa = subgroupShuffle(ixl, lead_a);
-                [[unroll]] for (int k = 0; k < TILE_K; k++) if (ix_int[k][d] != ixa) inA &= ~(1u << uint(k));
+                [[unroll]] for (int k = 0; k < TILE_K; k++) if (CELL_KEY(k, d) != ixa) inA &= ~(1u << uint(k));
             }
             [[unroll]] for (int k = 0; k < TILE_K; k++)
                 if (valid[k] && !MBIT(inA, k)) inB |= 1u << uint(k);
@@ -389,12 +397,12 @@ void main() {
                 int kb = -1;
                 [[unroll]] for (int k = TILE_K - 1; k >= 0; k--) if (MBIT(inB, k)) kb = k;
                 bool same = true;
-                [[unroll]] for (int d = 0; d < NDIM; d++) {
+                [[unroll]] for (int d = 0; d < N_CELL_KEY; d++) {
                     int ixl = 0;
-                    [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kb) ixl = ix_int[k][d];
+                    [[unroll]] for (int k = 0; k < TILE_K; k++) if (k == kb) ixl = CELL_KEY(k, d);
                     int ixb = subgroupShuffle(ixl, lead_b);
                     [[unroll]] for (int k = 0; k < TILE_K; k++)
-                        if (MBIT(inB, k) && ix_int[k][d] != ixb) same = false;
+                        if (MBIT(inB, k) && CELL_KEY(k, d) != ixb) same = false;
                 }
                 if (subgroupAll(same)) grp = GRP_TWO;
             }
@@ -448,31 +456,31 @@ void main() {
 
         /* Combo loop: an odometer over dims 1 .. NACT-1 around dim 0, as in
          * the forward: each dim is re-evaluated once per change of its index
-         * (stack_dim), and the order-1 dims from NACT up once per sample.
+         * (stack_dim), on top of the order-1 dims the sample loader folded.
          * Every lane steps the same combos, so the loop control around the
          * scatter's subgroup operations is subgroup-uniform. */
-        int n_outer = (NDIM == 1) ? 1
+        int n_outer = (NACT == 1) ? 1
                     : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
-        int idx_d[NDIM];
-        [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
-        float wpart[NDIM][TILE_K];
-        int   ppart[NDIM][TILE_K];
-        [[unroll]] for (int d = NDIM - 1; d >= NACT; d--)
-            stack_dim(d, 0, wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+        int idx_d[NACT];
+        [[unroll]] for (int d = 0; d < NACT; d++) idx_d[d] = 0;
+        float wpart[NACT][TILE_K];
+        int   ppart[NACT][TILE_K];
         int top = NACT - 1;                /* the first step evaluates dims 1 .. NACT-1 */
 
         [[loop]] for (int o = 0; o < n_outer; o++) {
           if (top > 1) {                   /* dim 1 wrapped: the dims above it changed too */
               [[unroll]] for (int d = NACT - 1; d >= 2; d--)
-                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                                     w_tail, p_tail);
           }
           if (NACT > 1)
-              stack_dim(1, idx_d[min(1, NDIM - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+              stack_dim(1, idx_d[min(1, NACT - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                        w_tail, p_tail);
           float wrest[TILE_K];
           int   prest[TILE_K];
           [[unroll]] for (int k = 0; k < TILE_K; k++) {
-              wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
-              prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
+              wrest[k] = (NACT > 1) ? wpart[min(1, NACT - 1)][k] : w_tail[k];
+              prest[k] = (NACT > 1) ? ppart[min(1, NACT - 1)][k] : p_tail[k];
           }
           [[loop]] for (int i0b = 0; i0b < meta.dim[0].order; i0b += I0_UNROLL)   /* see forward */
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {
@@ -549,31 +557,31 @@ void main() {
 
         /* Combo loop: an odometer over dims 1 .. NACT-1 around dim 0, as in
          * the forward: each dim is re-evaluated once per change of its index
-         * (stack_dim), and the order-1 dims from NACT up once per sample.
+         * (stack_dim), on top of the order-1 dims the sample loader folded.
          * Every lane steps the same combos, so the loop control around the
          * scatter's subgroup operations is subgroup-uniform. */
-        int n_outer = (NDIM == 1) ? 1
+        int n_outer = (NACT == 1) ? 1
                     : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
-        int idx_d[NDIM];
-        [[unroll]] for (int d = 0; d < NDIM; d++) idx_d[d] = 0;
-        float wpart[NDIM][TILE_K];
-        int   ppart[NDIM][TILE_K];
-        [[unroll]] for (int d = NDIM - 1; d >= NACT; d--)
-            stack_dim(d, 0, wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+        int idx_d[NACT];
+        [[unroll]] for (int d = 0; d < NACT; d++) idx_d[d] = 0;
+        float wpart[NACT][TILE_K];
+        int   ppart[NACT][TILE_K];
         int top = NACT - 1;                /* the first step evaluates dims 1 .. NACT-1 */
 
         [[loop]] for (int o = 0; o < n_outer; o++) {
           if (top > 1) {                   /* dim 1 wrapped: the dims above it changed too */
               [[unroll]] for (int d = NACT - 1; d >= 2; d--)
-                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+                  if (d <= top) stack_dim(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                                     w_tail, p_tail);
           }
           if (NACT > 1)
-              stack_dim(1, idx_d[min(1, NDIM - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base);
+              stack_dim(1, idx_d[min(1, NACT - 1)], wpart, ppart, valid, ix_int, ix_frac, p_off_base,
+                        w_tail, p_tail);
           float wrest[TILE_K];
           int   prest[TILE_K];
           [[unroll]] for (int k = 0; k < TILE_K; k++) {
-              wrest[k] = (NDIM > 1) ? wpart[min(1, NDIM - 1)][k] : 1.0;
-              prest[k] = (NDIM > 1) ? ppart[min(1, NDIM - 1)][k] : 0;
+              wrest[k] = (NACT > 1) ? wpart[min(1, NACT - 1)][k] : w_tail[k];
+              prest[k] = (NACT > 1) ? ppart[min(1, NACT - 1)][k] : p_tail[k];
           }
           [[loop]] for (int i0b = 0; i0b < meta.dim[0].order; i0b += I0_UNROLL)   /* see forward */
           [[unroll]] for (int j = 0; j < I0_UNROLL; j++) {

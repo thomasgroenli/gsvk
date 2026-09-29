@@ -122,8 +122,9 @@ layout(constant_id = 25) const int SPEC_X_COL_3 = 0x2F6AD272;
 layout(constant_id = 26) const int SPEC_X_COL_4 = 0x3BCDEB38;
 layout(constant_id = 27) const int SPEC_X_COL_5 = 0x000003FE;
 /* SPEC_NACT: dims 0 .. NACT-1 have order > 1 (the host sorts the dims by
- * descending order); the rest have order 1, so the combo loop evaluates them
- * once. 0 = every dim (default). */
+ * descending order); the rest have order 1, so the sample loader folds them
+ * into one factor as it loads them, and only the first NACT dims hold state
+ * past the load. 0 = every dim (default). */
 layout(constant_id = 20) const int SPEC_NACT = 0;
 const int NACT = (SPEC_NACT >= 1 && SPEC_NACT <= NDIM) ? SPEC_NACT : NDIM;
 /* DIM0_CACHE (NDIM >= 2): dim 0's factors depend only on the sample and
@@ -311,18 +312,27 @@ void dim_factor(int d, int idx, int ix, float frac, int p_off_row, out float w, 
     p = wrap * meta.dim[d].pstride;
 }
 
+/* Offset of dim d's coefficient row for interval ix: the row is ix mod
+ * coef_period (coef_period and primal_extent are independent). */
+int coef_row_offset(int d, int ix) {
+    return meta.dim[d].coef_offset
+         + positive_modulo(ix, meta.dim[d].coef_period) * meta.dim[d].order * meta.dim[d].degp1;
+}
+
 /* One level of the combo loop's stacked partial products: wpart[d] is the
  * product of the factors of dims d .. NDIM-1 at their current indices, ppart
- * the sum of their primal offsets. Re-evaluates dim d at idx on top of dim
- * d + 1's partial product. Inlined; `d` is a compile-time constant at every
- * call site. */
-void stack_dim(int d, int idx, inout float wpart[NDIM][TILE_K], inout int ppart[NDIM][TILE_K],
-               bool valid[TILE_K], int ix_int[TILE_K][NDIM], float ix_frac[TILE_K][NDIM],
-               int p_off_base[TILE_K][NDIM]) {
-    int up = min(d + 1, NDIM - 1);          /* dim d's parent; unused for the top dim */
+ * the sum of their primal offsets. Re-evaluates active dim d (< NACT) at idx
+ * on top of dim d + 1's partial product; the top active dim's parent is the
+ * order-1 dims' product, which the sample loader folds as it loads them
+ * (w_tail / p_tail). Inlined; `d` is a compile-time constant at every call
+ * site. */
+void stack_dim(int d, int idx, inout float wpart[NACT][TILE_K], inout int ppart[NACT][TILE_K],
+               bool valid[TILE_K], int ix_int[TILE_K][NACT], float ix_frac[TILE_K][NACT],
+               int p_off_base[TILE_K][NACT], float w_tail[TILE_K], int p_tail[TILE_K]) {
+    int up = min(d + 1, NACT - 1);          /* dim d's parent; unused for the top active dim */
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
-        float wu = (d + 1 < NDIM) ? wpart[up][k] : 1.0;
-        int   pu = (d + 1 < NDIM) ? ppart[up][k] : 0;
+        float wu = (d + 1 < NACT) ? wpart[up][k] : w_tail[k];
+        int   pu = (d + 1 < NACT) ? ppart[up][k] : p_tail[k];
         wpart[d][k] = wu; ppart[d][k] = pu;
         if (!valid[k]) continue;
         float w; int pd;
