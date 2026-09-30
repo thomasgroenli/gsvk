@@ -1,7 +1,8 @@
 /* Per-sample state for one grid-stride step: the shared text of the
  * forward and adjoint main(). A textual fragment, not a shader: each
  * module includes it at the top of its grid-stride loop body. From
- * `chunk_base`, `tid`, LANES_WG and SPLIT_CS it declares sn_k, valid,
+ * `chunk_base`, `tid`, LANES_WG, SPLIT_CS and SAMPLE_OF(k) (the sample a
+ * lane holds in slot k, defined by each module) it declares sn_k, valid,
  * in_range, ix_int, ix_frac and p_off_base for the NACT active dims, and
  * w_tail / p_tail for the order-1 dims after them. One copy matters here:
  * the defined-for-every-k handling below is load-bearing on NVIDIA
@@ -29,7 +30,7 @@
      * NVIDIA's compiler has produced wrong adjoints from undefined values in
      * masked-off samples (reachable with TILE_K 3-5, or 2 at WG 256). */
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
-        sn_k[k]  = chunk_base + uint(k) * LANES_WG + tid / SPLIT_CS;
+        sn_k[k]  = SAMPLE_OF(k);
         valid[k] = in_range[k] = (int(sn_k[k]) < meta.n_samples);
         [[unroll]] for (int d = 0; d < NACT; d++) { ix_int[k][d] = 0; ix_frac[k][d] = 0.0; }
         w_tail[k] = 1.0;

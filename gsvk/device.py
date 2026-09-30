@@ -1190,6 +1190,7 @@ class Tensor:
         #: derived contents (the concat buffers) key on (uid, version).
         self.version = 0
         self.identity = False   # the shared identity table (basis.identity_table)
+        self.cell_sorted = False   # rows in primal-cell order (SortPlan.x_sorted): a hint
         self.read_only = False
         if device.closed:
             raise InvalidError(f'device {device.index} is closed')

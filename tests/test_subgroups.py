@@ -198,6 +198,61 @@ class GroupedAdjoint(unittest.TestCase):
                 want = expected(coefs, [1], tables, x, primal, dual, True)
                 self.assertLess(rel_err(p.numpy(), want), TOL)
 
+    def test_runs(self):
+        """GRP_RUNS: a sorted group spanning three or more cells (TILE_K 1)
+        scatters one atomic per run of equal cells, summed by a segmented
+        scan. From about one cell per lane to a few runs per subgroup;
+        register-only, channel-tail and shared-memory tiers; NaN rows (an
+        invalid lane is a run of its own); unsorted and wrapped input (runs
+        of one lane); both modules."""
+        rng = np.random.default_rng(12)
+        # (ndim, extent, order, n_channels, samples per cell, layout)
+        cases = [(1, 900, 4, 4, 1, 'sort'), (1, 400, 3, 5, 3, 'sort'), (2, 30, 4, 4, 8, 'sort'),
+                 (2, 24, 2, 17, 20, 'sort'), (3, 9, 3, 4, 6, 'sort'), (3, 8, 4, 7, 3, 'wrap'),
+                 (2, 30, 4, 4, 8, 'unsorted'), (4, 5, 2, 4, 5, 'sort')]
+        problems = []
+        for ndim, ext, order, nch, spc, layout in cases:
+            n = spc * ext ** ndim
+            problems.append(((ndim, ext, order, nch, spc, layout),
+                             sorted_problem(rng, ndim, ext, order, nch, n, layout=layout)))
+        for env in ({}, {M: '16', R: '4'}):
+            for group in ('1', '0'):
+                with knob_env(self.dev, {**FORCE_CA, **env, 'GS_VK_TUNED_GROUP_REDUCE': group}):
+                    for case, (coefs, strides, tables, x, primal, dual) in problems:
+                        with self.subTest(env=env, group=group, case=case):
+                            tpb = upload_tpb(self.dev, coefs, strides, tables)
+                            p = self.dev.zeros(primal.shape)
+                            gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual),
+                                       adjoint=True)
+                            k = gsvk.kernel.kernel_for(self.dev)
+                            if k.group_reduce and case[4] <= 2 * k.subgroup_size:
+                                # K=1 up to a K=2 subgroup's span: GRP_RUNS applies
+                                self.assertEqual(k.last_apply_variant['tile_k'], 1)
+                            want = expected(coefs, strides, tables, x, primal, dual, True)
+                            self.assertLess(rel_err(p.numpy(), want), TOL)
+
+    def test_adjacent_samples(self):
+        """With CLUSTER_ADD a lane's TILE_K samples are adjacent, so K=2
+        groups from about 64 samples per cell: 1D-3D at 70-110 per cell,
+        sorted, with NaN rows and a channel tail; K=3 and 5 forced too."""
+        rng = np.random.default_rng(13)
+        problems = [((ndim, ext, nch), sorted_problem(rng, ndim, ext, 4, nch, n))
+                    for ndim, ext, nch, n in ((1, 300, 4, 30000), (2, 20, 5, 30000),
+                                              (3, 7, 9, 30000))]
+        for tk in (None, '3', '5'):
+            env = {**FORCE_CA, **({T: tk} if tk else {})}
+            with knob_env(self.dev, env):
+                for case, (coefs, strides, tables, x, primal, dual) in problems:
+                    with self.subTest(tile_k=tk, case=case):
+                        tpb = upload_tpb(self.dev, coefs, strides, tables)
+                        p = self.dev.zeros(primal.shape)
+                        gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
+                        v = gsvk.kernel.kernel_for(self.dev).last_apply_variant
+                        if tk is None and gsvk.kernel.kernel_for(self.dev).group_reduce:
+                            self.assertEqual(v['tile_k'], 2)
+                        want = expected(coefs, strides, tables, x, primal, dual, True)
+                        self.assertLess(rel_err(p.numpy(), want), TOL)
+
     def test_order_one_dims(self):
         """Order-1 dims are folded as they load, and the classification
         compares them through their combined offset. Six active cells, so

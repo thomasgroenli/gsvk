@@ -41,6 +41,9 @@ class SortPlan:
         self.device = dev
         self.x_encoded = dev.zeros((n, ndim), ENCODED)
         self.x_sorted = dev.zeros((n, ndim), ENCODED)
+        # Samples in cell order form runs the adjoint scatters one atomic
+        # per run of; the host then keeps CLUSTER_ADD on for large primals.
+        self.x_sorted.cell_sorted = True
         self.sample_indices = dev.zeros((n,), np.int32)
         self.bucket_offsets = dev.zeros((bucket_count(self.axes) + 1,), np.int32)
         self._sorted_duals: dict[tuple, Tensor] = {}

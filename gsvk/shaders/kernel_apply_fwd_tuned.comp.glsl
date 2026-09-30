@@ -85,6 +85,9 @@ void main() {
        chunk_base < uint(meta.n_samples);
        chunk_base += grid_stride) {
 
+/* A lane's TILE_K samples are a workgroup row apart: the staged write-back
+ * and the combo split index the tile that way. */
+#define SAMPLE_OF(k) (chunk_base + uint(k) * LANES_WG + tid / SPLIT_CS)
 #include "kernel_apply_samples.glsl"
 
     /* Forward, K-wide. Chunks-outer / combo-inner. */

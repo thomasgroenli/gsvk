@@ -78,7 +78,7 @@ class Knobs(unittest.TestCase):
 
     def test_tile_k_policy(self):
         f = knobs.tile_k_value     # (ndim, grouped_scatter, n_channels, samples_per_cell, span)
-        dense = 129                # past a K=2 subgroup's default span, 96 + 32
+        dense = 65                 # past a K=2 subgroup's default span, 2 x 32
         with mock.patch.dict(os.environ):
             os.environ.pop('GS_VK_TUNED_TILE_K', None)
             reset_knobs()
@@ -87,8 +87,8 @@ class Knobs(unittest.TestCase):
                 self.assertEqual([f(d, True, 4, dense) for d in (1, 2, 3, 4)], [2, 2, 2, 2])
                 # Sparser, a K=2 subgroup spans too many cells: K=1 in every ndim.
                 self.assertEqual([f(d, True, 4, dense - 1) for d in (1, 2, 3, 4)], [1, 1, 1, 1])
-                # The span follows the workgroup and subgroup (WG 64, 64 lanes: 128).
-                self.assertEqual((f(3, True, 4, 100, 64 + 32), f(3, True, 4, 150, 96 + 64)), (2, 1))
+                # The span follows the subgroup: 64-lane subgroups span 128 samples.
+                self.assertEqual((f(3, True, 4, 100, 2 * 32), f(3, True, 4, 100, 2 * 64)), (2, 1))
                 m = knobs.GROUPED_TILE_K2_FEW_CH_MAX_NDIM
                 self.assertEqual([f(d, True, 4, dense) for d in (m, m + 1, 32)], [2, 1, 1])
                 self.assertEqual([f(d, True, 5, dense) for d in (m + 1, 32)], [2, 2])
@@ -110,11 +110,24 @@ class Knobs(unittest.TestCase):
                     self.assertEqual((f(4, n, extents, True), f(4, n - 1, extents, True)), (1, 0))
                 self.assertEqual(f(4, 64 * 32, (64,), True, 64), 0)   # a subgroup's worth
                 self.assertEqual(f(4, 64 * 64, (64,), True, 64), 1)
+                # A large primal not known to be in cell order keeps the higher
+                # threshold, and residency_cap below it.
+                big, large = knobs.RESIDENCY_CAP_MIN_PRIMAL_BYTES, knobs.CA_MIN_SAMPLES_PER_CELL_LARGE
+                self.assertEqual((f(4, 64 * large, (64,), True, 32, big),
+                                  f(4, 64 * large - 1, (64,), True, 32, big)), (1, 0))
+                self.assertEqual(f(4, 64 * thr, (64,), True, 32, big, True), 1)
                 p = knobs.CA_MIN_SAMPLES_PER_CELL_PLAIN
                 self.assertEqual((f(4, 64 * p, (64,)), f(4, 64 * p - 1, (64,))), (1, 0))
                 self.assertEqual(f(257, 10**6, (8,), True), 0)
             finally:
                 reset_knobs()
+
+    def test_runs_policy(self):
+        f = knobs.runs_scatter   # (cluster_add, grouped, tile_k, samples_per_cell, subgroup)
+        self.assertEqual([f(1, True, 1, s, 32) for s in (0.5, 32, 33)], [1, 1, 0])
+        self.assertEqual(f(1, True, 1, 16, 8), 0)      # past an 8-lane subgroup's worth
+        self.assertEqual((f(0, True, 1, 4, 32), f(1, False, 1, 4, 32), f(1, True, 2, 4, 32)),
+                         (0, 0, 0))
 
     def test_residency_cap_policy(self):
         f = knobs.residency_cap     # (adjoint, cluster_add, primal_bytes, sm_count)

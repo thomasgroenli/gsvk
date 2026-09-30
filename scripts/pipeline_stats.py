@@ -44,7 +44,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
     mcc, reg = knobs.channel_tier(n_channels, ndim)
     wg_size = wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc)
     tk = knobs.tile_k_value(ndim, adjoint and n_channels <= 256 and grouped, n_channels,
-                            samples_per_cell, wg_size + subgroup_size)
+                            samples_per_cell, 2 * subgroup_size)
     v = dict(ndim=ndim, max_cached_ch=mcc, tile_k=tk, wg_size=wg_size, smem_floats=1,
              max_register_ch=reg, table_period=1, stride=1,
              identity_mask=_abi.pack_identity_mask([True] * ndim),
@@ -54,6 +54,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
              combo_split0=1, combo_split1=1, nact=ndim,
              **_abi.pack_degp1([degp1] * ndim), **_abi.pack_x_col(range(ndim)))
     v['sg_full'] = knobs.full_subgroups(v['wg_size'], subgroup_size, v['cluster_add'], grouped)
+    v['runs'] = knobs.runs_scatter(v['cluster_add'], grouped, tk, samples_per_cell, subgroup_size)
     return tuple(v[f] for f in (_abi.ADJ_SPEC_FIELDS if adjoint else _abi.FWD_SPEC_FIELDS))
 
 

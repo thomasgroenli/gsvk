@@ -24,15 +24,16 @@ X_COL_FIELDS = tuple(f for f, _ in _X_COL_SPEC)
 
 # Apply spec constants as (field, constant_id), in the order of the spec
 # tuple the host builds for each module. The ids are shared by the forward
-# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-20, 22-27);
-# 11 was IS_ADJOINT, retired when the directions became separate modules.
+# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-20, 22-27;
+# the forward adds 12-15, the adjoint 6, 21 and 28); 11 was IS_ADJOINT,
+# retired when the directions became separate modules.
 _APPLY_COMMON_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
                       ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
                       ('stride', 8), ('identity_mask', 10), ('dim0_cache', 17), ('nact', 20),
                       *_DEGP1_SPEC, *_X_COL_SPEC)
 FWD_SPEC = _APPLY_COMMON_SPEC + (('overwrite', 12), ('coalesce_dual', 13),
                                  ('combo_split0', 14), ('combo_split1', 15))
-ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6), ('sg_full', 21))
+ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6), ('sg_full', 21), ('runs', 28))
 FWD_SPEC_FIELDS = tuple(f for f, _ in FWD_SPEC)
 ADJ_SPEC_FIELDS = tuple(f for f, _ in ADJ_SPEC)
 FWD_SPEC_IDS = tuple(i for _, i in FWD_SPEC)

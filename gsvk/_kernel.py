@@ -517,16 +517,17 @@ class Kernel:
         cluster_add = knobs.cluster_add_env_decision(n_channels)
         if cluster_add is None:
             cluster_add = (knobs.cluster_add_default(n_channels, n_samples, primal.shape[:ndim],
-                                                     self.group_reduce, self.subgroup_size)
+                                                     self.group_reduce, self.subgroup_size,
+                                                     primal.nbytes, x_encoded.cell_sorted)
                            if adjoint else 0)
         if not (adjoint and self.cluster_add_ok):
             cluster_add = 0
         # Average samples per primal cell: TILE_K 2 for the grouped scatter
-        # needs a subgroup's two sample runs, WG_SIZE + subgroup size
-        # samples, to span at most two cells (§1.1).
+        # needs a subgroup's 2 x subgroup-size adjacent samples to span at
+        # most two cells (§1.1).
         samples_per_cell = n_samples / max(1, math.prod(primal.shape[:ndim]))
         tile_k = knobs.tile_k_value(ndim, bool(cluster_add) and self.group_reduce, n_channels,
-                                    samples_per_cell, wg_size + self.subgroup_size)
+                                    samples_per_cell, 2 * self.subgroup_size)
         # v5-addressing fold (spec ids 7, 8): bake a table_period / stride
         # shared by every dim; 0 / INT32_MAX select the general UBO path.
         periods = {b.table.shape[0] for b in tpb}
@@ -559,6 +560,8 @@ class Kernel:
             slot, v['cluster_add'] = self.adj_slot, cluster_add
             v['sg_full'] = knobs.full_subgroups(wg_size, self.subgroup_size, cluster_add,
                                                 self.group_reduce)
+            v['runs'] = knobs.runs_scatter(cluster_add, self.group_reduce, tile_k,
+                                           samples_per_cell, self.subgroup_size)
             spec = tuple(v[f] for f in ADJ_SPEC_FIELDS)
         else:
             slot = self.fwd_slot

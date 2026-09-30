@@ -24,8 +24,8 @@
  *      demand, the forward declares no subgroup or atomic capability (so
  *      one build serves every device), and editing one direction leaves
  *      the other's SPIR-V unchanged. Spec constant ids are shared: 0-5,
- *      7-10, 16-20 and 22-27 below; 12-15 in the forward, 6 and 21 in
- *      the adjoint; 11 (the former IS_ADJOINT) is retired.
+ *      7-10, 16-20 and 22-27 below; 12-15 in the forward, 6, 21 and 28
+ *      in the adjoint; 11 (the former IS_ADJOINT) is retired.
  *   4. NDIM, MAX_CACHED_CH, TILE_K, WG_SIZE, SMEM_FLOATS,
  *      MAX_REGISTER_CH and the rest are specialization constants. The
  *      host caches a VkPipeline per distinct tuple; spec-const folding

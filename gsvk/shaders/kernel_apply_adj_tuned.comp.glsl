@@ -69,6 +69,12 @@ layout(constant_id = 6) const int CLUSTER_ADD = 0;
  * never rest on the host's assumption. */
 layout(constant_id = 21) const int SG_FULL = 0;
 
+/* RUNS (grouped builds, with CLUSTER_ADD at TILE_K 1): compile the runs
+ * class (GRP_RUNS). The host sets it up to a subgroup's worth of samples
+ * per cell, where groups of three or more cells occur; above that it would
+ * only cost registers (TUNING §1.11). */
+layout(constant_id = 28) const int RUNS = 0;
+
 /* One invocation per sample (COMBO_SPLIT is forward only). */
 const uint SPLIT_CS = 1u;
 const uint LANES_WG = WG_SIZE;
@@ -184,7 +190,11 @@ void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
  * The trees read every lane, so they run only in full subgroups; other
  * channels (and partial subgroups) take one subgroupAdd per channel and
  * address. Tree shapes follow gl_SubgroupSize. */
-const int GRP_MIXED = 0, GRP_ONE = 1, GRP_TWO = 2;
+const int GRP_MIXED = 0, GRP_ONE = 1, GRP_TWO = 2, GRP_RUNS = 3;
+/* Most runs for which GRP_RUNS beats per-lane atomics, for S lanes. */
+#ifndef RUNS_MAX
+#define RUNS_MAX(S) ((S) * 3u / 4u)
+#endif
 const int QUADS = MAX_REGISTER_CH / 4;
 /* A sample's cell key for the classification: the active dims' intervals,
  * then the order-1 dims' combined offset when there are any. `d` is a
@@ -307,6 +317,46 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
 }
 #endif
 
+#ifdef SG_GROUP
+/* GRP_RUNS (TILE_K 1): a sorted mixed group's samples form runs of equal
+ * cell keys, one run per cell, and every combo gives a run one address. A
+ * segmented scan sums each run into its last lane, which issues the run's
+ * atomic: one atomic per run instead of one per lane. run_start is the
+ * lane's run's first lane. Needs a full subgroup of at most 32 lanes. */
+float run_sum(float v, uint run_start) {
+    uint lane = gl_SubgroupInvocationID;
+    for (uint off = 1u; off < gl_SubgroupSize; off <<= 1) {
+        float u = subgroupShuffle(v, lane >= off ? lane - off : lane);
+        if (lane >= run_start + off) v += u;
+    }
+    return v;
+}
+
+/* One combo's scatter for a GRP_RUNS group: `nch` channels from ch_base.
+ * `lane_valid` is the lane's sample being valid; an invalid lane is a run of
+ * its own and adds nothing. */
+void scatter_runs(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[TILE_K],
+                  int prim[TILE_K], bool lane_valid, uint run_start, bool run_tail) {
+    const uint tid = gl_LocalInvocationID.x;  /* ACC_SM */
+    uint p = uint(prim[0]) + ch_base;
+    bool issue = run_tail && lane_valid;
+    if (MAX_REGISTER_CH > 0) {
+        [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
+            if (ci >= nch) break;
+            float t = run_sum(lane_valid ? dv[0][ci] * weight[0] : 0.0, run_start);
+            if (issue) atomic_add_primal(p + uint(ci), t);
+        }
+    }
+    if (MAX_SMEM_CH > 0) {
+        [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
+            if (MAX_REGISTER_CH + si >= nch) break;
+            float t = run_sum(lane_valid ? ACC_SM(0, si) * weight[0] : 0.0, run_start);
+            if (issue) atomic_add_primal(p + uint(MAX_REGISTER_CH + si), t);
+        }
+    }
+}
+#endif
+
 /* Per-lane adjoint scatter outside a classified group: the grouped builds
  * already know the addresses differ, the others probe per atomic. */
 void lane_add(uint idx, float val, bool lane_active) {
@@ -338,6 +388,16 @@ void main() {
        chunk_base < uint(meta.n_samples);
        chunk_base += grid_stride) {
 
+#ifdef SG_GROUP
+/* With CLUSTER_ADD a lane's TILE_K samples are adjacent, so a subgroup holds
+ * TILE_K x its size consecutive samples: a K=2 subgroup spans 64 samples
+ * rather than two runs a workgroup apart, and classifies as one or two
+ * cells from about 64 samples per cell (TUNING §1.1). */
+#define SAMPLE_OF(k) (CLUSTER_ADD != 0 ? chunk_base + tid * uint(TILE_K) + uint(k) \
+                                       : chunk_base + uint(k) * LANES_WG + tid)
+#else
+#define SAMPLE_OF(k) (chunk_base + uint(k) * LANES_WG + tid)
+#endif
 #include "kernel_apply_samples.glsl"
 
     /* Adjoint, K-wide. */
@@ -406,6 +466,31 @@ void main() {
                 }
                 if (subgroupAll(same)) grp = GRP_TWO;
             }
+        }
+    }
+    /* A mixed group (TILE_K 1, full subgroup of at most 32 lanes) with few
+     * enough runs of equal cell keys scatters one atomic per run
+     * (GRP_RUNS). Every shuffle runs in uniform control flow: a lane that
+     * skipped one would hand its neighbour an undefined key. */
+    uint run_start = 0u;
+    bool run_tail  = false;
+    if (RUNS != 0 && TILE_K == 1 && CLUSTER_ADD != 0 && grp == GRP_MIXED && sg_full
+        && gl_SubgroupSize <= 32u) {
+        uint S = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
+        uint prv = lane == 0u ? 0u : lane - 1u;
+        uint prev_valid = subgroupShuffle(valid[0] ? 1u : 0u, prv);
+        bool differs = false;
+        [[unroll]] for (int d = 0; d < N_CELL_KEY; d++) {
+            int kv = CELL_KEY(0, d);
+            int kp = subgroupShuffle(kv, prv);
+            differs = differs || kv != kp;
+        }
+        bool head = lane == 0u || !valid[0] || prev_valid == 0u || differs;
+        uint hb = subgroupBallot(head).x;
+        if (bitCount(hb) <= RUNS_MAX(S)) {
+            grp       = GRP_RUNS;
+            run_start = uint(findMSB(hb & (lane == 31u ? 0xffffffffu : ((2u << lane) - 1u))));
+            run_tail  = lane == S - 1u || ((hb >> (lane + 1u)) & 1u) != 0u;
         }
     }
 #endif
@@ -503,9 +588,12 @@ void main() {
              * garbage when !valid[k] — the callee neutralizes them via
              * `active`. */
 #ifdef SG_GROUP
-            if (grp != GRP_MIXED) {
+            if (grp == GRP_ONE || grp == GRP_TWO) {
                 scatter_group(uint(ch_base), MAX_CACHED_CH, dv, weight, prim, inA, inB,
                               grp == GRP_TWO, lead_a, lead_b, sg_full);
+            } else if (RUNS != 0 && grp == GRP_RUNS) {
+                scatter_runs(uint(ch_base), MAX_CACHED_CH, dv, weight, prim, valid[0],
+                             run_start, run_tail);
             } else
 #endif
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
@@ -602,9 +690,11 @@ void main() {
              * breaks are subgroup-uniform (tail = n_channels - tail_start
              * is uniform), so they stay convergent across the warp. */
 #ifdef SG_GROUP
-            if (grp != GRP_MIXED) {
+            if (grp == GRP_ONE || grp == GRP_TWO) {
                 scatter_group(uint(ch_base), tail, dv, weight, prim, inA, inB,
                               grp == GRP_TWO, lead_a, lead_b, sg_full);
+            } else if (RUNS != 0 && grp == GRP_RUNS) {
+                scatter_runs(uint(ch_base), tail, dv, weight, prim, valid[0], run_start, run_tail);
             } else
 #endif
             [[unroll]] for (int k = 0; k < TILE_K; k++) {

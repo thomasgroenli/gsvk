@@ -122,7 +122,7 @@ SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K
              'identity_mask': 'SPEC_IDENTITY_MASK',
              'overwrite': 'OVERWRITE', 'coalesce_dual': 'COALESCE_DUAL',
              'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
-             'dim0_cache': 'DIM0_CACHE', 'nact': 'SPEC_NACT', 'sg_full': 'SG_FULL',
+             'dim0_cache': 'DIM0_CACHE', 'nact': 'SPEC_NACT', 'sg_full': 'SG_FULL', 'runs': 'RUNS',
              **{f: f'SPEC_{f.upper()}' for f in A.DEGP1_FIELDS + A.X_COL_FIELDS}}
 _OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
 
@@ -136,6 +136,22 @@ def capabilities(spv: bytes) -> set:
             caps.add(int(words[i + 1]))
         i += max(n, 1)
     return caps
+
+
+def opcodes(spv: bytes) -> set:
+    words = memoryview(spv).cast('I')
+    ops, i = set(), 5
+    while i < len(words):
+        ops.add(int(words[i] & 0xFFFF))
+        i += max(words[i] >> 16, 1)
+    return ops
+
+
+# OpGroupNonUniform integer and logical reductions (IAdd, IMul, S/U/F Min and
+# Max, bitwise and logical And / Or / Xor). NVIDIA lowers integer reductions
+# to REDUX, whose guard 595.91 miscompiles (TUNING §1.11).
+_OP_GROUP_INT_REDUCTIONS = {349, 351, 353, 354, 355, 356, 357, 358,
+                            359, 360, 361, 362, 363, 364}
 # Encode family: spec tuples are (ndim,) or ().
 ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 3, 'kernel_indices_tuned': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
@@ -275,6 +291,19 @@ class ShaderAbi(unittest.TestCase):
             with self.subTest(spv=spv):
                 self.assertEqual(P.required_subgroup_ops(P._load_spv(spv)), 0)
                 self.assertNotIn(_CAP_ATOMIC_FLOAT32_ADD, capabilities(P._load_spv(spv)))
+
+    def test_grouped_builds_reduce_no_integers(self):
+        """The grouped adjoint builds (the NVIDIA default) use no subgroup
+        min / max or other integer reduction: NVIDIA lowers those to REDUX,
+        whose guard 595.91 miscompiles, so this keeps the grouped module clear
+        of that fault without a GPU. Float adds, shuffles, ballots and votes
+        are fine."""
+        for spv in ADJ_SPVS:
+            if not spv.endswith('_grp'):
+                continue
+            with self.subTest(spv=spv):
+                found = opcodes(P._load_spv(spv)) & _OP_GROUP_INT_REDUCTIONS
+                self.assertEqual(found, set())
 
     def test_dim0_cache_max(self):
         text = (SHADERS / 'kernel_apply_common.glsl').read_text()

@@ -28,13 +28,14 @@ Default from `tile_k_value(ndim, grouped_scatter, n_channels, samples_per_cell)`
 
 | ndim | forward; adjoint without the grouped scatter | adjoint, grouped scatter |
 |---|---|---|
-| 1 | 2 | 2 above 128 samples per cell, else 1 |
-| 2 | 2 | 2 above 128 samples per cell, else 1 |
-| 3–16 | 1 | 2 above 128 samples per cell, else 1 |
-| ≥ 17 | 1 | 2 above 128 samples per cell with more than 4 channels, else 1 |
+| 1 | 2 | 2 above 64 samples per cell, else 1 |
+| 2 | 2 | 2 above 64 samples per cell, else 1 |
+| 3–16 | 1 | 2 above 64 samples per cell, else 1 |
+| ≥ 17 | 1 | 2 above 64 samples per cell with more than 4 channels, else 1 |
 
-128 is a K=2 subgroup's span at the defaults, WG_SIZE + subgroup size
-(96 + 32); the host uses the actual sizes.
+64 is a K=2 subgroup's span with 32 lanes: with CLUSTER_ADD a lane's
+TILE_K samples are adjacent, so a subgroup covers TILE_K × its size
+consecutive samples. The host uses the actual subgroup size.
 
 Override via `GS_VK_TUNED_TILE_K`.
 
@@ -75,29 +76,38 @@ GPU minimum against K=1:
   cases), so those keep K=1.
 - 1D / 2D keep K=2 there too, although it costs 1–6% from 4 channels
   (and gains 7–11% at 1 channel).
-- **Samples per cell.** A lane's TILE_K samples are a workgroup apart
-  (`sn = chunk_base + k · WG_SIZE + tid`), so a K=2 subgroup holds two
-  32-sample runs that span WG_SIZE + 32 = 128 consecutive samples at WG
-  96. With no more samples per cell than that span, some subgroups cover
-  three or more cells, classify as mixed and scatter per lane, where
-  same-address atomics serialise. So the grouped scatter takes K=2 only
-  above the span, in every ndim, and K=1 otherwise. RTX 3090, 1e6 sorted
-  samples, order 4, 4 ch, CLUSTER_ADD on, adjoint ms, K=2 / K=1:
+- **Samples per cell.** With no more samples per cell than a K=2
+  subgroup's span, some subgroups cover three or more cells and do not
+  group (§1.11), so the grouped scatter takes K=2 only above the span, in
+  every ndim, and K=1 otherwise.
+  - **Before the adjacent mapping** a lane's TILE_K samples were a
+    workgroup apart (`sn = chunk_base + k · WG_SIZE + tid`, as the forward
+    still is). A K=2 subgroup then held two 32-sample runs spanning
+    WG_SIZE + 32 = 128 consecutive samples at WG 96, and below that K=2 was
+    6–10× slower than K=1. RTX 3090, 1e6 sorted samples, order 4, 4 ch,
+    CLUSTER_ADD on, adjoint ms, K=2 / K=1, with that mapping:
 
-  | samples per cell | 1D | 2D | 3D | 4D |
-  |---|---|---|---|---|
-  | 32–37 | 0.36 / 0.059 | 1.46 / 0.165 | 5.35 / 0.61 | 20.4 / 1.97 |
-  | 64–72 | 0.35 / 0.045 | 1.39 / 0.132 | 4.98 / 0.50 | 17.4 / 1.77 |
-  | 96–131 | 0.16 / 0.044 | 0.136 / 0.122 | 0.380 / 0.480 | 5.40 / 1.69 |
-  | 150–192 | 0.040 / 0.042 | 0.098 / 0.119 | 0.347 / 0.476 | 1.34 / 1.63 |
-  | 256 | 0.039 / 0.042 | 0.096 / 0.118 | 0.325 / 0.460 | 1.25 / 1.58 |
+    | samples per cell | 1D | 2D | 3D | 4D |
+    |---|---|---|---|---|
+    | 32–37 | 0.36 / 0.059 | 1.46 / 0.165 | 5.35 / 0.61 | 20.4 / 1.97 |
+    | 64–72 | 0.35 / 0.045 | 1.39 / 0.132 | 4.98 / 0.50 | 17.4 / 1.77 |
+    | 96–131 | 0.16 / 0.044 | 0.136 / 0.122 | 0.380 / 0.480 | 5.40 / 1.69 |
+    | 150–192 | 0.040 / 0.042 | 0.098 / 0.119 | 0.347 / 0.476 | 1.34 / 1.63 |
+    | 256 | 0.039 / 0.042 | 0.096 / 0.118 | 0.325 / 0.460 | 1.25 / 1.58 |
 
-  The crossover is the span: 1D at 128 and 2D at 127 samples per cell
-  still favour K=1 (by 4% and 10%), 3D at 131 favours K=2 (by 26%). A
-  first threshold of 150 cost 3D at 131 25%.
-
-  The bench's extents gave 244+ samples per cell, where this never shows;
-  `bench_apply.py --spc` sweeps it (found by another session, gsvk-53).
+    The crossover was the span: 1D at 128 and 2D at 127 samples per cell
+    still favoured K=1 (by 4% and 10%), 3D at 131 K=2 (by 26%).
+  - **Adjacent samples** (`sn = chunk_base + tid · TILE_K + k` with
+    CLUSTER_ADD, the grouped builds only) put a K=2 subgroup's samples in
+    64 consecutive slots, so K=2 groups from 64 samples per cell. Against
+    K=1 below the old span, RTX 3090, 4 ch, adjoint time: 0.78 in 3D / 4D
+    at 64, 0.70 in 3D and 0.82 in 2D at 96, 0.94 in 1D at 96–128; at 256
+    0.95–0.98, since more subgroups hold one cell. Without CLUSTER_ADD the
+    lanes stay a workgroup apart: there 1D / 2D run K=2 on per-lane atomics,
+    and adjacent samples' stride-2 loads cost them 6–7%.
+  - The bench's extents gave 244+ samples per cell, where none of this
+    shows; `bench_apply.py --spc` sweeps it (found by another session,
+    gsvk-53).
 - **Few channels, many dims.** K=2 halves the trees, not the per-sample
   column loads, which grow with ndim. With at most 4 channels K=2 stops at
   `GROUPED_TILE_K2_FEW_CH_MAX_NDIM` = 16 dims; with more it runs at any
@@ -248,6 +258,9 @@ against uncapped:
 - **Not same-address contention:** dense primals with CLUSTER_ADD forced
   off (64 KiB, every lane of a cell on one address) moved 0.8–1.1× under
   any cap.
+- **CLUSTER_ADD on keeps full occupancy,** so a large primal whose samples
+  are not known to be in cell order keeps CLUSTER_ADD off, and the cap, below
+  16 samples per cell (§1.11).
 - **Everything else wants occupancy:** CLUSTER_ADD-on adjoints ran up to
   2.7× slower at two workgroups per SM, and dense forwards up to 5×.
   Sparse sorted forwards gained up to 30% at four to eight workgroups per SM;
@@ -708,6 +721,14 @@ once per grid-stride step, instead of probing min/max/any around every
 
 - **one cell:** every combo has one subgroup-uniform address;
 - **two cells:** the subgroup straddles one sort boundary;
+- **runs** (TILE_K 1, a full subgroup of at most 32 lanes, at most 24
+  runs per 32 lanes): sorted samples in three or more cells form runs of
+  equal cell keys. A segmented scan (five shuffles per channel) sums each
+  run into its last lane, which issues one atomic per run instead of one
+  per lane. It is compiled only up to a subgroup's worth of samples per
+  cell (`RUNS`, spec id 28): past that such groups are rare, and the code
+  alone cost 5–10% (2D at 64, 4D at 37 samples per cell) through register
+  allocation;
 - **mixed:** per-lane atomics.
 
 A cell is compared by its key: the active dims' intervals, then the
@@ -847,25 +868,55 @@ The fault came back with the combo-loop work of §2.5, at a tile inside the guar
 - **Response:** the adjoint keeps its two-level combo loop, and `test_subgroups.py::test_knob_grid_dim0_cache` runs that tile with the cache forced on.
 - **Recurrence:** declaring the adjoint's dual `readonly` (2026-09-27) brought the fault back at the same tile, with no change in registers or spills (§2.4). It ships `readonly` since the classification rewrite.
 
-**CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on when
-the average number of samples per primal cell reaches
-`CA_MIN_SAMPLES_PER_CELL` = 16 (`knobs.py`) in every ndim, with
-`n_channels ≤ 256`; subgroups wider than 32 lanes need at least one
-subgroup's worth. The plain module keeps 32.
+**CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on from
+`CA_MIN_SAMPLES_PER_CELL` = 1 average sample per primal cell
+(`knobs.py`), with `n_channels ≤ 256`; subgroups wider than 32 lanes need
+at least one subgroup's worth. The plain module keeps 32. Below one sample
+per cell runs are short, and the runs class loses (−11% at 0.5, +9–15% at
+0.25).
 
-Below 150 samples per cell the grouped scatter runs at TILE_K 1 (§1.1).
-There, RTX 3090, sorted, 4 channels, CLUSTER_ADD = 1 against 0:
+RTX 3090, 4 channels, 1e6 samples, 2D–4D, CLUSTER_ADD on against off:
 
-| ndim | below 16 | 16 | 20–27 | 28–37 |
-|---|---|---|---|---|
-| 1 | +1% at 8 | −19% | −66% at 24 | −86% at 32 |
-| 2 | +1% at 8, −4% at 12 | −20% | −47% at 20, −68% at 24 | −82% at 28, −90% at 32 |
-| 3 | +2% at 8, 0% at 12 | −17% | −47% at 21, −68% at 24 | −89% at 32 |
-| 4 | +1% at 8, 0% at 13 | −13% | −48% at 21, −80% at 27 | −90% at 37 |
+| samples per cell | sorted | unsorted |
+|---|---|---|
+| 1 | 0.59–0.61 | 0.85–0.93 |
+| 4 | 0.26–0.27 | 0.99–1.00 |
+| 16 | 0.18–0.19 | 0.98–1.08 |
 
-The former 1D and 2D thresholds (48, 32) were measured at TILE_K 2, where
-a subgroup spans four times as many samples, and CLUSTER_ADD paid only
-from there.
+**Large primals.** CLUSTER_ADD on turns the residency cap off (§1.4), and
+unsorted runs are one lane long, so a large unsorted primal falls back to
+per-lane atomics at full occupancy. 3D, 268 MiB primal, 1 sample per
+cell, adjoint ms:
+
+| | CLUSTER_ADD off, capped | on | on, 2 workgroups per SM |
+|---|---:|---:|---:|
+| sorted | 76 | 54 | 47 |
+| unsorted | 350 | 1163 | 354 |
+
+A cap with CLUSTER_ADD on is no fix: at 8 samples per cell (134 MiB,
+sorted) it costs 2.9× (175 against 60 ms). So a primal of
+`RESIDENCY_CAP_MIN_PRIMAL_BYTES` or more keeps
+`CA_MIN_SAMPLES_PER_CELL_LARGE` = 16, and the cap below it, unless its
+samples are known to be in cell order: `Tensor.cell_sorted`, which
+`SortPlan` sets on `x_sorted`.
+
+**Runs gate.** A mixed group takes the runs class with at most 24 runs per
+32 lanes (`RUNS_MAX`). From one sample per cell up, gates of 24 and 32 time
+alike and 16 is up to 1.8× slower; at 0.5 per cell 32 is 20% better in
+2D–4D and 10% worse in 1D; at 0.25 per cell and on sparse 268 MiB primals it
+loses up to 1.7×.
+
+**Net, against 7a09095** (the runs class, adjacent samples and these
+thresholds; RTX 3090, default knobs, 1e6 samples, 4 ch, interleaved
+in-process A/B, both orders), adjoint time: sorted 0.56–0.59 at 1 sample
+per cell, 0.22–0.28 at 4, 0.18–0.24 at 16, 0.71–0.84 at 64–96 in 2D–4D,
+0.96–0.99 at 244+; the bench's 8D (16 per cell) and 12D (4 per cell)
+configs 0.22; unsorted input and sparse 268 MiB primals within ±2%;
+forwards unchanged.
+
+Before the runs class, mixed groups took per-lane atomics and CLUSTER_ADD
+paid from 16 samples per cell (−13 to −20% there); the 1D / 2D thresholds
+before that (48, 32) had been set at TILE_K 2.
 
 **Rejected alternatives:**
 
@@ -1541,7 +1592,7 @@ code changes.
 | `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
-| `GS_VK_TUNED_CA_MIN_SPC` | 16 with the grouped module, 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
+| `GS_VK_TUNED_CA_MIN_SPC` | 1 with the grouped module (16 for a primal of 96 MiB or more not known to be in cell order), 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
 | `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Take the allocated-descriptor-set apply path even when `VK_KHR_push_descriptor` is present. Like a device without the extension, this also makes encode / histogram / permute unavailable. |
@@ -1582,13 +1633,17 @@ code changes.
   the cause and the workaround. Re-check newer drivers with the SASS scan
   there. Once fixed, the plain module can have CLUSTER_ADD on NVIDIA again.
 - **Density (gsvk)**: the adjoint's regime turns on samples per cell
-  (§1.1, §1.4, §1.11). Open from the 2026-09-29 sweeps:
-  - A lane's TILE_K samples are a workgroup apart. Adjacent samples per
-    lane would let a K=2 subgroup cover 64 contiguous samples, keeping K=2's
-    gain down to about 64 samples per cell.
-  - Below about 16 samples per cell every path scatters per lane at about
-    65–70 G atomics/s, and the adjoint is 13–27× the forward. Only a
-    segmented subgroup reduction over any number of cells would help.
+  (§1.1, §1.4, §1.11). Open:
+  - **The sparse floor.** Without atomics the adjoint would run at
+    0.04–0.20× its time at 1–16 samples per cell (0.4–1.3× the forward);
+    the runs class recovers 1.6–5.3× of that, and 3–5× remain. Shared-memory
+    accumulation of a sorted chunk's primal region, or an atomic-free
+    gather adjoint over the sort's bucket offsets (bitwise reproducible,
+    identity tables only), would go after the rest.
+  - **Runs below one sample per cell** lose to per-lane atomics; runs at
+    TILE_K above 1, and subgroups wider than 32 lanes, take per-lane atomics.
+  - **Large unsorted primals** outside a SortPlan keep CLUSTER_ADD off below
+    16 samples per cell; a sortedness check on the device could lift that.
   - The residency cap was measured on the RTX 3090 only, and sparse sorted
     forwards gained up to 30% at four to eight workgroups per SM.
   - The WG and channel-tier defaults were measured at 1–4 dims only.
