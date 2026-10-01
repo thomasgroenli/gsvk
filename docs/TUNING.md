@@ -1840,6 +1840,12 @@ baseline.
   runs): 0.077 / 0.105 / 0.25 / 0.33 / 0.62–0.65 / 0.69–0.70 ms down the
   table. It is one adjoint pass. The Navier–Stokes terms keep 33 Jacobian
   entries per sample, so they run at TILE_K 1 (K 1 past 32).
+- **The loss reduction costs 0.032–0.034 ms** for the four-residual terms,
+  which read 16 MB of saved state, and 0.066–0.084 ms for Navier–Stokes. Its
+  saved rows are 16 floats wide, of which the residuals are the first 4, so
+  the pass reads every row's cache lines. `loss()` with current residuals
+  is a 0.07–0.10 ms round trip; the host sum it replaced took 13.7–28.5
+  ms.
 
 ### 9.2 The program tape folds
 

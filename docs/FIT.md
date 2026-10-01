@@ -25,7 +25,7 @@ fit = gsvk.Fit(primal, [data, pde])
 fit.scaling()                             # D: the Jacobi scaling (once per positions / payload)
 for _ in range(500):
     fit.step(omega=1.5)                   # primal -= omega * grad / D, on the GPU
-print(fit.loss())                         # 1/2 sum of every residual squared
+print(fit.loss())                         # 1/2 sum of every residual squared (GPU)
 
 fit.gradient(g)                           # or: g += d loss / d primal, for your own optimiser
 fit.hvp(v, Hv)                            # Hv += J^T J v at that gradient's primal (CG)
@@ -42,7 +42,15 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
   Calls record their passes once and resubmit them, like `apply`; they return
   once the work is queued.
 - **`residuals()`** returns each term's `(n, n_residuals)` array (NaN-skipped
-  rows read as zeros). **`loss()`** is 1/2 Σ r² in float64 on the host.
+  rows read as zeros).
+- **`loss(out=None)`** is 1/2 Σ r² over every term at the current primal,
+  reduced on the GPU (§4).
+  - The forwards run only if their inputs (primal, positions, bases,
+    payload, constants) changed since the last forward. After `gradient`,
+    `loss` only reduces.
+  - Returns a float, reading back two floats. With `out`, a `(2,)` float32
+    tensor, it writes (hi, lo), the loss being hi + lo, and returns without
+    waiting.
 - **`gradient(out, accumulate=True)`**: `out (+)= ∂loss/∂primal`.
 - **`hvp(v, out, accumulate=True)`**: `out (+)= JᵀJ v`, the loss's
   Gauss–Newton matrix times v, with J (every residual's Jacobian in the
@@ -181,6 +189,17 @@ inequality, and is exact when one jet entry reaches the coefficient.
 - **Nonlinear programs:** D depends on the primal, so call `scaling()`
   again as the fit moves.
 
+**The loss** (`kernel_fit_loss`) is two passes. Up to 256 workgroups per
+term sum r² over their samples, then one workgroup sums the partials.
+- **Precision:** every sum is double-float, a (hi, lo) pair of floats added
+  by TwoSum under `precise`. That gives about float64's accuracy over the
+  float32 residuals without a float64 capability. Each square rounds once in
+  float32 and all are positive, so the loss is within 6e-8 relative of the
+  exact sum of the residuals' squares (1e-9 typical).
+- **Reproducible:** the order of every addition follows from the sizes, with
+  no atomics, so the same residuals give the same bits. An LM gain ratio or
+  a stopping test then compares two losses with no reduction-order noise.
+
 Jacobi-scaled gradient descent reduces smooth error quickly and oscillatory
 error slowly. The rate is set by the conditioning of the Gauss–Newton
 matrix. For B-spline data fits that is mild; a second-derivative operator
@@ -233,6 +252,13 @@ are in TUNING §9.
   A row-sum bound such as `scaling` is cheaper to build into a step but is
   not the diagonal: Marquardt damping must inflate each coordinate by the
   same relative amount, which needs the diagonal itself.
+- **The loss is reduced on the GPU.** Reading every residual back and
+  summing on the host cost 13.7 ms (data fit) and 28.5 ms (3D
+  Navier–Stokes) at 1e6 samples. `loss()` costs 0.14 / 0.61 ms with the
+  forwards, and 0.07 / 0.10 ms when the residuals are current. The
+  reduction alone is 0.03–0.08 ms. A plain float32 tree loses a small sum
+  next to a large one, which test_loss_reduction checks: one r² of 2³⁰
+  among 300k ones.
 - **Minimal saved state (option B),** so the backward runs in the adjoint.
   It saves 5–15% of a step's traffic over saving G. For linear programs only
   the residuals are saved.
@@ -254,5 +280,6 @@ are in TUNING §9.
 | `gsvk/shaders/kernel_fit_fwd.comp.glsl` | forward |
 | `gsvk/shaders/kernel_fit_adj.comp.glsl` | adjoint, six builds as apply's |
 | `gsvk/shaders/kernel_fit_update.comp.glsl` | Jacobi step |
+| `gsvk/shaders/kernel_fit_loss.comp.glsl` | the loss reduction |
 | `gsvk/shaders/kernel_apply_scatter_head.glsl`, `kernel_apply_scatter.glsl`, `kernel_apply_classify.glsl` | the apply adjoint's scatter, shared (apply's SPIR-V is unchanged) |
 | `tests/test_fit.py` | tracer, oracle, step, validation, knob grid, ABI |

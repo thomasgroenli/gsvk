@@ -121,6 +121,13 @@ _FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO, _S
 # Fit meta UBO (binding 8): var_off[FIT_MAX_NDIM * FIT_MAX_VAR], total_coef_floats.
 FIT_META_INTS = FIT_MAX_NDIM * FIT_MAX_VAR + 1
 FIT_META_TOTAL = FIT_MAX_NDIM * FIT_MAX_VAR
+# Loss reduction (kernel_fit_loss): the fit layout's bindings 1 (out), 2
+# (saved) and 9 (partials); its own spec ids. LOSS_WG lanes a workgroup.
+FIT_LOSS_SPEC = (('loss_mode', 0), ('loss_n', 1), ('loss_nsave', 2), ('loss_m', 3),
+                 ('loss_part0', 4), ('loss_nparts', 5))
+FIT_LOSS_SPEC_FIELDS = tuple(f for f, _ in FIT_LOSS_SPEC)
+FIT_LOSS_SPEC_IDS = tuple(i for _, i in FIT_LOSS_SPEC)
+FIT_LOSS_WG = 256
 # Jacobi step: c, g, D (SSBO), (n, omega) (UBO, std140).
 _FIT_UPDATE_BINDINGS = (_SSBO, _SSBO, _SSBO, _UBO)
 FIT_UPDATE_META_INTS = 4

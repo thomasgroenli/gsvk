@@ -24,7 +24,8 @@ the tpbs). The tpbs of a term share their addressing in every dim and may
 differ in their pieces; one walk over the combos serves them all.
 :meth:`Fit.hvp` is the Gauss-Newton product J^T J v at the last forward's
 primal: a tangent forward over v (y = J v) and an adjoint of y.
-:meth:`Fit.diagonal` is diag(J^T J) there, one adjoint pass.
+:meth:`Fit.diagonal` is diag(J^T J) there, one adjoint pass. :meth:`Fit.loss`
+reduces 1/2 sum r^2 on the GPU.
 
 Limits of this version: primal ndim <= 8 and <= 16 channels; per term <= 16
 tpbs, <= 4 distinct pieces (variants) per dim, degp1 <= 15, the jet <= 64
@@ -46,6 +47,8 @@ from ._abi import (
     _FIT_BINDINGS,
     _FIT_UPDATE_BINDINGS,
     APPLY_META_INTS,
+    FIT_LOSS_SPEC_FIELDS,
+    FIT_LOSS_WG,
     FIT_MAX_CH,
     FIT_MAX_JET,
     FIT_MAX_LIT,
@@ -392,10 +395,18 @@ class _Plan:
         self.pipe_diag = pipe
 
     def lin_state(self) -> tuple:
-        """What the saved state depends on besides the primal: the positions
-        and the bases (after refresh)."""
-        x = self.term.x
-        return (x.uid, x.version, self.concat_id, tuple(t.version for t, _ in self.concat_parts))
+        """What the saved state depends on besides the primal: the positions,
+        the bases (after refresh), the payload and the constants."""
+        x, pay = self.term.x, self.payload
+        return (x.uid, x.version, self.concat_id, tuple(t.version for t, _ in self.concat_parts),
+                pay.uid, pay.version, self.consts.version)
+
+    def loss_ready(self, fit: 'Fit', part0: int) -> None:
+        """The loss reduction's pass over this term's residuals, its partials
+        from ``part0`` on."""
+        spec = dict(loss_mode=0, loss_n=self.n, loss_nsave=self.trace.n_saved,
+                    loss_m=self.M, loss_part0=part0, loss_nparts=0)
+        self.pipe_loss = fit.fk.loss.get(tuple(spec[f] for f in FIT_LOSS_SPEC_FIELDS))
 
     def set_consts(self, values: dict) -> None:
         missing = [n for n in self.const_names if n not in values]
@@ -456,6 +467,10 @@ class Fit:
                 # (_lin_state); only programs with saved jet entries need one.
                 self._lin = None
                 self._nonlinear = any(p.trace.saved_E and p.n for p in self.plans)
+                # The loss reduction: per term up to 256 workgroups' partials.
+                self._loss_groups = [min(-(-p.n // (FIT_LOSS_WG * 8)), 256) for p in self.plans]
+                self._loss_parts = None              # partials buffer, made on first use
+                self._loss_out = None                # loss()'s (hi, lo) when out is None
                 self._grad = None                    # step's gradient buffer
                 self._D = None                       # step's scaling
                 self._omega = None
@@ -493,9 +508,55 @@ class Fit:
             self._lin = self._lin_state()
         return [p.saved.numpy()[:p.n, :p.M] for p in self.plans]
 
-    def loss(self) -> float:
-        """1/2 sum of every residual squared (float64 on the host)."""
-        return 0.5 * float(sum(np.square(r.astype(np.float64)).sum() for r in self.residuals()))
+    def loss(self, out: Tensor | None = None):
+        """1/2 the sum over every term, sample and residual of r^2, at the
+        current primal: the forwards run unless their inputs are unchanged
+        since the last (as after ``gradient``), then a reduction on the GPU.
+        Its sums are double-float, about float64's accuracy over the float32
+        residuals, in an order fixed by the sizes: the same residuals give
+        the same bits.
+
+        Returns the loss as a float (reading back two floats). With ``out``,
+        a (2,) float32 tensor, it writes (hi, lo), the loss being hi + lo,
+        and returns out without waiting."""
+        with self.dev._lock:
+            if out is not None:
+                if not isinstance(out, Tensor) or out.device is not self.dev:
+                    raise InvalidError('out: expected a gsvk.Tensor on the fit\'s device')
+                if out.dtype != _F32 or out.shape != (2,):
+                    raise ShapeError(f'out: {out.shape} {out.dtype}, expected (2,) float32')
+                self._check_alive(out)
+            else:
+                self._check_alive()
+                if self._loss_out is None:
+                    self._loss_out = self.dev.zeros((2,))
+            dst = out if out is not None else self._loss_out
+            if self._loss_parts is None:
+                part0 = 0
+                for p, g in zip(self.plans, self._loss_groups):
+                    p.loss_ready(self, part0)
+                    part0 += g
+                spec = dict(loss_mode=1, loss_n=0, loss_nsave=1, loss_m=1, loss_part0=0,
+                            loss_nparts=part0)
+                self._loss_final = self.fk.loss.get(tuple(spec[f] for f in FIT_LOSS_SPEC_FIELDS))
+                self._loss_parts = self.dev.zeros((max(part0, 1), 2))
+            for p in self.plans:
+                p.refresh(self.k)
+            stale = self._lin != self._lin_state()
+
+            def rec(cmd):
+                if stale:
+                    self._rec_forwards(cmd)
+                    _rw_barrier(cmd)
+                self._rec_loss(cmd, dst)
+            self._submit('loss+forward' if stale else 'loss', (dst.uid,), rec)
+            if stale:
+                self._lin = self._lin_state()
+            dst.version += 1
+        if out is not None:
+            return out
+        hi, lo = dst.numpy().astype(np.float64)
+        return float(hi + lo)
 
     def gradient(self, out: Tensor, accumulate: bool = True) -> Tensor:
         """``out (+)= d loss / d primal``; out has the primal's shape."""
@@ -669,6 +730,27 @@ class Fit:
             self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
                                    p.slot.writes)
             _vkCmdDispatch(cmd, p.groups_diag if mode == 3 else p.groups_adj, 1, 1)
+
+    def _rec_loss(self, cmd, out: Tensor) -> None:
+        """Each term's partial sums, then the final pass into out."""
+        parts = self._loss_parts.buffer
+        for p, g in zip(self.plans, self._loss_groups):
+            if p.n == 0:
+                continue
+            items = p.slot.dbi_items
+            items[1].buffer, items[2].buffer, items[9].buffer = out.buffer, p.saved.buffer, parts
+            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_loss)
+            self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
+                                   p.slot.writes)
+            _vkCmdDispatch(cmd, g, 1, 1)
+        _rw_barrier(cmd)
+        p = self.plans[0]
+        items = p.slot.dbi_items
+        items[1].buffer, items[2].buffer, items[9].buffer = out.buffer, p.saved.buffer, parts
+        _vkCmdBindPipeline(cmd, _COMPUTE, self._loss_final)
+        self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
+                               p.slot.writes)
+        _vkCmdDispatch(cmd, 1, 1, 1)
 
     def _submit(self, name: str, key, record, slot=None) -> None:
         """Replay (or record) the recording ``name`` for ``key`` and queue it."""

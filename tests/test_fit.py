@@ -226,7 +226,7 @@ class FitOracle(unittest.TestCase):
         self.assertLess(rel_err(dg, want['diagonal']), TOL)
         self.assertTrue((dg >= 0).all())
         self.assertTrue((D >= 0).all())
-        self.assertAlmostEqual(fit.loss() / (0.5 * np.square(want['residuals']).sum()), 1, 5)
+        self.assertLess(abs(fit.loss() / (0.5 * np.square(want['residuals']).sum()) - 1), 1e-6)
         return fit, want
 
     def test_cases(self):
@@ -265,6 +265,8 @@ class FitOracle(unittest.TestCase):
         self.assertLess(rel_err(h, w1['hvp'] + w2['hvp']), TOL)
         r = fit.residuals()
         self.assertEqual([a.shape for a in r], [(900, 2), (0, 2), (2000, 2)])
+        exact = 0.5 * sum(np.square(a.astype(np.float64)).sum() for a in r)
+        self.assertLess(abs(fit.loss() / exact - 1), 1e-7)       # one rounding per square
 
     def test_sort_plan_term(self):
         """docs/FIT.md's recipe: a term on plan.x_sorted with its payload
@@ -285,6 +287,51 @@ class FitOracle(unittest.TestCase):
             fit = gsvk.Fit(dev.tensor(primal), [t])
             grads.append(fit.gradient(dev.zeros(primal.shape), accumulate=False).numpy())
         self.assertLess(rel_err(grads[1], grads[0]), TOL)
+
+    def test_loss_reduction(self):
+        """The GPU loss is the float64 sum of the float32 residuals' squares
+        where a float32 reduction is not (one r^2 of 2^30 among 300k ones),
+        and gives the same bits twice."""
+        dev, rng = self.dev, np.random.default_rng(31)
+        n = 300_000
+        term, primal, _ = make_term(dev, rng, **dict(CASES['1d_data'], n=n))
+        pay = np.ones((n, 2), np.float32)
+        pay[n // 3, 1] = 2.0 ** 15
+        term.payload.write(pay)
+        fit = gsvk.Fit(dev.zeros(primal.shape), [term])       # r = -p
+        self.assertGreater(sum(fit._loss_groups), 100)
+        exact = 0.5 * (2.0 ** 30 + 2 * n - 1)
+        self.assertEqual(fit.loss(), exact)
+        out = fit.loss(dev.zeros((2,)))
+        hi, lo = out.numpy()
+        self.assertEqual(float(hi) + float(lo), exact)
+        self.assertNotEqual(float(lo), 0.0)                   # exact only through lo
+        term, primal, _ = make_term(dev, rng, **CASES['3d_ns'])
+        fit = gsvk.Fit(dev.tensor(primal), [term])
+        self.assertEqual(fit.loss(), fit.loss())
+
+    def test_loss_follows_inputs(self):
+        """loss() reuses the last forward's residuals only while the primal,
+        positions, bases, payload and constants are unchanged."""
+        dev, rng = self.dev, np.random.default_rng(37)
+        term, primal, o = make_term(dev, rng, **CASES['2d_nonlinear'])
+        p = dev.tensor(primal)
+        fit = gsvk.Fit(p, [term])
+
+        def check(prim, oo):
+            want = 0.5 * np.square(oracle(oo, prim)['residuals']).sum()
+            self.assertLess(abs(fit.loss() / want - 1), 1e-6)
+        fit.gradient(dev.zeros(primal.shape))
+        check(primal, o)
+        self.assertNotIn('loss+forward', fit._recs)            # the gradient's residuals
+        fit.step(0.1)
+        check(p.numpy(), o)
+        pay2 = rng.standard_normal(term.payload.shape).astype(np.float32)
+        term.payload.write(pay2)
+        o = o[:5] + (pay2,) + o[6:]
+        check(p.numpy(), o)
+        fit.set_consts(0, a=-1.5)
+        check(p.numpy(), o[:6] + ({'a': -1.5},))
 
     def test_hvp_linearisation(self):
         """hvp's J is the last forward's; a changed primal or x linearises again."""
@@ -620,6 +667,16 @@ class FitAbi(unittest.TestCase):
                 self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
                 missing = set(want) - set(spec)
                 self.assertEqual(missing, set() if spv in self.ADJ else {6, 21, 28})
+
+    def test_loss_module(self):
+        """kernel_fit_loss: bindings 1, 2, 9 of the fit layout, its own spec ids."""
+        from gsvk import _abi as A
+        from tests.test_abi import _kinds, reflect
+        r = reflect('kernel_fit_loss')
+        fit_kinds = _kinds(A._FIT_BINDINGS)
+        self.assertEqual(r['bindings'], {i: fit_kinds[i] for i in (1, 2, 9)})
+        self.assertEqual(r['spec'], {i: f.upper() for f, i in A.FIT_LOSS_SPEC})
+        self.assertEqual(r['local_size'], A.FIT_LOSS_WG)
 
     def test_opcodes(self):
         """The tracer's opcodes are kernel_fit_tape.glsl's, and fit in 4 bits."""

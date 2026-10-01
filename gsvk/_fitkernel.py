@@ -9,7 +9,7 @@ alike. Fit pipelines use push descriptors only, like the encode family.
 
 from __future__ import annotations
 
-from ._abi import _FIT_BINDINGS, _FIT_UPDATE_BINDINGS, FIT_SPEC_IDS
+from ._abi import _FIT_BINDINGS, _FIT_UPDATE_BINDINGS, FIT_LOSS_SPEC_IDS, FIT_SPEC_IDS
 from ._pipeline import PipelineSlot, pipeline_stats_fns
 from ._ring import RingSlot
 from . import knobs
@@ -33,6 +33,8 @@ class FitKernel:
                                 stats, spec_ids=FIT_SPEC_IDS, layout_of=self.fwd)
         self.upd = PipelineSlot(dev, 'kernel_fit_update', _FIT_UPDATE_BINDINGS, True,
                                 k.pipeline_cache, stats)
+        self.loss = PipelineSlot(dev, 'kernel_fit_loss', _FIT_BINDINGS, True, k.pipeline_cache,
+                                 stats, spec_ids=FIT_LOSS_SPEC_IDS, layout_of=self.fwd)
         # Slots returned by dropped fits, by (meta ints, writes); each carries
         # the timeline value after which the GPU no longer reads it.
         self._spare: dict[tuple, list] = {}
@@ -60,7 +62,8 @@ class FitKernel:
             for s in spare:
                 s.destroy()
         self._spare.clear()
-        self.adj.destroy()          # shares fwd's layouts: destroy it first
+        self.adj.destroy()          # shares fwd's layouts: destroy them first
+        self.loss.destroy()
         self.fwd.destroy()
         self.upd.destroy()
 
