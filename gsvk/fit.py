@@ -22,6 +22,8 @@ program, which stores each sample's minimal saved state) before any
 adjoint pass (the backward program on the saved state, scattered through
 the tpbs). The tpbs of a term share their addressing in every dim and may
 differ in their pieces; one walk over the combos serves them all.
+:meth:`Fit.hvp` is the Gauss-Newton product J^T J v at the last forward's
+primal: a tangent forward over v (y = J v) and an adjoint of y.
 
 Limits of this version: primal ndim <= 8 and <= 16 channels; per term <= 16
 tpbs, <= 4 distinct pieces (variants) per dim, degp1 <= 15, the jet <= 64
@@ -284,10 +286,10 @@ class _Plan:
                     **pack_fit_tables(opvar, vdeg, jet))
         base['sg_full'] = knobs.full_subgroups(wg_a, k.subgroup_size, cluster_add, fk.group_reduce)
 
-        def spec(tape_name, mode, wg, tk, runs=0):
+        def spec(tape_name, mode, wg, tk, runs=0, nsave=tr.n_saved, naux=1):
             tp = tr.tape(tape_name)
-            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_mode=mode,
-                     fit_tape_len=len(tp.words), fit_nreg=tp.n_reg)
+            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_mode=mode, fit_nsave=nsave,
+                     fit_naux=naux, fit_tape_len=len(tp.words), fit_nreg=tp.n_reg)
             for i in range(FIT_MAX_LIT):
                 v[f'fit_lit_{i}'] = tp.literals[i] if i < len(tp.literals) else 0
             for i in range(FIT_MAX_TAPE):
@@ -299,6 +301,9 @@ class _Plan:
         self.pipe_fwd = fk.fwd.get(spec('forward', 0, wg_f, tk_f))
         self.pipe_adj = (fk.adj.get(spec('backward', 0, wg_a, tk_a, runs)),
                          fk.adj.get(spec('scaling', 1, wg_a, tk_a, runs)))
+        # hvp's pipelines and J v buffer: on first use (hvp_ready).
+        self._spec, self._hvp_args = spec, (wg_f, tk_f, wg_a, tk_a, runs)
+        self.pipe_tan, self.jv = None, None
         gx = lambda wg, tk: max(1, min(-(-n // (wg * tk)), knobs.max_workgroups(k.max_group_x)))
         self.groups_fwd = gx(wg_f, tk_f)
         self.groups_adj = gx(wg_a, tk_a)
@@ -323,13 +328,34 @@ class _Plan:
             4 * FIT_META_INTS, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
         raw[:4 * FIT_META_INTS].view(np.int32)[:] = var_off
         items = self.slot.dbi_items
-        for i, tt in ((0, x), (2, self.saved), (6, self.payload), (7, self.consts)):
+        for i, tt in ((0, x), (2, self.saved), (6, self.payload), (7, self.consts),
+                      (9, self.saved)):
             items[i].buffer, items[i].offset, items[i].range = tt.buffer, 0, _WHOLE
         items[8].buffer, items[8].offset, items[8].range = self.fmeta_buf, 0, 4 * FIT_META_INTS
         self.term = term
         self.tensors = [x, self.saved, self.consts] + ([pay] if pay is not None else []) \
             + [t for t, _ in parts]
         self.set_consts(term.consts)
+
+    def hvp_ready(self, fit: 'Fit') -> None:
+        """The tangent forward (v -> y = J v, the saved state as aux) and the
+        hvp adjoint (y as aux), with y's buffer."""
+        if self.pipe_tan is not None:
+            return
+        tr, (wg_f, tk_f, wg_a, tk_a, runs) = self.trace, self._hvp_args
+        if self.jv is None:
+            self.jv = fit.dev.zeros((max(self.n, 1), tr.M))
+            self.tensors.append(self.jv)
+        if len(self.pipe_adj) == 2:
+            self.pipe_adj += (fit.fk.adj.get(self._spec('hvp', 0, wg_a, tk_a, runs, naux=tr.M)),)
+        self.pipe_tan = fit.fk.fwd.get(self._spec('tangent', 0, wg_f, tk_f, nsave=tr.M,
+                                                  naux=tr.n_saved))
+
+    def lin_state(self) -> tuple:
+        """What the saved state depends on besides the primal: the positions
+        and the bases (after refresh)."""
+        x = self.term.x
+        return (x.uid, x.version, self.concat_id, tuple(t.version for t, _ in self.concat_parts))
 
     def set_consts(self, values: dict) -> None:
         missing = [n for n in self.const_names if n not in values]
@@ -386,6 +412,10 @@ class Fit:
                     self._slots.append((p.slot, APPLY_META_INTS))
                     self._fmeta.append((p.fmeta_buf, p.fmeta_mem))
                     self.plans.append(p)
+                # hvp's linearisation: the state of the last forward's inputs
+                # (_lin_state); only programs with saved jet entries need one.
+                self._lin = None
+                self._nonlinear = any(p.trace.saved_E and p.n for p in self.plans)
                 self._grad = None                    # step's gradient buffer
                 self._D = None                       # step's scaling
                 self._omega = None
@@ -420,6 +450,7 @@ class Fit:
         with self.dev._lock:
             self._check_alive()
             self._submit('residuals', None, lambda cmd: self._rec_forwards(cmd))
+            self._lin = self._lin_state()
         return [p.saved.numpy()[:p.n, :p.M] for p in self.plans]
 
     def loss(self) -> float:
@@ -438,6 +469,7 @@ class Fit:
                 _rw_barrier(cmd)
                 self._rec_adjoints(cmd, out, 0)
             self._submit('gradient', (out.uid, bool(accumulate)), rec)
+            self._lin = self._lin_state()
             out.version += 1
         return out
 
@@ -459,6 +491,7 @@ class Fit:
                 _rw_barrier(cmd)
                 self._rec_adjoints(cmd, out, 1)
             self._submit('scaling', (out.uid,), rec)
+            self._lin = self._lin_state()
             out.version += 1
         return out
 
@@ -495,27 +528,71 @@ class Fit:
                 n = int(np.prod(self.primal.shape))
                 _vkCmdDispatch(cmd, -(-n // FIT_UPDATE_LOCAL_SIZE), 1, 1)
             self._submit('step', (self._grad.uid, self._D.uid), rec, slot=self._upd)
+            self._lin = self._lin_state()            # the forward's primal; stale below
             self.primal.version += 1
 
+    def hvp(self, v: Tensor, out: Tensor, accumulate: bool = True) -> Tensor:
+        """``out (+)= J^T J v``: the loss's Gauss-Newton matrix times v, J the
+        Jacobian of every residual in the primal; v and out have its shape.
+
+        J is taken at the primal of the last forward pass (``residuals``,
+        ``loss``, ``gradient``, ``scaling``), as a CG solve inside a
+        Gauss-Newton step wants: a call then walks v once and scatters once
+        per term. If the primal, a term's positions or a basis has changed
+        since (``step`` included), the call runs the forwards first. A
+        linear program's J is constant and needs no forward."""
+        with self.dev._lock:
+            self._check_out(v, 'v', read_only=True)
+            self._check_out(out, 'out')
+            if out is v:
+                raise InvalidError('out: must not be v')
+            self._check_alive(v, out)
+            for p in self.plans:
+                p.hvp_ready(self)
+                p.refresh(self.k)
+            relin = self._nonlinear and self._lin != self._lin_state()
+            fill = None if accumulate else out
+
+            def rec(cmd):
+                if relin:
+                    self._rec_forwards(cmd)
+                    _rw_barrier(cmd)
+                self._rec_forwards(cmd, fill, v)
+                _rw_barrier(cmd)
+                self._rec_adjoints(cmd, out, 2)
+            self._submit('hvp+forward' if relin else 'hvp', (v.uid, out.uid, bool(accumulate)),
+                         rec)
+            if relin:
+                self._lin = self._lin_state()
+            out.version += 1
+        return out
+
     # ---- recording ---------------------------------------------------------------------
-    def _rec_forwards(self, cmd, fill: Tensor | None = None) -> None:
+    def _rec_forwards(self, cmd, fill: Tensor | None = None, v: Tensor | None = None) -> None:
+        """Every term's forward, or with v its tangent forward (y = J v)."""
         if fill is not None:
             _vkCmdFillBuffer(cmd, fill.buffer, 0, fill.nbytes, 0)
             _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
         for p in self.plans:
             if p.n == 0:
                 continue
-            p.slot.dbi_items[1].buffer = self.primal.buffer
-            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_fwd)
+            items = p.slot.dbi_items
+            items[1].buffer = self.primal.buffer if v is None else v.buffer
+            items[2].buffer = p.saved.buffer if v is None else p.jv.buffer
+            items[9].buffer = p.saved.buffer
+            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_fwd if v is None else p.pipe_tan)
             self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
                                    p.slot.writes)
             _vkCmdDispatch(cmd, p.groups_fwd, 1, 1)
 
     def _rec_adjoints(self, cmd, out: Tensor, mode: int) -> None:
+        """Every term's adjoint into out: mode 0 gradient, 1 scaling, 2 hvp."""
         for p in self.plans:
             if p.n == 0:
                 continue
-            p.slot.dbi_items[1].buffer = out.buffer
+            items = p.slot.dbi_items
+            items[1].buffer, items[2].buffer = out.buffer, p.saved.buffer
+            items[9].buffer = p.jv.buffer if mode == 2 else p.saved.buffer
             _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_adj[mode])
             self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
                                    p.slot.writes)
@@ -544,8 +621,12 @@ class Fit:
         for sl, _ in self._slots:
             sl.signal_value = max(sl.signal_value, s.signal_value)
 
+    def _lin_state(self) -> tuple:
+        """The inputs of the forwards' saved state, as of now (plans refreshed)."""
+        return (self.primal.uid, self.primal.version) + tuple(p.lin_state() for p in self.plans)
+
     # ---- checks ------------------------------------------------------------------------
-    def _check_out(self, out, what: str) -> None:
+    def _check_out(self, out, what: str, read_only: bool = False) -> None:
         if not isinstance(out, Tensor):
             raise InvalidError(f'{what}: expected gsvk.Tensor, got {type(out).__name__}')
         if out.device is not self.dev:
@@ -553,7 +634,7 @@ class Fit:
         if out.dtype != _F32 or out.shape != self.primal.shape:
             raise ShapeError(f'{what}: {out.shape} {out.dtype}, expected the primal\'s '
                              f'{self.primal.shape} float32')
-        if out is self.primal:
+        if out is self.primal and not read_only:
             raise InvalidError(f'{what}: must not be the primal')
 
     def _check_alive(self, *extra) -> None:

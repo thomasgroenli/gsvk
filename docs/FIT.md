@@ -28,6 +28,7 @@ for _ in range(500):
 print(fit.loss())                         # 1/2 sum of every residual squared
 
 fit.gradient(g)                           # or: g += d loss / d primal, for your own optimiser
+fit.hvp(v, Hv)                            # Hv += J^T J v at that gradient's primal (CG)
 fit.set_consts(1, w=0.5)                  # constants change without recompiling
 ```
 
@@ -42,6 +43,11 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
 - **`residuals()`** returns each term's `(n, n_residuals)` array (NaN-skipped
   rows read as zeros). **`loss()`** is 1/2 Σ r² in float64 on the host.
 - **`gradient(out, accumulate=True)`**: `out (+)= ∂loss/∂primal`.
+- **`hvp(v, out, accumulate=True)`**: `out (+)= JᵀJ v`, the loss's
+  Gauss–Newton matrix times v, with J (every residual's Jacobian in the
+  primal) at the primal of the last forward pass: `residuals`, `loss`,
+  `gradient` or `scaling`. If the primal, a term's `x` or a basis has
+  changed since (`step` included), the call runs the forwards first. See §3.
 - **`scaling(out=None)`**: D, see §4. **`step(omega)`**: one Jacobi step, see §4.
 - **`gsvk.reference.fit_term`** is the float64 oracle of one term.
 
@@ -92,7 +98,10 @@ The tracer (`gsvk/_trace.py`) derives:
   - scaling: see §4.
 
 Each tape is a hash-consed graph (common subexpressions merged, literals
-folded), register-allocated and encoded one word per instruction.
+folded), register-allocated and encoded one word per instruction. `hvp`
+adds two:
+- tangent: (saved state, jet of v) → y = J_R v per residual, forward mode;
+- hvp: the backward with y in place of the residuals, G = J_Rᵀ y.
 
 Per call, every term's forward runs before any adjoint:
 
@@ -104,6 +113,14 @@ Per call, every term's forward runs before any adjoint:
   (plus payload and constants) into G. One walk scatters
   `Σ_e G[e]·w_op(e)` per channel through the apply adjoint's grouped
   scatter (`kernel_apply_scatter*.glsl`).
+- **`hvp`** runs the same two kernels with the other tapes. The forward
+  walks v, and its tangent tape writes y from v's jet and the saved state.
+  The adjoint's hvp tape reads y. Both read their second input through
+  binding 9 (`FIT_OP_LDA`). The primal's own jet is gathered once per
+  linearisation, not once per product: a CG solve inside a Gauss–Newton
+  step calls `gradient` once, then `hvp` per iteration, two walks each. A
+  linear program's J is constant: its saved state holds no jet entries and
+  `hvp` never runs a forward.
 
 **The tape as specialisation constants.** The kernels walk the tape in a
 fully unrolled loop over a local copy of the words. Once the pipeline is
@@ -144,8 +161,10 @@ inequality, and is exact when one jet entry reaches the coefficient.
 Jacobi-scaled gradient descent reduces smooth error quickly and oscillatory
 error slowly. The rate is set by the conditioning of the Gauss–Newton
 matrix. For B-spline data fits that is mild; a second-derivative operator
-is conditioned about h⁻⁴. For a PDE on a fine grid, use `gradient()` inside
-a Krylov method or multigrid, and keep `step` for data fits or as a smoother.
+is conditioned about h⁻⁴. For a PDE on a fine grid, solve the Gauss–Newton
+system with `gradient()` and `hvp()` inside a Krylov method (with a
+preconditioner, such as multigrid), and keep `step` for data fits or as a
+smoother.
 
 ## 5. Limits of this version
 
@@ -181,6 +200,10 @@ are in TUNING §9.
   gradient descent on Σ w_i (y − c_i)², a Jensen upper bound of the data
   fit. It converges to a local average of the data, which is only h²
   accurate. A fit needs the whole row's residual.
+- **`hvp` costs about a `gradient`** (0.95–1.10× on the §9.1 terms): two
+  walks, one over v and one scatter, with the primal's jet in the saved
+  state. Gathering the primal's jet again inside every product would add a
+  third walk.
 - **Minimal saved state (option B),** so the backward runs in the adjoint.
   It saves 5–15% of a step's traffic over saving G. For linear programs only
   the residuals are saved.

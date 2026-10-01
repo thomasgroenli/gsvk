@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import unittest
+import zlib
 
 import numpy as np
 
@@ -65,9 +66,9 @@ def make_term(dev, rng, extents, orders, C, n, variants, program, P=0, consts=No
     return term, primal, oracle
 
 
-def oracle(o, primal):
+def oracle(o, primal, v=None):
     coefs, strides, tabs, x, program, pay, consts = o
-    return ref.fit_term(coefs, strides, tabs, x, primal, program, pay, consts)
+    return ref.fit_term(coefs, strides, tabs, x, primal, program, pay, consts, v=v)
 
 
 CASES = {
@@ -120,6 +121,11 @@ class Tracer(unittest.TestCase):
         Gh = tr.host_scaling(S, Pm, K, X)
         want = np.einsum('nme,nm->ne', absJ, np.einsum('nme,ne->nm', absJ, X))
         np.testing.assert_allclose(Gh, want, rtol=1e-6, atol=1e-7)
+        Ev = rng.standard_normal((n, tr.J))
+        Y = tr.host_tangent(S, Ev, Pm, K)
+        np.testing.assert_allclose(Y, np.einsum('nme,ne->nm', Jfd, Ev), rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(tr.host_hvp(S, Y, Pm, K), np.einsum('nme,nm->ne', Jfd, Y),
+                                   rtol=1e-6, atol=1e-7)
         return tr
 
     def test_derivatives(self):
@@ -187,16 +193,19 @@ class FitOracle(unittest.TestCase):
         cls.dev = device_under_test()
 
     def run_case(self, name, **kw):
-        rng = np.random.default_rng(abs(hash(name)) % 2 ** 32)
+        rng = np.random.default_rng(zlib.crc32(name.encode()))
         term, primal, o = make_term(self.dev, rng, **{**CASES[name], **kw})
-        want = oracle(o, primal)
+        v = rng.standard_normal(primal.shape).astype(np.float32)
+        want = oracle(o, primal, v)
         fit = gsvk.Fit(self.dev.tensor(primal), [term])
         r = fit.residuals()[0]
         g = fit.gradient(self.dev.zeros(primal.shape), accumulate=False).numpy()
         D = fit.scaling().numpy()
+        h = fit.hvp(self.dev.tensor(v), self.dev.zeros(primal.shape), accumulate=False).numpy()
         self.assertLess(rel_err(r, want['residuals']), TOL)
         self.assertLess(rel_err(g, want['gradient']), TOL)
         self.assertLess(rel_err(D, want['scaling']), TOL)
+        self.assertLess(rel_err(h, want['hvp']), TOL)
         self.assertTrue((D >= 0).all())
         self.assertAlmostEqual(fit.loss() / (0.5 * np.square(want['residuals']).sum()), 1, 5)
         return fit, want
@@ -229,9 +238,12 @@ class FitOracle(unittest.TestCase):
         fit = gsvk.Fit(self.dev.tensor(primal), [t1, empty, t2])
         g = fit.gradient(self.dev.zeros(primal.shape), accumulate=False).numpy()
         D = fit.scaling().numpy()
-        w1, w2 = oracle(o1, primal), oracle(o2, primal)
+        v = rng.standard_normal(primal.shape).astype(np.float32)
+        h = fit.hvp(self.dev.tensor(v), self.dev.zeros(primal.shape), accumulate=False).numpy()
+        w1, w2 = oracle(o1, primal, v), oracle(o2, primal, v)
         self.assertLess(rel_err(g, w1['gradient'] + w2['gradient']), TOL)
         self.assertLess(rel_err(D, w1['scaling'] + w2['scaling']), TOL)
+        self.assertLess(rel_err(h, w1['hvp'] + w2['hvp']), TOL)
         r = fit.residuals()
         self.assertEqual([a.shape for a in r], [(900, 2), (0, 2), (2000, 2)])
 
@@ -254,6 +266,59 @@ class FitOracle(unittest.TestCase):
             fit = gsvk.Fit(dev.tensor(primal), [t])
             grads.append(fit.gradient(dev.zeros(primal.shape), accumulate=False).numpy())
         self.assertLess(rel_err(grads[1], grads[0]), TOL)
+
+    def test_hvp_linearisation(self):
+        """hvp's J is the last forward's; a changed primal or x linearises again."""
+        dev, rng = self.dev, np.random.default_rng(17)
+        term, primal, o = make_term(dev, rng, **CASES['3d_ns'])
+        p = dev.tensor(primal)
+        fit = gsvk.Fit(p, [term])
+        v = rng.standard_normal(primal.shape).astype(np.float32)
+        vt, out = dev.tensor(v), dev.zeros(primal.shape)
+        fit.gradient(dev.zeros(primal.shape))
+        fit.hvp(vt, out, accumulate=False)
+        self.assertLess(rel_err(out.numpy(), oracle(o, primal, v)['hvp']), TOL)
+        fit.hvp(vt, out)                                    # accumulates
+        self.assertLess(rel_err(out.numpy(), 2 * oracle(o, primal, v)['hvp']), TOL)
+        fit.step(0.1)                                       # the primal moved
+        moved = p.numpy()
+        fit.hvp(vt, out, accumulate=False)
+        self.assertLess(rel_err(out.numpy(), oracle(o, moved, v)['hvp']), TOL)
+        xw = gsvk.unpack_encoded(o[3])                      # positions rewritten
+        x2 = gsvk.pack_encoded(np.clip(xw * 0.9 + 0.2, 0, None))
+        term.x.write(x2)
+        fit.hvp(vt, out, accumulate=False)
+        o2 = o[:3] + (x2,) + o[4:]
+        self.assertLess(rel_err(out.numpy(), oracle(o2, moved, v)['hvp']), TOL)
+
+    def test_hvp_identities(self):
+        """Against the gradient path and finite differences, not the tapes:
+        for a linear program J^T J v = grad(v) - grad(0); in general v^T H v
+        = |J v|^2 with J v from central differences of the residuals, and
+        u^T H v = v^T H u."""
+        dev, rng = self.dev, np.random.default_rng(19)
+        term, primal, o = make_term(dev, rng, **CASES['3d_order1'])
+        v = rng.standard_normal(primal.shape).astype(np.float32)
+        gs = []
+        for c in (v, np.zeros_like(v)):
+            f = gsvk.Fit(dev.tensor(c), [term])
+            gs.append(f.gradient(dev.zeros(primal.shape), accumulate=False).numpy())
+        h = f.hvp(dev.tensor(v), dev.zeros(primal.shape), accumulate=False).numpy()
+        self.assertLess(rel_err(h, gs[0] - gs[1]), TOL)
+        f = gsvk.Fit(dev.tensor(v), [term])                 # v may be the primal itself
+        h = f.hvp(f.primal, dev.zeros(primal.shape), accumulate=False).numpy()
+        self.assertLess(rel_err(h, gs[0] - gs[1]), TOL)
+
+        term, primal, o = make_term(dev, rng, **CASES['2d_nonlinear'])
+        fit = gsvk.Fit(dev.tensor(primal), [term])
+        u, v = (rng.standard_normal(primal.shape).astype(np.float32) for _ in range(2))
+        hu, hv = (fit.hvp(dev.tensor(a), dev.zeros(primal.shape), accumulate=False).numpy()
+                  .astype(np.float64) for a in (u, v))
+        eps, c = 1e-4, primal.astype(np.float64)
+        jv = (oracle(o, c + eps * v)['residuals'] - oracle(o, c - eps * v)['residuals']) / (2 * eps)
+        vhv = float((v * hv).sum())
+        self.assertLess(abs(vhv / np.square(jv).sum() - 1), 1e-5)
+        self.assertLess(abs(float((u * hv).sum()) - float((v * hu).sum())), 1e-5 * vhv)
 
     def test_step_reaches_least_squares(self):
         """A linear data fit: Jacobi steps with omega < 2 converge to the
@@ -365,6 +430,11 @@ class FitValidation(unittest.TestCase):
             fit.gradient(self.dev.zeros((9, 7, 1)))
         with self.assertRaises(InvalidError):
             fit.gradient(p)
+        v = self.dev.zeros(primal.shape)
+        with self.assertRaisesRegex(InvalidError, 'must not be v'):
+            fit.hvp(v, v)
+        with self.assertRaises(ShapeError):
+            fit.hvp(self.dev.zeros((9, 7, 1)), v)
         with self.assertRaisesRegex(InvalidError, 'no constants'):
             fit.set_consts(0, b=1.0)
 
@@ -401,12 +471,14 @@ class FitKnobs(unittest.TestCase):
         for name in ('2d_nonlinear', '3d_ns', '2d_tables_nan', '2d_16ch_jet64'):
             rng = np.random.default_rng(len(name))
             term, primal, o = make_term(dev, rng, **CASES[name])
-            want = oracle(o, primal)
+            v = rng.standard_normal(primal.shape).astype(np.float32)
+            want = oracle(o, primal, v)
             fit = gsvk.Fit(dev.tensor(primal), [term])
             g = fit.gradient(dev.zeros(primal.shape), accumulate=False).numpy()
             D = fit.scaling().numpy()
+            h = fit.hvp(dev.tensor(v), dev.zeros(primal.shape), accumulate=False).numpy()
             worst = max(worst, rel_err(g, want['gradient']), rel_err(D, want['scaling']),
-                        rel_err(fit.residuals()[0], want['residuals']))
+                        rel_err(h, want['hvp']), rel_err(fit.residuals()[0], want['residuals']))
         print('WORST', worst, fit.fk.adj_spv_name)
     '''
 
@@ -472,6 +544,17 @@ class FitAbi(unittest.TestCase):
                 self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
                 missing = set(want) - set(spec)
                 self.assertEqual(missing, set() if spv in self.ADJ else {6, 21, 28})
+
+    def test_opcodes(self):
+        """The tracer's opcodes are kernel_fit_tape.glsl's, and fit in 4 bits."""
+        import re
+        from importlib.resources import files
+        from gsvk import _trace
+        text = (files('gsvk') / 'shaders' / 'kernel_fit_tape.glsl').read_text()
+        glsl = {m[1]: int(m[2]) for m in re.finditer(r'const int FIT_OP_(\w+) = (\d+);', text)}
+        host = {n[3:]: getattr(_trace, n) for n in dir(_trace) if n.startswith('OP_')}
+        self.assertEqual(glsl, host)
+        self.assertLess(max(host.values()), 16)
 
     def test_pack_fit_tables(self):
         """The decode below is the shader's fit_opvar / fit_vdeg / fit_nvar / fit_jop / fit_jch."""

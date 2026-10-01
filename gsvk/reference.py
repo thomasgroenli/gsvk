@@ -186,7 +186,8 @@ def order_stats(x_encoded, strides, tables, primal_shape, windows, starts=4):
     return OrderStats(n, pairs, changes, windows, st, distinct, working_set)
 
 
-def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, consts=None):
+def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, consts=None,
+             v=None):
     """Float64 oracle of one :class:`gsvk.Term` at ``primal``, on numpy arrays.
 
     tpbs    : per tpb, the per-dim coefficient arrays (coef_period, order, degp1)
@@ -196,7 +197,9 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
     Returns a dict: ``residuals`` (n, M), ``saved`` (the forward's saved state),
     ``gradient`` (d/d primal of 1/2 sum r^2) and ``scaling`` (the absolute row
     sums of the Gauss-Newton matrix, gsvk.Fit.scaling's D), the last two
-    shaped like primal. Rows with a NaN fraction are skipped (zeros).
+    shaped like primal. With ``v`` (primal's shape), also ``hvp``: J^T J v,
+    the Gauss-Newton matrix times v. Rows with a NaN fraction are skipped
+    (zeros).
     """
     from ._trace import Trace
     x = _encoded(x_encoded)
@@ -235,11 +238,13 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
             for j in ops:
                 w[j] = w[j] * weight(tpbs[j][d], idx, d)
         combos.append((prim, w))
-    E = np.zeros((len(rows), tr.J))
-    for prim, w in combos:
-        for e, (j, c) in enumerate(tr.jet):
-            E[:, e] += w[j] * pflat[prim, c]
-    S = tr.host_saved(E, Pm[rows], K)
+    def jet(flat):
+        out = np.zeros((len(rows), tr.J))
+        for prim, w in combos:
+            for e, (j, c) in enumerate(tr.jet):
+                out[:, e] += w[j] * flat[prim, c]
+        return out
+    S = tr.host_saved(jet(pflat), Pm[rows], K)
     G = tr.host_backward(S, Pm[rows], K)
     X = np.ones((len(rows), tr.J))
     for e, (j, c) in enumerate(tr.jet):
@@ -253,5 +258,14 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
             np.add.at(D[:, c], prim, np.abs(w[j]) * Gh[:, e])
     saved = np.zeros((n, tr.n_saved))
     saved[rows] = S
-    return dict(residuals=saved[:, :tr.M], saved=saved, gradient=grad.reshape(primal.shape),
-                scaling=D.reshape(primal.shape))
+    out = dict(residuals=saved[:, :tr.M], saved=saved, gradient=grad.reshape(primal.shape),
+               scaling=D.reshape(primal.shape))
+    if v is not None:
+        Y = tr.host_tangent(S, jet(np.asarray(v, np.float64).reshape(-1, C)), Pm[rows], K)
+        Gv = tr.host_hvp(S, Y, Pm[rows], K)
+        hv = np.zeros_like(pflat)
+        for prim, w in combos:
+            for e, (j, c) in enumerate(tr.jet):
+                np.add.at(hv[:, c], prim, w[j] * Gv[:, e])
+        out['hvp'] = hv.reshape(primal.shape)
+    return out

@@ -19,9 +19,11 @@ From the trace:
     saved    the per-sample state the forward stores for the adjoint: every
              residual, then the jet entries the backward reads (option B,
              minimal state: the backward recomputes what it needs from them)
-    tapes    forward (jet -> saved), backward (saved -> G = J_R^T R) and
+    tapes    forward (jet -> saved), backward (saved -> G = J_R^T R),
              scaling (saved, X -> the absolute-row-sum cotangents behind the
-             Jacobi D), encoded for the fit shaders' spec constants
+             Jacobi D), and the Gauss-Newton product's two halves: tangent
+             (saved, jet of v -> y = J_R v) and hvp (saved, y -> G = J_R^T y);
+             encoded for the fit shaders' spec constants
              (kernel_fit_tape.glsl), register-allocated
     host_*   float64 evaluators of the same graphs: the reference path.
 """
@@ -36,10 +38,10 @@ from .errors import InvalidError
 
 # Tape opcodes: kernel_fit_tape.glsl.
 OP_LDE, OP_LDS, OP_LDP, OP_LDK, OP_LIT, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_ABS, OP_LDX, \
-    OP_STS, OP_STG = range(1, 14)
+    OP_STS, OP_STG, OP_LDA = range(1, 15)
 MAX_TAPE, MAX_LIT, MAX_REG = 512, 32, 256
 _LEAVES = {'lde': OP_LDE, 'lds': OP_LDS, 'ldp': OP_LDP, 'ldk': OP_LDK, 'lit': OP_LIT,
-           'ldx': OP_LDX}
+           'ldx': OP_LDX, 'lda': OP_LDA}
 _BINARY = {'add': OP_ADD, 'sub': OP_SUB, 'mul': OP_MUL}
 _UNARY = {'neg': OP_NEG, 'abs': OP_ABS}
 
@@ -325,7 +327,7 @@ class Trace:
         self.n_saved = self.M + len(self.saved_E)
         self._tapes = {}
 
-    # ---- the three graphs ------------------------------------------------------------------
+    # ---- the graphs --------------------------------------------------------------------------
     def _copy(self, t: Graph, i: int, leaf, memo) -> int:
         """Rebuild program node i in tape graph t; leaf(i) maps E / p / k / lit."""
         if i in memo:
@@ -359,14 +361,14 @@ class Trace:
                  for s, i in enumerate(self.saved_E)]
         return t, outs
 
-    def _saved_leaf(self, t: Graph):
+    def _saved_leaf(self, t: Graph, op: str = 'lds'):
         slot = {i: self.M + s for s, i in enumerate(self.saved_E)}
 
         def leaf(i):
             r = self._leaf_common(t, i)
             if r is not None:
                 return r
-            return t.node(('lds', slot[i]))          # only saved jet entries are read
+            return t.node((op, slot[i]))             # only saved jet entries are read
         return leaf
 
     def _reverse(self, t: Graph, seeds: dict, val) -> dict:
@@ -399,18 +401,52 @@ class Trace:
                 if dep[b]: acc(b, t.op('mul', g_, val(a)))
         return {self.jet_index[i]: v for i, v in adj.items() if i in self.jet_index}
 
-    def backward_graph(self):
-        """saved -> G = J_R^T R per jet entry (dL/dE for L = 1/2 |R|^2)."""
+    def backward_graph(self, seed: str = 'lds'):
+        """saved -> G = J_R^T R per jet entry (dL/dE for L = 1/2 |R|^2). With
+        seed 'lda' the residuals come from the aux buffer instead: G = J_R^T y
+        for the tangent's y = J_R v, the Gauss-Newton product's second half."""
         t, memo = Graph(), {}
         leaf = self._saved_leaf(t)
         val = lambda i: self._copy(t, i, leaf, memo)
         seeds = {}
         for m, r in enumerate(self.R):
             if self.dep[r]:
-                s = t.node(('lds', m))
+                s = t.node((seed, m))
                 seeds[r] = s if r not in seeds else t.op('add', seeds[r], s)
         G = self._reverse(t, seeds, val)
         return t, [('stg', e, G[e]) for e in sorted(G)]
+
+    def tangent_graph(self):
+        """(saved, jet of v) -> y_m = sum_e J_me Ev_e, J_me = dr_m/dE_e at the
+        saved state: forward-mode, the Gauss-Newton product's first half. The
+        tangent forward walks v, so its jet (lde) is v's; the linearisation
+        point's jet entries come from the saved state in the aux buffer (lda).
+        Every residual is written, a constant one as 0."""
+        t, memo = Graph(), {}
+        leaf = self._saved_leaf(t, 'lda')
+        val = lambda i: self._copy(t, i, leaf, memo)
+        nodes, dep, tan = self.g.nodes, self.dep, {}
+        zero = t.lit(0.0)
+        for i in self.live:
+            if not dep[i]:
+                continue
+            n = nodes[i]
+            ta = lambda a: tan[a] if dep[a] else zero
+            if n[0] == 'E':
+                tan[i] = t.node(('lde', self.jet_index[i]))
+            elif n[0] == 'add':
+                tan[i] = t.op('add', ta(n[1]), ta(n[2]))
+            elif n[0] == 'sub':
+                tan[i] = t.op('sub', ta(n[1]), ta(n[2]))
+            elif n[0] == 'neg':
+                tan[i] = t.op('neg', ta(n[1]))
+            elif n[0] == 'mul':
+                a, b = n[1], n[2]
+                parts = []
+                if dep[a]: parts.append(t.op('mul', tan[a], val(b)))
+                if dep[b]: parts.append(t.op('mul', val(a), tan[b]))
+                tan[i] = parts[0] if len(parts) == 1 else t.op('add', *parts)
+        return t, [('sts', m, tan[r] if dep[r] else zero) for m, r in enumerate(self.R)]
 
     def scaling_graph(self):
         """(saved, X) -> Ghat_e = sum_m |J_me| a_m, a_m = sum_e |J_me| X_e, where
@@ -445,7 +481,8 @@ class Trace:
         tp = self._tapes.get(which)
         if tp is None:
             graph, outs = {'forward': self.forward_graph, 'backward': self.backward_graph,
-                           'scaling': self.scaling_graph}[which]()
+                           'scaling': self.scaling_graph, 'tangent': self.tangent_graph,
+                           'hvp': lambda: self.backward_graph('lda')}[which]()
             tp = self._tapes[which] = Tape(graph, outs, which)
         return tp
 
@@ -460,13 +497,23 @@ class Trace:
         return self.tape('scaling').run(n=S.shape[0], lds=S, ldp=P, ldk=K, ldx=X,
                                         out_width=self.J)['stg']
 
+    def host_tangent(self, S, Ev, P, K):
+        """y = J_R v per residual, from the saved state and v's jet."""
+        return self.tape('tangent').run(n=S.shape[0], lde=Ev, lda=S, ldp=P, ldk=K)['sts']
+
+    def host_hvp(self, S, Y, P, K):
+        """G = J_R^T y per jet entry."""
+        return self.tape('hvp').run(n=S.shape[0], lds=S, lda=Y, ldp=P, ldk=K,
+                                    out_width=self.J)['stg']
+
     def summary(self) -> str:
-        f, b, s = (self.tape(w) for w in ('forward', 'backward', 'scaling'))
+        names = ('forward', 'backward', 'scaling', 'tangent', 'hvp')
+        tapes = [self.tape(w) for w in names]
         return (f'{self.n_tpbs} tpbs x {self.n_channels} ch, {self.n_payload} payload, '
                 f'{self.M} residuals: jet {self.J}, saved {self.n_saved} '
-                f'(R {self.M} + E {len(self.saved_E)}); tapes fwd {len(f.words)} / '
-                f'bwd {len(b.words)} / scaling {len(s.words)} instructions, '
-                f'registers {f.n_reg} / {b.n_reg} / {s.n_reg}')
+                f'(R {self.M} + E {len(self.saved_E)}); tapes '
+                + ' / '.join(f'{w} {len(tp.words)}' for w, tp in zip(names, tapes))
+                + ' instructions, registers ' + ' / '.join(str(tp.n_reg) for tp in tapes))
 
 
 class Tape:
@@ -539,8 +586,8 @@ class Tape:
         self.n_reg = max(n_reg, 1)
 
     def run(self, n: int, out_width: int | None = None, **inputs):
-        """Evaluate the graph in float64 over n samples. inputs: lde / lds / ldp
-        / ldx as (n, w) arrays, ldk as a sequence of floats."""
+        """Evaluate the graph in float64 over n samples. inputs: lde / lds / lda
+        / ldp / ldx as (n, w) arrays, ldk as a sequence of floats."""
         nodes, val = self.g.nodes, {}
         live = sorted({i for i in range(len(nodes))} & self._reach())
         for i in live:

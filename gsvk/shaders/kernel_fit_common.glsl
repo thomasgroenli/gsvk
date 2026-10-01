@@ -15,6 +15,11 @@
  * the backward tape on the saved state (G = J_R^T R, or the absolute-weight
  * scaling in FIT_MODE 1) and scatters sum_e G[e] w_op(e) per channel.
  *
+ * The Gauss-Newton product J^T J v runs the same two kernels with other
+ * tapes: the forward walks v and its tangent tape writes y = J_R v from v's
+ * jet and the saved state (read from the aux binding); the adjoint's hvp
+ * tape reads y from the aux binding in place of the residuals.
+ *
  * Everything structural is a spec constant, so the tape and the tables fold
  * at pipeline creation: the per-sample program compiles to straight-line
  * code (TUNING §9). The host (gsvk/_trace.py, gsvk/_fitkernel.py) packs
@@ -68,6 +73,9 @@ layout(constant_id = 97)  const int FIT_JETW_12 = 0;
 layout(constant_id = 98)  const int FIT_JETW_13 = 0;
 layout(constant_id = 99)  const int FIT_JETW_14 = 0;
 layout(constant_id = 100) const int FIT_JETW_15 = 0;
+/* aux row width: the saved state's (tangent forward) or the residual count
+ * (hvp adjoint); 1 when the tape reads no aux. */
+layout(constant_id = 133) const int FIT_NAUX = 1;
 #include "kernel_fit_tape.glsl"
 
 /* Primal channels: one register chunk (MAX_REGISTER_CH, >= 1 from the host). */
@@ -82,6 +90,8 @@ layout(set = 0, binding = 8, std430) uniform FitMeta {
     int var_off[FIT_MAX_NDIM * FIT_MAX_VAR];
     int total_coef_floats;
 } fmeta;
+/* The tapes' second input (FIT_OP_LDA), FIT_NAUX floats a sample. */
+layout(set = 0, binding = 9, std430) readonly buffer AuxBuffer { float aux[]; };
 
 /* stage_coefs for every variant (the apply meta describes variant 0 only). */
 void fit_stage_coefs(uint tid) {

@@ -1831,6 +1831,11 @@ baseline.
 - **Coefficient loads and scatters dominate a walk.** Navier–Stokes, with 7
   tpbs and a 24-entry jet, costs 2.0× a single-tpb step.
 - **`step` costs 2–15% over `gradient`.**
+- **`hvp` at a linearised primal costs 0.95–1.10× `gradient`** (two runs):
+  0.14–0.15 / 0.24–0.25 / 0.48 / 0.69 / 0.91–0.92 / 0.98–0.99 ms down
+  the table. It walks v once (the tangent forward, which reads the saved
+  jet entries) and scatters once, as `gradient` walks the primal and
+  scatters.
 
 ### 9.2 The program tape folds
 

@@ -115,8 +115,9 @@ _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
 FIT_MAX_NDIM, FIT_MAX_OPS, FIT_MAX_VAR, FIT_MAX_JET, FIT_MAX_CH, FIT_MAX_ORDER0 = 8, 16, 4, 64, 16, 16
 FIT_MAX_TAPE, FIT_MAX_LIT = 512, 32
 # Fit DSL: x, primal (forward) / output (adjoint), saved state, coefs, table
-# (SSBO), apply meta (UBO), payload, constants (SSBO), fit meta (UBO).
-_FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO)
+# (SSBO), apply meta (UBO), payload, constants (SSBO), fit meta (UBO), aux
+# (SSBO: the tangent forward's saved state, the hvp adjoint's J v).
+_FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO, _SSBO)
 # Fit meta UBO (binding 8): var_off[FIT_MAX_NDIM * FIT_MAX_VAR], total_coef_floats.
 FIT_META_INTS = FIT_MAX_NDIM * FIT_MAX_VAR + 1
 FIT_META_TOTAL = FIT_MAX_NDIM * FIT_MAX_VAR
@@ -135,6 +136,7 @@ _FIT_OWN_SPEC = (
     *((f'fit_vdeg_{i}', 81 + i) for i in range(4)),
     *((f'fit_jetw_{i}', 85 + i) for i in range(16)),
     *((f'fit_lit_{i}', 101 + i) for i in range(FIT_MAX_LIT)),
+    ('fit_naux', 133),
     *((f'fit_tape_{i}', 256 + i) for i in range(FIT_MAX_TAPE)),
 )
 FIT_SPEC = ADJ_SPEC + _FIT_OWN_SPEC

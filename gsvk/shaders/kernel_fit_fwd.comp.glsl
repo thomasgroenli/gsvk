@@ -1,6 +1,8 @@
 /* gsvk fit, forward: per sample, the jet E[e] = (A_op(e) c_ch(e))(x) for the
  * term's FIT_NOPS tpbs, then the program tape, which writes the sample's
- * saved state (its residuals and the jet entries the backward needs).
+ * saved state (its residuals and the jet entries the backward needs). As the
+ * tangent forward, binding 1 is v and the tangent tape writes y = J_R v,
+ * reading the saved state from the aux binding.
  * Declarations shared with the fit adjoint are in kernel_fit_common.glsl.
  * No subgroup or atomic capability: one build for every device. */
 #version 460
@@ -99,6 +101,7 @@ void main() {
             continue;
         }
         uint prow = sn_k[k] * uint(FIT_NPAY);
+        uint arow = sn_k[k] * uint(FIT_NAUX);
         float T[FIT_NREG];
         [[unroll]] for (int t = 0; t < FIT_MAX_TAPE; t++) {
             if (t >= FIT_TAPE_LEN) break;
@@ -109,6 +112,7 @@ void main() {
             if      (op == FIT_OP_LDE) r = acc[k][a];
             else if (op == FIT_OP_LDP) r = pay[prow + uint(a)];
             else if (op == FIT_OP_LDK) r = kc[a];
+            else if (op == FIT_OP_LDA) r = aux[arow + uint(a)];
             else if (op == FIT_OP_LIT) r = intBitsToFloat(lw[a]);
             else if (op == FIT_OP_ADD) r = T[a] + T[b];
             else if (op == FIT_OP_SUB) r = T[a] - T[b];

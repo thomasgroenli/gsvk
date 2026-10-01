@@ -5,7 +5,9 @@
  * trees for one- and two-cell subgroups, one atomic per run of equal cells
  * (GRP_RUNS), per-lane atomics otherwise.
  *
- *   FIT_MODE 0 (gradient): G = J_R^T R, so out += the gradient of 1/2 |R|^2.
+ *   FIT_MODE 0 (gradient): G = J_R^T R, so out += the gradient of 1/2 |R|^2;
+ *     with the hvp tape, G = J_R^T y for the tangent forward's y = J_R v
+ *     (aux binding), so out += J^T J v.
  *   FIT_MODE 1 (scaling):  the scaling tape turns |dR/dE| and X[e] (the jet
  *     entry's absolute row sum, prod_d sum_idx |f_{d,v}(idx)|) into G, and
  *     the scatter takes |w|: out += the absolute row sums of the term's
@@ -98,6 +100,7 @@ void main() {
         }
         uint row  = sn_k[k] * uint(FIT_NSAVE);
         uint prow = sn_k[k] * uint(FIT_NPAY);
+        uint arow = sn_k[k] * uint(FIT_NAUX);
         float T[FIT_NREG];
         [[unroll]] for (int t = 0; t < FIT_MAX_TAPE; t++) {
             if (t >= FIT_TAPE_LEN) break;
@@ -108,6 +111,7 @@ void main() {
             if      (op == FIT_OP_LDS) r = saved[row + uint(a)];
             else if (op == FIT_OP_LDP) r = pay[prow + uint(a)];
             else if (op == FIT_OP_LDK) r = kc[a];
+            else if (op == FIT_OP_LDA) r = aux[arow + uint(a)];
             else if (op == FIT_OP_LIT) r = intBitsToFloat(lw[a]);
             else if (op == FIT_OP_LDX) r = X[a];
             else if (op == FIT_OP_ADD) r = T[a] + T[b];
