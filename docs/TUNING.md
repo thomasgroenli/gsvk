@@ -869,19 +869,28 @@ The fault came back with the combo-loop work of §2.5, at a tile inside the guar
 - **Recurrence:** declaring the adjoint's dual `readonly` (2026-09-27) brought the fault back at the same tile, with no change in registers or spills (§2.4). It ships `readonly` since the classification rewrite.
 
 **CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on from
-`CA_MIN_SAMPLES_PER_CELL` = 1 average sample per primal cell
+`CA_MIN_SAMPLES_PER_CELL` = 0.5 average samples per primal cell
 (`knobs.py`), with `n_channels ≤ 256`; subgroups wider than 32 lanes need
-at least one subgroup's worth. The plain module keeps 32. Below one sample
-per cell runs are short, and the runs class loses (−11% at 0.5, +9–15% at
-0.25).
+at least one subgroup's worth. The plain module keeps 32. Below half a
+sample per cell runs are too short for the runs class. At 0.2–0.3 per cell
+CLUSTER_ADD on costs 10% in 3D (1D, 2D and 4D still gain 11–29%). At 0.1
+it costs 1.8–2.7× in every ndim.
 
-RTX 3090, 4 channels, 1e6 samples, 2D–4D, CLUSTER_ADD on against off:
+RTX 3090, 4 channels, 1e6 samples, CLUSTER_ADD on against off. The 0.5 and
+0.75 rows are 1D–4D (unsorted at 0.75: 2D–3D), from an interleaved
+in-process A/B in both orders; the others are 2D–4D:
 
 | samples per cell | sorted | unsorted |
 |---|---|---|
-| 1 | 0.59–0.61 | 0.85–0.93 |
+| 0.5 | 0.69–0.94 | 0.82–0.99 |
+| 0.75 | 0.65–0.71 | 0.85–0.96 |
+| 1 | 0.56–0.61 | 0.85–0.93 |
 | 4 | 0.26–0.27 | 0.99–1.00 |
 | 16 | 0.18–0.19 | 0.98–1.08 |
+
+The threshold was 1 until 2026-10. The density harness's 3D "1 per cell"
+config (extent 102, so 0.99 per cell) then took per-lane atomics, at 1.8×
+the time.
 
 **Large primals.** CLUSTER_ADD on turns the residency cap off (§1.4), and
 unsorted runs are one lane long, so a large unsorted primal falls back to
@@ -899,6 +908,17 @@ sorted) it costs 2.9× (175 against 60 ms). So a primal of
 `CA_MIN_SAMPLES_PER_CELL_LARGE` = 16, and the cap below it, unless its
 samples are known to be in cell order: `Tensor.cell_sorted`, which
 `SortPlan` sets on `x_sorted`.
+
+A large primal in cell order takes the 0.5 threshold too. With 8.4e6
+samples marked `cell_sorted` and 130–256 MiB primals, CLUSTER_ADD on
+against off with the cap gives:
+- 2D: 0.83 at 0.5 per cell;
+- 3D: 0.97 at 0.5, 0.69 at 0.75, 0.50 at 0.99;
+- 4D: 0.87 at 0.75.
+
+4D loses between 0.5 and about 0.6 per cell: 1.13 at 0.5, 1.06 at 0.57,
+1.02 at 0.61, 0.97 at 0.65. A separate threshold for large primals would
+give up the 2D and 3D gains at 0.5.
 
 **Runs gate.** A mixed group takes the runs class with at most 24 runs per
 32 lanes (`RUNS_MAX`). From one sample per cell up, gates of 24 and 32 time
@@ -1592,7 +1612,7 @@ code changes.
 | `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
-| `GS_VK_TUNED_CA_MIN_SPC` | 1 with the grouped module (16 for a primal of 96 MiB or more not known to be in cell order), 32 with the plain one | ≥ 0 | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
+| `GS_VK_TUNED_CA_MIN_SPC` | 0.5 with the grouped module (16 for a primal of 96 MiB or more not known to be in cell order), 32 with the plain one | ≥ 0, a float | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
 | `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Take the allocated-descriptor-set apply path even when `VK_KHR_push_descriptor` is present. Like a device without the extension, this also makes encode / histogram / permute unavailable. |
@@ -1634,13 +1654,38 @@ code changes.
   there. Once fixed, the plain module can have CLUSTER_ADD on NVIDIA again.
 - **Density (gsvk)**: the adjoint's regime turns on samples per cell
   (§1.1, §1.4, §1.11). Open:
-  - **The sparse floor.** Without atomics the adjoint would run at
-    0.04–0.20× its time at 1–16 samples per cell (0.4–1.3× the forward);
-    the runs class recovers 1.6–5.3× of that, and 3–5× remain. Shared-memory
-    accumulation of a sorted chunk's primal region, or an atomic-free
-    gather adjoint over the sort's bucket offsets (bitwise reproducible,
-    identity tables only), would go after the rest.
-  - **Runs below one sample per cell** lose to per-lane atomics; runs at
+  - **The sparse floor.** After the runs class the adjoint is still about
+    4× the forward at 4–16 samples per cell and 6× at 1. 3D, 4 channels,
+    sorted, CLUSTER_ADD on: 959, 844 and 2512 µs at 4, 16 and 1 per cell,
+    against 229, 216 and 427 for the forward. Measured 2026-09-30 on the
+    RTX 3090:
+    - **At 4–16 per cell the cost is the segmented scan, not the
+      atomics.** Dropping every atomic but keeping the scan saves 13–18%
+      (959 → 789 µs at 4 per cell). Dropping the scan as well gives 188.
+      At 1 per cell the atomics are 70% of the time.
+    - **A global float atomic costs per 128-byte line per instruction,** at
+      12–15 G line operations/s. 32 consecutive floats in one instruction
+      run at 371 G floats/s; scattered ones run at 15 G/s. The runs class
+      issues one atomic instruction per channel.
+    - **Rejected:**
+      - Shared-memory accumulation of a block's cells, then one global
+        atomic per cell: 1.0–3.8× slower with a 4 KB box, 1.1–7× with
+        24 KB. Shared float `atomicAdd` is a compare-and-swap loop
+        (`ATOMS.CAST.SPIN`), and the box lowers occupancy. The driver also
+        turns shared `atomicMin` / `atomicMax` into `REDUX` (§1.11).
+      - A gather adjoint over the sort's bucket offsets, one thread per
+        primal cell, with the halo's samples staged in shared memory:
+        0.37–0.44× the time of forced CLUSTER_ADD at 1 per cell, about even
+        at 4, and slower above. Its parallelism is the cell count.
+      - A scan depth from the longest run: 15–50% slower at 4–16 per cell,
+        because the variable bound stops the unrolling.
+    - **Open:**
+      - One atomic instruction for all channels of 8 runs (a transpose
+        after the scan), where the atomics dominate, up to about 2 per cell.
+      - Runs at TILE_K above 1: a lane's adjacent samples summed in
+        registers before the scan, the one way below the scan's cost at
+        4–16 per cell.
+  - **Runs below half a sample per cell** lose to per-lane atomics; runs at
     TILE_K above 1, and subgroups wider than 32 lanes, take per-lane atomics.
   - **Large unsorted primals** outside a SortPlan keep CLUSTER_ADD off below
     16 samples per cell; a sortedness check on the device could lift that.

@@ -21,6 +21,16 @@ def _int_env(name: str) -> int | None:
         return 0  # atoi() semantics: garbage reads as 0
 
 
+def _float_env(name: str) -> float | None:
+    s = os.environ.get(name)
+    if s is None:
+        return None
+    try:
+        return float(s.strip() or 0)
+    except ValueError:
+        return 0.0  # atof() semantics: garbage reads as 0
+
+
 def _clamp(v: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, v))
 
@@ -397,11 +407,14 @@ def cluster_add_env_decision(n_channels: int) -> int | None:
 # Samples per primal cell from which CLUSTER_ADD pays for the grouped
 # (_grp) adjoint. At TILE_K 1 (which tile_k_value picks up to a K=2
 # subgroup's span) a group spanning three or more cells scatters one atomic
-# per run of equal cells (GRP_RUNS), so sorted input pays from one sample
-# per cell. RTX 3090, 4 channels, 32-lane subgroups, CLUSTER_ADD on against
-# off, 2D-4D: sorted 0.59-0.61x at 1 per cell, 0.26-0.27x at 4, 0.18-0.19x
-# at 16; unsorted 0.85-0.93x at 1, 0.98-1.08x at 4-16.
-CA_MIN_SAMPLES_PER_CELL = 1
+# per run of equal cells (GRP_RUNS), so sorted input pays from half a
+# sample per cell. RTX 3090, 4 channels, 32-lane subgroups, CLUSTER_ADD on
+# against off, sorted: 0.69-0.94x at 0.5 per cell in 1D-4D, 0.56-0.61x at 1,
+# 0.26-0.27x at 4, 0.18-0.19x at 16; at 0.2-0.3, 3D loses 10%, and at 0.1
+# every ndim 1.8-2.7x. Unsorted 0.82-0.99x at 0.5, 0.85-0.93x at 1,
+# 0.98-1.08x at 4-16. A large primal in cell order takes it too; there 4D
+# loses up to 13% between 0.5 and about 0.6 per cell. §1.11.
+CA_MIN_SAMPLES_PER_CELL = 0.5
 # The same for a primal of RESIDENCY_CAP_MIN_PRIMAL_BYTES or more whose
 # samples are not known to be in cell order (Tensor.cell_sorted). Below it
 # CLUSTER_ADD stays off and residency_cap applies: unsorted runs are one
@@ -413,9 +426,9 @@ CA_MIN_SAMPLES_PER_CELL_PLAIN = 32
 
 
 @cache
-def _ca_min_spc_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_CA_MIN_SPC')
-    return None if v is None else max(0, v)
+def _ca_min_spc_env() -> float | None:
+    v = _float_env('GS_VK_TUNED_CA_MIN_SPC')
+    return None if v is None else max(0.0, v)
 
 
 def cluster_add_default(n_channels: int, n_samples: int, primal_extent,
@@ -442,9 +455,9 @@ def cluster_add_default(n_channels: int, n_samples: int, primal_extent,
     cells = 1
     for e in primal_extent:
         cells *= int(e)
-        if cells > n_samples:
+        if thr * cells > n_samples:
             return 0
-    return 1 if n_samples >= thr * cells else 0
+    return 1
 
 
 def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int, grouped: bool) -> int:

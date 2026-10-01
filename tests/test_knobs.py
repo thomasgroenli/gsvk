@@ -106,7 +106,7 @@ class Knobs(unittest.TestCase):
             reset_knobs()
             try:
                 for extents in ((64,), (8, 8), (4, 4, 4)):   # the same threshold in every ndim
-                    n = 64 * thr
+                    n = int(64 * thr)                       # fewer samples than cells
                     self.assertEqual((f(4, n, extents, True), f(4, n - 1, extents, True)), (1, 0))
                 self.assertEqual(f(4, 64 * 32, (64,), True, 64), 0)   # a subgroup's worth
                 self.assertEqual(f(4, 64 * 64, (64,), True, 64), 1)
@@ -121,6 +121,10 @@ class Knobs(unittest.TestCase):
                 self.assertEqual(f(257, 10**6, (8,), True), 0)
             finally:
                 reset_knobs()
+        # The env threshold is a float; 0 turns CLUSTER_ADD on everywhere.
+        for env, want in (('0.25', (1, 0)), ('2', (0, 0)), ('0', (1, 1))):
+            with self.subTest(env=env), self.knob_env({'GS_VK_TUNED_CA_MIN_SPC': env}):
+                self.assertEqual((f(4, 16, (64,), True), f(4, 15, (64,), True)), want)
 
     def test_runs_policy(self):
         f = knobs.runs_scatter   # (cluster_add, grouped, tile_k, samples_per_cell, subgroup)
