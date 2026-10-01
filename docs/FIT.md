@@ -29,6 +29,7 @@ print(fit.loss())                         # 1/2 sum of every residual squared
 
 fit.gradient(g)                           # or: g += d loss / d primal, for your own optimiser
 fit.hvp(v, Hv)                            # Hv += J^T J v at that gradient's primal (CG)
+fit.diagonal(d)                           # d += diag(J^T J) there (Marquardt, Jacobi)
 fit.set_consts(1, w=0.5)                  # constants change without recompiling
 ```
 
@@ -48,6 +49,11 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
   primal) at the primal of the last forward pass: `residuals`, `loss`,
   `gradient` or `scaling`. If the primal, a term's `x` or a basis has
   changed since (`step` included), the call runs the forwards first. See §3.
+- **`diagonal(out, accumulate=True)`**: `out (+)= diag(JᵀJ)`, per
+  coefficient Σ over samples and residuals of (∂r/∂c_i)², at the same J as
+  `hvp` (and with the same rule for running the forwards). This is the
+  diagonal Marquardt damping and a Jacobi preconditioner need. `scaling`
+  is a bound on the matrix's absolute row sums, not its diagonal.
 - **`scaling(out=None)`**: D, see §4. **`step(omega)`**: one Jacobi step, see §4.
 - **`gsvk.reference.fit_term`** is the float64 oracle of one term.
 
@@ -103,6 +109,11 @@ adds two:
 - tangent: (saved state, jet of v) → y = J_R v per residual, forward mode;
 - hvp: the backward with y in place of the residuals, G = J_Rᵀ y.
 
+`diagonal` adds a third, jacobian: the sample's nonzero ∂r_m/∂E_e,
+grouped by residual and channel. Each group ends in a marker instruction
+(`FIT_OP_STQ`) holding the channel, so the tape's own output words tell
+the kernel the groups.
+
 Per call, every term's forward runs before any adjoint:
 
 - **Forward** (`kernel_fit_fwd`): one walk over the combos accumulates the
@@ -121,6 +132,18 @@ Per call, every term's forward runs before any adjoint:
   step calls `gradient` once, then `hvp` per iteration, two walks each. A
   linear program's J is constant: its saved state holds no jet entries and
   `hvp` never runs a forward.
+- **`diagonal`** is one adjoint pass with the jacobian tape (`FIT_MODE`
+  2). Per combo, each group's Σ J_me·w_e is that residual's ∂r_m/∂c_i, and
+  its square goes to the group's channel.
+  - **Taps that share a coefficient.** That sum must cover every tap of
+    the sample that reaches c_i before it is squared. A dim whose extent is
+    below the order, or whose table has a row with entries equal mod the
+    extent, maps two taps to one coefficient. For such dims (`FIT_MERGE`,
+    found from the tables and re-checked when they change), the walk
+    merges those taps: the first carries their summed weight and the rest
+    carry 0. Without merging, a 1D extent-3 cubic is off by 35%.
+  - The gradient, `hvp` and `scaling` are linear in the weights, so they
+    need no merging.
 
 **The tape as specialisation constants.** The kernels walk the tape in a
 fully unrolled loop over a local copy of the words. Once the pipeline is
@@ -175,6 +198,7 @@ smoother.
 | Jet | ≤ 64 (tpb, channel) pairs |
 | Order | the highest-order dim ≤ 16 |
 | Tapes | ≤ 512 instructions each, ≤ 32 distinct literals, ≤ 256 registers |
+| `diagonal` | ≤ 128 nonzero ∂r_m/∂E_e per sample |
 | Device | needs `VK_KHR_push_descriptor` |
 
 Order-1 dims run in the combo loop, not folded at load as in apply.
@@ -204,6 +228,11 @@ are in TUNING §9.
   walks, one over v and one scatter, with the primal's jet in the saved
   state. Gathering the primal's jet again inside every product would add a
   third walk.
+- **`diagonal` costs one adjoint pass** at a linearised primal: 0.46–0.55×
+  a `gradient` for the data and linear terms, 0.65–0.72× for Navier–Stokes.
+  A row-sum bound such as `scaling` is cheaper to build into a step but is
+  not the diagonal: Marquardt damping must inflate each coordinate by the
+  same relative amount, which needs the diagonal itself.
 - **Minimal saved state (option B),** so the backward runs in the adjoint.
   It saves 5–15% of a step's traffic over saving G. For linear programs only
   the residuals are saved.

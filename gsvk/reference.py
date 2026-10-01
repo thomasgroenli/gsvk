@@ -187,7 +187,7 @@ def order_stats(x_encoded, strides, tables, primal_shape, windows, starts=4):
 
 
 def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, consts=None,
-             v=None):
+             v=None, diagonal=False):
     """Float64 oracle of one :class:`gsvk.Term` at ``primal``, on numpy arrays.
 
     tpbs    : per tpb, the per-dim coefficient arrays (coef_period, order, degp1)
@@ -198,8 +198,9 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
     ``gradient`` (d/d primal of 1/2 sum r^2) and ``scaling`` (the absolute row
     sums of the Gauss-Newton matrix, gsvk.Fit.scaling's D), the last two
     shaped like primal. With ``v`` (primal's shape), also ``hvp``: J^T J v,
-    the Gauss-Newton matrix times v. Rows with a NaN fraction are skipped
-    (zeros).
+    the Gauss-Newton matrix times v. With ``diagonal``, also ``diagonal``:
+    diag(J^T J), each sample's dr/dc_i summed over the taps that reach c_i
+    before the square. Rows with a NaN fraction are skipped (zeros).
     """
     from ._trace import Trace
     x = _encoded(x_encoded)
@@ -268,4 +269,24 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
             for e, (j, c) in enumerate(tr.jet):
                 np.add.at(hv[:, c], prim, w[j] * Gv[:, e])
         out['hvp'] = hv.reshape(primal.shape)
+    if diagonal:
+        JN = tr.host_jacobian(S, Pm[rows], K)
+        ncoef = pflat.size
+        dg = np.zeros(ncoef)
+        local = np.arange(len(rows), dtype=np.int64)
+        for m in range(tr.M):
+            keys, vals = [], []
+            for prim, w in combos:
+                for c in range(C):
+                    val = np.zeros(len(rows))
+                    for nz, (mm, e) in enumerate(tr.jac_entries):
+                        j, ce = tr.jet[e]
+                        if mm == m and ce == c:
+                            val += JN[:, nz] * w[j]
+                    keys.append(local * ncoef + prim * C + c)
+                    vals.append(val)
+            u, inv = np.unique(np.concatenate(keys), return_inverse=True)
+            d = np.bincount(inv, np.concatenate(vals))     # dr_m/dc_i per (sample, i)
+            dg += np.bincount(u % ncoef, d * d, minlength=ncoef)
+        out['diagonal'] = dg.reshape(primal.shape)
     return out

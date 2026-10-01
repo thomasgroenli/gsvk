@@ -8,6 +8,9 @@
  *   FIT_MODE 0 (gradient): G = J_R^T R, so out += the gradient of 1/2 |R|^2;
  *     with the hvp tape, G = J_R^T y for the tangent forward's y = J_R v
  *     (aux binding), so out += J^T J v.
+ *   FIT_MODE 2 (diagonal): the jacobian tape stores the nonzero J_me in
+ *     groups of one residual and channel; per combo each group's
+ *     (sum J_me w_e)^2 goes to its channel: out += diag(J^T J).
  *   FIT_MODE 1 (scaling):  the scaling tape turns |dR/dE| and X[e] (the jet
  *     entry's absolute row sum, prod_d sum_idx |f_{d,v}(idx)|) into G, and
  *     the scatter takes |w|: out += the absolute row sums of the term's
@@ -68,16 +71,18 @@ void main() {
             [[unroll]] for (int v = 0; v < FIT_MAX_VAR; v++) w0c[k][v][i] = 0.0;
             if (!valid[k]) continue;
             [[unroll]] for (int v = 0; v < FIT_MAX_VAR; v++)
-                if (v < fit_nvar(0)) w0c[k][v][i] = fit_w(0, v, i, ix_frac[k][0], crow[k][0]);
+                if (v < fit_nvar(0)) w0c[k][v][i] = fit_wm(0, v, i, ix_frac[k][0], crow[k][0],
+                                                           ix_int[k][0]);
             p0c[k][i] = fit_addr(0, i, ix_int[k][0]);
         }
 
 #include "kernel_apply_classify.glsl"
 
-    /* Per-sample cotangents from the backward (or scaling) tape. */
-    float G[TILE_K][FIT_JET];
+    /* Per-sample cotangents from the backward (or scaling, or hvp) tape; the
+     * jacobian tape's nonzero J_me in the diagonal. */
+    float G[TILE_K][FIT_NG];
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
-        [[unroll]] for (int e = 0; e < FIT_JET; e++) G[k][e] = 0.0;
+        [[unroll]] for (int e = 0; e < FIT_NG; e++) G[k][e] = 0.0;
         if (!valid[k]) continue;
         float X[FIT_JET];
         if (FIT_MODE == 1) {
@@ -107,6 +112,7 @@ void main() {
             int w = tw[t];
             int op = w & 15, dst = (w >> 4) & 255, a = (w >> 12) & 1023, b = (w >> 22) & 1023;
             if (op == FIT_OP_STG) { G[k][a] = T[b]; continue; }
+            if (op == FIT_OP_STQ) continue;
             float r = 0.0;
             if      (op == FIT_OP_LDS) r = saved[row + uint(a)];
             else if (op == FIT_OP_LDP) r = pay[prow + uint(a)];
@@ -153,7 +159,22 @@ void main() {
                     wop[j] = w0c[k][fit_opvar(j, 0)][i0] * ((NACT > 1) ? wp[j][min(1, NACT - 1)][k] : 1.0);
                     if (FIT_MODE == 1) wop[j] = abs(wop[j]);
                 }
-                [[unroll]] for (int e = 0; e < FIT_JET; e++) dvw[k][fit_jch(e)] += G[k][e] * wop[fit_jop(e)];
+                if (FIT_MODE == 2) {
+                    /* The jacobian's groups, from its output instructions:
+                     * STG adds J[a] w_e (e in dst), STQ squares into channel a. */
+                    float s = 0.0;
+                    [[unroll]] for (int i = 0; i < FIT_MAX_TAPE; i++) {
+                        int t = FIT_OUT0 + i;
+                        if (t >= FIT_TAPE_LEN) break;
+                        int w = tw[t];
+                        int op = w & 15, e = (w >> 4) & 255, a = (w >> 12) & 1023;
+                        if (op == FIT_OP_STG) s += G[k][a] * wop[fit_jop(e)];
+                        else { dvw[k][a] += s * s; s = 0.0; }
+                    }
+                } else {
+                    [[unroll]] for (int e = 0; e < FIT_JET; e++)
+                        dvw[k][fit_jch(e)] += G[k][e] * wop[fit_jop(e)];
+                }
             }
             /* No `continue` for invalid lanes: the scatter may run subgroup ops
              * and masks them itself (their G is zero). */

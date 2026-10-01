@@ -18,9 +18,10 @@ const int FIT_OP_NEG = 9;   /* T[dst] = -T[a] */
 const int FIT_OP_ABS = 10;  /* T[dst] = |T[a]| (scaling tape) */
 const int FIT_OP_LDX = 11;  /* T[dst] = X[a], the jet entry's abs row sum (scaling) */
 const int FIT_OP_STS = 12;  /* out[a] = T[b] (forward: the saved state, or J v) */
-const int FIT_OP_STG = 13;  /* G[a] = T[b] (adjoint) */
+const int FIT_OP_STG = 13;  /* G[a] = T[b] (adjoint); in the jacobian tape dst is a's jet entry */
 const int FIT_OP_LDA = 14;  /* T[dst] = aux[a]: the saved state (tangent forward) or J v
                                (hvp adjoint) */
+const int FIT_OP_STQ = 15;  /* the end of a jacobian group, channel a (diagonal) */
 
 layout(constant_id = 101) const int FIT_LIT_0 = 0;
 layout(constant_id = 102) const int FIT_LIT_1 = 0;

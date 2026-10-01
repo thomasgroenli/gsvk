@@ -24,6 +24,7 @@ the tpbs). The tpbs of a term share their addressing in every dim and may
 differ in their pieces; one walk over the combos serves them all.
 :meth:`Fit.hvp` is the Gauss-Newton product J^T J v at the last forward's
 primal: a tangent forward over v (y = J v) and an adjoint of y.
+:meth:`Fit.diagonal` is diag(J^T J) there, one adjoint pass.
 
 Limits of this version: primal ndim <= 8 and <= 16 channels; per term <= 16
 tpbs, <= 4 distinct pieces (variants) per dim, degp1 <= 15, the jet <= 64
@@ -286,10 +287,12 @@ class _Plan:
                     **pack_fit_tables(opvar, vdeg, jet))
         base['sg_full'] = knobs.full_subgroups(wg_a, k.subgroup_size, cluster_add, fk.group_reduce)
 
-        def spec(tape_name, mode, wg, tk, runs=0, nsave=tr.n_saved, naux=1):
+        def spec(tape_name, mode, wg, tk, runs=0, **fields):
             tp = tr.tape(tape_name)
-            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_mode=mode, fit_nsave=nsave,
-                     fit_naux=naux, fit_tape_len=len(tp.words), fit_nreg=tp.n_reg)
+            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_mode=mode, fit_naux=1,
+                     fit_ng=tr.J, fit_out0=0, fit_merge=0, fit_tape_len=len(tp.words),
+                     fit_nreg=tp.n_reg)
+            v.update(fields)
             for i in range(FIT_MAX_LIT):
                 v[f'fit_lit_{i}'] = tp.literals[i] if i < len(tp.literals) else 0
             for i in range(FIT_MAX_TAPE):
@@ -301,20 +304,26 @@ class _Plan:
         self.pipe_fwd = fk.fwd.get(spec('forward', 0, wg_f, tk_f))
         self.pipe_adj = (fk.adj.get(spec('backward', 0, wg_a, tk_a, runs)),
                          fk.adj.get(spec('scaling', 1, wg_a, tk_a, runs)))
-        # hvp's pipelines and J v buffer: on first use (hvp_ready).
+        # hvp's and the diagonal's pipelines, and J v's buffer: on first use.
         self._spec, self._hvp_args = spec, (wg_f, tk_f, wg_a, tk_a, runs)
         self.pipe_tan, self.jv = None, None
-        gx = lambda wg, tk: max(1, min(-(-n // (wg * tk)), knobs.max_workgroups(k.max_group_x)))
-        self.groups_fwd = gx(wg_f, tk_f)
-        self.groups_adj = gx(wg_a, tk_a)
-        # Per-lane atomics (CLUSTER_ADD off): residency from the samples'
-        # measured working set, as apply's adjoint (§1.4). With CLUSTER_ADD,
-        # the natural grid: apply's rule sizes the window its chunk queue keeps
-        # contiguous, and the fit kernels stride the grid instead (§9.3).
-        cap = 0 if cluster_add else k._adjoint_cap(tpbs[0], x, primal, wg_a, wg_a * tk_a,
-                                                   combos, C, False)
-        if cap:
-            self.groups_adj = min(self.groups_adj, cap)
+        self.pipe_diag, self._diag_pipes, self._merge = None, {}, (None, 0)
+
+        def gx(wg, tk, adjoint):
+            g = max(1, min(-(-n // (wg * tk)), knobs.max_workgroups(k.max_group_x)))
+            if not adjoint or cluster_add:
+                return g
+            # Per-lane atomics (CLUSTER_ADD off): residency from the samples'
+            # measured working set, as apply's adjoint (§1.4). With CLUSTER_ADD,
+            # the natural grid: apply's rule sizes the window its chunk queue
+            # keeps contiguous, and the fit kernels stride the grid instead (§9.3).
+            cap = k._adjoint_cap(tpbs[0], x, primal, wg, wg * tk, combos, C, False)
+            return min(g, cap) if cap else g
+        self.groups_fwd = gx(wg_f, tk_f, False)
+        self.groups_adj = gx(wg_a, tk_a, True)
+        self._gx, self._runs = gx, lambda tk: knobs.runs_scatter(cluster_add, fk.group_reduce,
+                                                                  tk, spc, k.subgroup_size)
+        self._perm_extents = [primal.shape[d] for d in perm]
         self.n, self.M = n, tr.M
 
         # Buffers and descriptors. The binding slot's meta UBO holds the apply
@@ -347,9 +356,40 @@ class _Plan:
             self.jv = fit.dev.zeros((max(self.n, 1), tr.M))
             self.tensors.append(self.jv)
         if len(self.pipe_adj) == 2:
-            self.pipe_adj += (fit.fk.adj.get(self._spec('hvp', 0, wg_a, tk_a, runs, naux=tr.M)),)
-        self.pipe_tan = fit.fk.fwd.get(self._spec('tangent', 0, wg_f, tk_f, nsave=tr.M,
-                                                  naux=tr.n_saved))
+            self.pipe_adj += (fit.fk.adj.get(self._spec('hvp', 0, wg_a, tk_a, runs,
+                                                        fit_naux=tr.M)),)
+        self.pipe_tan = fit.fk.fwd.get(self._spec('tangent', 0, wg_f, tk_f, fit_nsave=tr.M,
+                                                  fit_naux=tr.n_saved))
+
+    def diag_ready(self, fit: 'Fit') -> None:
+        """The diagonal's pipeline for the tables as they are now: FIT_MERGE
+        marks the dims where two taps of a sample can address one
+        coefficient (the tables are read back when they change)."""
+        tables = [self.term.tpbs[0][d].table for d in self.perm]
+        key = tuple((t.uid, t.version) for t in tables)
+        if self._merge[0] != key:
+            mask = 0
+            for i, (t, ext) in enumerate(zip(tables, self._perm_extents)):
+                if t.identity:
+                    clash = t.shape[1] > ext
+                else:
+                    rows = np.mod(t.numpy().astype(np.int64), ext)
+                    clash = any(len(set(r)) < len(r) for r in rows)
+                mask |= int(clash) << i
+            self._merge = (key, mask)
+        mask = self._merge[1]
+        pipe = self._diag_pipes.get(mask)
+        if pipe is None:
+            tr, (_, _, wg_a, tk_a, _) = self.trace, self._hvp_args
+            tp = tr.tape('jacobian')
+            nnz = len(tr.jac_entries)
+            # G[TILE_K][nonzeros] per lane: K 1 past 32 of them.
+            tk = 1 if nnz > 32 and knobs._tile_k_env() is None else tk_a
+            pipe = self._diag_pipes[mask] = fit.fk.adj.get(self._spec(
+                'jacobian', 2, wg_a, tk, self._runs(tk), fit_ng=max(nnz, 1), fit_out0=tp.out0,
+                fit_merge=mask))
+            self.groups_diag = self._gx(wg_a, tk, True)
+        self.pipe_diag = pipe
 
     def lin_state(self) -> tuple:
         """What the saved state depends on besides the primal: the positions
@@ -567,6 +607,37 @@ class Fit:
             out.version += 1
         return out
 
+    def diagonal(self, out: Tensor, accumulate: bool = True) -> Tensor:
+        """``out (+)= diag(J^T J)``: per coefficient, the sum over samples and
+        residuals of (dr/dc_i)^2, the Gauss-Newton matrix's diagonal (for
+        Marquardt damping and Jacobi preconditioning; ``scaling`` is a bound
+        on its row sums instead). J is the last forward's, as for ``hvp``;
+        one adjoint pass, after the forwards only if the primal, a term's x
+        or a basis has changed since."""
+        with self.dev._lock:
+            self._check_out(out, 'out')
+            self._check_alive(out)
+            for p in self.plans:
+                p.diag_ready(self)
+                p.refresh(self.k)
+            relin = self._nonlinear and self._lin != self._lin_state()
+
+            def rec(cmd):
+                if not accumulate:
+                    _vkCmdFillBuffer(cmd, out.buffer, 0, out.nbytes, 0)
+                    _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+                if relin:
+                    self._rec_forwards(cmd)
+                    _rw_barrier(cmd)
+                self._rec_adjoints(cmd, out, 3)
+            masks = tuple(p._merge[1] for p in self.plans)
+            self._submit('diagonal+forward' if relin else 'diagonal',
+                         (out.uid, bool(accumulate), masks), rec)
+            if relin:
+                self._lin = self._lin_state()
+            out.version += 1
+        return out
+
     # ---- recording ---------------------------------------------------------------------
     def _rec_forwards(self, cmd, fill: Tensor | None = None, v: Tensor | None = None) -> None:
         """Every term's forward, or with v its tangent forward (y = J v)."""
@@ -586,17 +657,18 @@ class Fit:
             _vkCmdDispatch(cmd, p.groups_fwd, 1, 1)
 
     def _rec_adjoints(self, cmd, out: Tensor, mode: int) -> None:
-        """Every term's adjoint into out: mode 0 gradient, 1 scaling, 2 hvp."""
+        """Every term's adjoint into out: mode 0 gradient, 1 scaling, 2 hvp,
+        3 diagonal."""
         for p in self.plans:
             if p.n == 0:
                 continue
             items = p.slot.dbi_items
             items[1].buffer, items[2].buffer = out.buffer, p.saved.buffer
             items[9].buffer = p.jv.buffer if mode == 2 else p.saved.buffer
-            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_adj[mode])
+            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_diag if mode == 3 else p.pipe_adj[mode])
             self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
                                    p.slot.writes)
-            _vkCmdDispatch(cmd, p.groups_adj, 1, 1)
+            _vkCmdDispatch(cmd, p.groups_diag if mode == 3 else p.groups_adj, 1, 1)
 
     def _submit(self, name: str, key, record, slot=None) -> None:
         """Replay (or record) the recording ``name`` for ``key`` and queue it."""

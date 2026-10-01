@@ -23,7 +23,9 @@ From the trace:
              scaling (saved, X -> the absolute-row-sum cotangents behind the
              Jacobi D), and the Gauss-Newton product's two halves: tangent
              (saved, jet of v -> y = J_R v) and hvp (saved, y -> G = J_R^T y);
-             encoded for the fit shaders' spec constants
+             jacobian (saved -> the nonzero dr_m/dE_e, grouped by residual and
+             channel: the Gauss-Newton diagonal's); encoded for the fit
+             shaders' spec constants
              (kernel_fit_tape.glsl), register-allocated
     host_*   float64 evaluators of the same graphs: the reference path.
 """
@@ -38,8 +40,9 @@ from .errors import InvalidError
 
 # Tape opcodes: kernel_fit_tape.glsl.
 OP_LDE, OP_LDS, OP_LDP, OP_LDK, OP_LIT, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_ABS, OP_LDX, \
-    OP_STS, OP_STG, OP_LDA = range(1, 15)
+    OP_STS, OP_STG, OP_LDA, OP_STQ = range(1, 16)
 MAX_TAPE, MAX_LIT, MAX_REG = 512, 32, 256
+MAX_JAC = 128           # nonzero dr_m/dE_e a jacobian tape may store (registers)
 _LEAVES = {'lde': OP_LDE, 'lds': OP_LDS, 'ldp': OP_LDP, 'ldk': OP_LDK, 'lit': OP_LIT,
            'ldx': OP_LDX, 'lda': OP_LDA}
 _BINARY = {'add': OP_ADD, 'sub': OP_SUB, 'mul': OP_MUL}
@@ -448,6 +451,32 @@ class Trace:
                 tan[i] = parts[0] if len(parts) == 1 else t.op('add', *parts)
         return t, [('sts', m, tan[r] if dep[r] else zero) for m, r in enumerate(self.R)]
 
+    def jacobian_graph(self):
+        """saved -> J_me = dr_m/dE_e, the nonzero ones, grouped by (residual,
+        channel of e): per group its entries ('stj': J[nz], with e), then
+        ('stq', channel). Per combo the diagonal kernel sums a group's
+        J[nz] w_e and adds the square to the channel's coefficient."""
+        t, memo = Graph(), {}
+        leaf = self._saved_leaf(t)
+        val = lambda i: self._copy(t, i, leaf, memo)
+        outs, self.jac_entries = [], []
+        for m, r in enumerate(self.R):
+            if not self.dep[r]:
+                continue
+            groups = {}
+            for e, v in sorted(self._reverse(t, {r: t.lit(1.0)}, val).items()):
+                if t.litval(v) != 0.0:
+                    groups.setdefault(self.jet[e][1], []).append((e, v))
+            for c, entries in sorted(groups.items()):
+                for e, v in entries:
+                    outs.append(('stj', len(self.jac_entries), v, e))
+                    self.jac_entries.append((m, e))
+                outs.append(('stq', c, None))
+        if len(self.jac_entries) > MAX_JAC:
+            raise InvalidError(f'fit program: the Jacobian has {len(self.jac_entries)} nonzero '
+                               f'dr/dE, more than {MAX_JAC} (diagonal)')
+        return t, outs
+
     def scaling_graph(self):
         """(saved, X) -> Ghat_e = sum_m |J_me| a_m, a_m = sum_e |J_me| X_e, where
         J_me = dr_m/dE_e and X_e is the absolute row sum of entry e's weights.
@@ -482,7 +511,8 @@ class Trace:
         if tp is None:
             graph, outs = {'forward': self.forward_graph, 'backward': self.backward_graph,
                            'scaling': self.scaling_graph, 'tangent': self.tangent_graph,
-                           'hvp': lambda: self.backward_graph('lda')}[which]()
+                           'hvp': lambda: self.backward_graph('lda'),
+                           'jacobian': self.jacobian_graph}[which]()
             tp = self._tapes[which] = Tape(graph, outs, which)
         return tp
 
@@ -506,8 +536,14 @@ class Trace:
         return self.tape('hvp').run(n=S.shape[0], lds=S, lda=Y, ldp=P, ldk=K,
                                     out_width=self.J)['stg']
 
+    def host_jacobian(self, S, P, K):
+        """The nonzero J_me per sample, (n, len(jac_entries)), in jac_entries'
+        (residual, jet entry) order."""
+        tp = self.tape('jacobian')
+        return tp.run(n=S.shape[0], lds=S, ldp=P, ldk=K, out_width=len(self.jac_entries))['stg']
+
     def summary(self) -> str:
-        names = ('forward', 'backward', 'scaling', 'tangent', 'hvp')
+        names = ('forward', 'backward', 'scaling', 'tangent', 'hvp', 'jacobian')
         tapes = [self.tape(w) for w in names]
         return (f'{self.n_tpbs} tpbs x {self.n_channels} ch, {self.n_payload} payload, '
                 f'{self.M} residuals: jet {self.J}, saved {self.n_saved} '
@@ -518,12 +554,15 @@ class Trace:
 
 class Tape:
     """A graph compiled to shader instructions: live nodes in creation order
-    (operands first), linear-scan registers, literals deduplicated."""
+    (operands first), linear-scan registers, literals deduplicated, then the
+    outputs from instruction ``out0`` on. Outputs: ('sts' | 'stg', index,
+    node); ('stj', nz, node, e), an STG with e in the dst field; ('stq',
+    channel, None), the end of a jacobian group."""
 
     def __init__(self, g: Graph, outs, name: str):
         self.g, self.outs, self.name = g, outs, name
         nodes = g.nodes
-        live, stack = set(), [o[2] for o in outs]
+        live, stack = set(), [o[2] for o in outs if o[2] is not None]
         while stack:
             i = stack.pop()
             if i not in live:
@@ -539,7 +578,8 @@ class Tape:
                     last[a] = pos
         end = len(order)
         for o in outs:
-            last[o[2]] = end
+            if o[2] is not None:
+                last[o[2]] = end
         lits, reg, free, n_reg, instrs = {}, {}, [], 0, []
         for pos, i in enumerate(order):
             n = nodes[i]
@@ -566,8 +606,14 @@ class Tape:
                 instrs.append((_UNARY[n[0]], r, ops[0], 0))
             if last.get(i, -1) < pos:         # never read: a dead output of a fold
                 free.append(r)
-        for kind, idx, i in outs:
-            instrs.append((OP_STS if kind == 'sts' else OP_STG, 0, idx, reg[i]))
+        self.out0 = len(instrs)
+        for o in outs:
+            kind, idx, i = o[:3]
+            if kind == 'stq':
+                instrs.append((OP_STQ, 0, idx, 0))
+            else:
+                instrs.append((OP_STS if kind == 'sts' else OP_STG, o[3] if kind == 'stj' else 0,
+                               idx, reg[i]))
         if len(instrs) > MAX_TAPE:
             raise InvalidError(f'fit program: the {name} tape has {len(instrs)} instructions, '
                                f'more than {MAX_TAPE}')
@@ -604,8 +650,8 @@ class Tape:
             elif t[0] == 'neg': val[i] = -val[t[1]]
             elif t[0] == 'abs': val[i] = np.abs(val[t[1]])
         out = {}
-        for kind, idx, i in self.outs:
-            out.setdefault(kind, {})[idx] = val[i]
+        for kind, idx, i in (o[:3] for o in self.outs if o[0] != 'stq'):
+            out.setdefault('stg' if kind == 'stj' else kind, {})[idx] = val[i]
         res = {}
         for kind, cols in out.items():
             w = out_width if out_width is not None else max(cols) + 1
@@ -618,7 +664,7 @@ class Tape:
         return res
 
     def _reach(self):
-        nodes, live, stack = self.g.nodes, set(), [o[2] for o in self.outs]
+        nodes, live, stack = self.g.nodes, set(), [o[2] for o in self.outs if o[2] is not None]
         while stack:
             i = stack.pop()
             if i not in live:

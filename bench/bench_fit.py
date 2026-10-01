@@ -2,7 +2,8 @@
 
 A periodic uniform cubic with value / first / second-derivative variants,
 samples sorted by cell, 4 channels. Per term: ``Fit.gradient``, ``Fit.hvp``
-(at a linearised primal, as inside a CG solve) and ``Fit.step`` (ms per call, the minimum over repeats of a timed loop drained
+and ``Fit.diagonal`` (at a linearised primal, as inside a Gauss-Newton step)
+and ``Fit.step`` (ms per call, the minimum over repeats of a timed loop drained
 at the end) against the sum over its tpbs of one tuned forward and one tuned
 adjoint apply, each timed on its own.
 
@@ -114,6 +115,7 @@ def main():
         tg = timed(lambda: fit.gradient(g), dev, args.iters, args.reps)
         v, hv = dev.tensor(np.ones(fit.primal.shape, np.float32)), dev.zeros(fit.primal.shape)
         th = timed(lambda: fit.hvp(v, hv), dev, args.iters, args.reps)
+        td = timed(lambda: fit.diagonal(hv), dev, args.iters, args.reps)
         ts = timed(lambda: fit.step(1.0), dev, args.iters, args.reps)
         term = fit.terms[0]
         dual = dev.zeros((args.n_samples, 4))
@@ -125,7 +127,7 @@ def main():
                         dev, args.iters, args.reps)
         p = fit.plans[0]
         print(f'{spec:14s} tpbs {len(term.tpbs)} jet {p.trace.J:2d} saved {p.trace.n_saved:2d} | '
-              f'gradient {tg:7.3f} ms  hvp {th:7.3f} ms  step {ts:7.3f} ms | '
+              f'gradient {tg:7.3f} ms  hvp {th:7.3f}  diagonal {td:7.3f}  step {ts:7.3f} | '
               f'N x (fwd + adj) {ta:7.3f} ms | '
               f'ratio {tg / ta:.2f}')
 

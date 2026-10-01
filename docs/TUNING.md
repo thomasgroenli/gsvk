@@ -1836,6 +1836,10 @@ baseline.
   the table. It walks v once (the tangent forward, which reads the saved
   jet entries) and scatters once, as `gradient` walks the primal and
   scatters.
+- **`diagonal` at a linearised primal costs 0.46–0.72× `gradient`** (two
+  runs): 0.077 / 0.105 / 0.25 / 0.33 / 0.62–0.65 / 0.69–0.70 ms down the
+  table. It is one adjoint pass. The Navier–Stokes terms keep 33 Jacobian
+  entries per sample, so they run at TILE_K 1 (K 1 past 32).
 
 ### 9.2 The program tape folds
 

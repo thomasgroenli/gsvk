@@ -136,7 +136,7 @@ _FIT_OWN_SPEC = (
     *((f'fit_vdeg_{i}', 81 + i) for i in range(4)),
     *((f'fit_jetw_{i}', 85 + i) for i in range(16)),
     *((f'fit_lit_{i}', 101 + i) for i in range(FIT_MAX_LIT)),
-    ('fit_naux', 133),
+    ('fit_naux', 133), ('fit_ng', 134), ('fit_out0', 135), ('fit_merge', 136),
     *((f'fit_tape_{i}', 256 + i) for i in range(FIT_MAX_TAPE)),
 )
 FIT_SPEC = ADJ_SPEC + _FIT_OWN_SPEC

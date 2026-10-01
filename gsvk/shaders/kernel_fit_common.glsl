@@ -18,7 +18,11 @@
  * The Gauss-Newton product J^T J v runs the same two kernels with other
  * tapes: the forward walks v and its tangent tape writes y = J_R v from v's
  * jet and the saved state (read from the aux binding); the adjoint's hvp
- * tape reads y from the aux binding in place of the residuals.
+ * tape reads y from the aux binding in place of the residuals. The
+ * Gauss-Newton diagonal (FIT_MODE 2) runs the adjoint with the jacobian
+ * tape, which stores each sample's nonzero dr_m/dE_e grouped by (residual,
+ * channel); per combo, a group's sum of J w_e squared is that residual's
+ * (dr_m/dc_i)^2.
  *
  * Everything structural is a spec constant, so the tape and the tables fold
  * at pipeline creation: the per-sample program compiles to straight-line
@@ -38,7 +42,8 @@ layout(constant_id = 66) const int FIT_NSAVE    = 1;   /* saved row width */
 layout(constant_id = 67) const int FIT_NPAY     = 1;   /* payload row width (>= 1) */
 layout(constant_id = 68) const int FIT_TAPE_LEN = 0;
 layout(constant_id = 69) const int FIT_NREG     = 1;   /* tape register file */
-layout(constant_id = 70) const int FIT_MODE     = 0;   /* adjoint: 0 gradient, 1 scaling */
+layout(constant_id = 70) const int FIT_MODE     = 0;   /* adjoint: 0 gradient or hvp,
+                                                          1 scaling, 2 diagonal */
 layout(constant_id = 71) const int FIT_ORDER0   = 1;   /* order of shader dim 0 */
 /* nvar(d) - 1 in 2 bits per dim. */
 layout(constant_id = 72) const int FIT_NVAR     = 0;
@@ -76,6 +81,14 @@ layout(constant_id = 100) const int FIT_JETW_15 = 0;
 /* aux row width: the saved state's (tangent forward) or the residual count
  * (hvp adjoint); 1 when the tape reads no aux. */
 layout(constant_id = 133) const int FIT_NAUX = 1;
+/* The adjoint's per-sample G width: FIT_JET, or the jacobian's nonzeros. */
+layout(constant_id = 134) const int FIT_NG = 1;
+/* The tape's first output instruction (the diagonal walks the jacobian's groups). */
+layout(constant_id = 135) const int FIT_OUT0 = 0;
+/* Per shader dim, bit d: two taps of one sample can address the same
+ * coefficient (an extent below the order, or a table row with entries equal
+ * mod the extent). The diagonal then merges them (fit_wm). */
+layout(constant_id = 136) const int FIT_MERGE = 0;
 #include "kernel_fit_tape.glsl"
 
 /* Primal channels: one register chunk (MAX_REGISTER_CH, >= 1 from the host). */
@@ -140,6 +153,24 @@ float fit_w(int d, int v, int idx, float frac, int crow) {
 }
 
 /* Primal offset of dim d at slot idx: dim_factor's addressing. */
+int fit_addr(int d, int idx, int ix);
+
+/* fit_w, except in the diagonal with FIT_MERGE bit d: taps that address the
+ * same coefficient merge into the first of them, which carries their summed
+ * weight (the others 0), so the walk meets each coefficient once with its
+ * whole weight before the square. */
+float fit_wm(int d, int v, int idx, float frac, int crow, int ix) {
+    if (FIT_MODE != 2 || ((FIT_MERGE >> d) & 1) == 0) return fit_w(d, v, idx, frac, crow);
+    int at = fit_addr(d, idx, ix);
+    float s = 0.0;
+    for (int j = 0; j < meta.dim[d].order; j++) {
+        if (fit_addr(d, j, ix) != at) continue;
+        if (j < idx) return 0.0;
+        s += fit_w(d, v, j, frac, crow);
+    }
+    return s;
+}
+
 int fit_addr(int d, int idx, int ix) {
     int stride_d = (SPEC_STRIDE != 0x7fffffff) ? SPEC_STRIDE : meta.dim[d].stride;
     int tper_d   = (SPEC_TABLE_PERIOD != 0) ? SPEC_TABLE_PERIOD : meta.dim[d].table_period;
@@ -171,7 +202,7 @@ void fit_stack(int d, int idx, inout float wp[FIT_NOPS][NACT][TILE_K], inout int
         float fv[FIT_MAX_VAR];
         [[unroll]] for (int v = 0; v < FIT_MAX_VAR; v++) {
             fv[v] = 0.0;
-            if (v < fit_nvar(d)) fv[v] = fit_w(d, v, idx, ix_frac[k][d], crow[k][d]);
+            if (v < fit_nvar(d)) fv[v] = fit_wm(d, v, idx, ix_frac[k][d], crow[k][d], ix_int[k][d]);
         }
         [[unroll]] for (int j = 0; j < FIT_NOPS; j++) wp[j][d][k] = fv[fit_opvar(j, d)] * wp[j][d][k];
         pp[d][k] = fit_addr(d, idx, ix_int[k][d]) + pu;

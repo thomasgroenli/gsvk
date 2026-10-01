@@ -66,9 +66,10 @@ def make_term(dev, rng, extents, orders, C, n, variants, program, P=0, consts=No
     return term, primal, oracle
 
 
-def oracle(o, primal, v=None):
+def oracle(o, primal, v=None, diagonal=False):
     coefs, strides, tabs, x, program, pay, consts = o
-    return ref.fit_term(coefs, strides, tabs, x, primal, program, pay, consts, v=v)
+    return ref.fit_term(coefs, strides, tabs, x, primal, program, pay, consts, v=v,
+                        diagonal=diagonal)
 
 
 CASES = {
@@ -95,6 +96,14 @@ CASES = {
     '2d_unsorted': dict(extents=(11, 9), orders=(4, 4), C=4, n=2000, variants=[[0, 0], [1, 0]],
                         program=lambda E, p, k: [E[0][c] - E[1][(c + 1) % 4] ** 2 - p[c]
                                                  for c in range(4)], P=4, sort=False),
+    # Two taps of a sample on one coefficient: an extent below the order, and
+    # a table row with entries equal mod the extent (0 and 3, extent 3).
+    '1d_wrap': dict(extents=(3,), orders=(4,), C=2, n=200, variants=[[0]],
+                    program=lambda E, p, k: [E[0][c] - p[c] for c in range(2)], P=2),
+    '2d_dup_table': dict(extents=(3, 7), orders=(3, 3), C=1, n=500, variants=[[0, 0], [1, 0]],
+                         program=lambda E, p, k: [E[0][0] * E[1][0] - p[0]], P=1,
+                         tables=[np.array([[0, 1, 3], [2, 2, 1]], np.int32),
+                                 np.array([[0, 1, 2]], np.int32)]),
 }
 
 
@@ -126,6 +135,13 @@ class Tracer(unittest.TestCase):
         np.testing.assert_allclose(Y, np.einsum('nme,ne->nm', Jfd, Ev), rtol=1e-6, atol=1e-7)
         np.testing.assert_allclose(tr.host_hvp(S, Y, Pm, K), np.einsum('nme,nm->ne', Jfd, Y),
                                    rtol=1e-6, atol=1e-7)
+        JN = tr.host_jacobian(S, Pm, K)
+        dense = np.zeros_like(Jfd)
+        for nz, (m, e) in enumerate(tr.jac_entries):
+            dense[:, m, e] = JN[:, nz]
+        np.testing.assert_allclose(dense, Jfd, rtol=1e-6, atol=1e-7)
+        groups = [(m, tr.jet[e][1]) for m, e in tr.jac_entries]     # contiguous groups
+        self.assertEqual(groups, sorted(groups))
         return tr
 
     def test_derivatives(self):
@@ -196,16 +212,19 @@ class FitOracle(unittest.TestCase):
         rng = np.random.default_rng(zlib.crc32(name.encode()))
         term, primal, o = make_term(self.dev, rng, **{**CASES[name], **kw})
         v = rng.standard_normal(primal.shape).astype(np.float32)
-        want = oracle(o, primal, v)
+        want = oracle(o, primal, v, diagonal=True)
         fit = gsvk.Fit(self.dev.tensor(primal), [term])
         r = fit.residuals()[0]
         g = fit.gradient(self.dev.zeros(primal.shape), accumulate=False).numpy()
         D = fit.scaling().numpy()
         h = fit.hvp(self.dev.tensor(v), self.dev.zeros(primal.shape), accumulate=False).numpy()
+        dg = fit.diagonal(self.dev.zeros(primal.shape), accumulate=False).numpy()
         self.assertLess(rel_err(r, want['residuals']), TOL)
         self.assertLess(rel_err(g, want['gradient']), TOL)
         self.assertLess(rel_err(D, want['scaling']), TOL)
         self.assertLess(rel_err(h, want['hvp']), TOL)
+        self.assertLess(rel_err(dg, want['diagonal']), TOL)
+        self.assertTrue((dg >= 0).all())
         self.assertTrue((D >= 0).all())
         self.assertAlmostEqual(fit.loss() / (0.5 * np.square(want['residuals']).sum()), 1, 5)
         return fit, want
@@ -282,6 +301,10 @@ class FitOracle(unittest.TestCase):
         self.assertLess(rel_err(out.numpy(), 2 * oracle(o, primal, v)['hvp']), TOL)
         fit.step(0.1)                                       # the primal moved
         moved = p.numpy()
+        fit.diagonal(out, accumulate=False)
+        self.assertLess(rel_err(out.numpy(), oracle(o, moved, diagonal=True)['diagonal']), TOL)
+        fit.step(0.1)
+        moved = p.numpy()
         fit.hvp(vt, out, accumulate=False)
         self.assertLess(rel_err(out.numpy(), oracle(o, moved, v)['hvp']), TOL)
         xw = gsvk.unpack_encoded(o[3])                      # positions rewritten
@@ -319,6 +342,44 @@ class FitOracle(unittest.TestCase):
         vhv = float((v * hv).sum())
         self.assertLess(abs(vhv / np.square(jv).sum() - 1), 1e-5)
         self.assertLess(abs(float((u * hv).sum()) - float((v * hu).sum())), 1e-5 * vhv)
+
+    def test_diagonal_is_hvp_of_units(self):
+        """diag(J^T J)_i = (J^T J e_i)_i for every coefficient, through hvp
+        (no jacobian tape), with and without taps sharing a coefficient."""
+        dev = self.dev
+        for name in ('2d_nonlinear', '1d_wrap', '2d_dup_table'):
+            with self.subTest(name):
+                term, primal, _ = make_term(dev, np.random.default_rng(23), **CASES[name])
+                fit = gsvk.Fit(dev.tensor(primal), [term])
+                dg = fit.diagonal(dev.zeros(primal.shape), accumulate=False).numpy().reshape(-1)
+                e, out = np.zeros(primal.size, np.float32), dev.zeros(primal.shape)
+                et = dev.zeros(primal.shape)
+                want = np.empty(primal.size)
+                for i in range(primal.size):
+                    e[:] = 0
+                    e[i] = 1
+                    et.write(e.reshape(primal.shape))
+                    want[i] = fit.hvp(et, out, accumulate=False).numpy().reshape(-1)[i]
+                self.assertLess(rel_err(dg, want), TOL)
+
+    def test_diagonal_follows_tables(self):
+        """A table rewritten to put two taps on one coefficient switches the
+        diagonal to merging them (and back)."""
+        dev, rng = self.dev, np.random.default_rng(29)
+        spec = dict(CASES['2d_dup_table'], tables=[np.array([[0, 1, 2], [2, 0, 1]], np.int32),
+                                                   np.array([[0, 1, 2]], np.int32)])
+        term, primal, o = make_term(dev, rng, **spec)
+        fit = gsvk.Fit(dev.tensor(primal), [term])
+        out = dev.zeros(primal.shape)
+        tabs = o[2]
+        for row in ([[0, 1, 2], [2, 0, 1]], [[0, 1, 3], [2, 2, 1]], [[0, 1, 2], [2, 0, 1]]):
+            tab0 = np.array(row, np.int32)
+            term.tpbs[0][0].table.write(tab0)
+            o2 = o[:2] + ([tab0, tabs[1]],) + o[3:]
+            fit.diagonal(out, accumulate=False)
+            self.assertLess(rel_err(out.numpy(), oracle(o2, primal, diagonal=True)['diagonal']), TOL)
+            self.assertEqual(fit.plans[0]._merge[1], int(len(set(np.mod(row[0], 3))) < 3
+                                                          or len(set(np.mod(row[1], 3))) < 3))
 
     def test_step_reaches_least_squares(self):
         """A linear data fit: Jacobi steps with omega < 2 converge to the
@@ -414,6 +475,18 @@ class FitValidation(unittest.TestCase):
         with self.assertRaisesRegex(InvalidError, 'distinct pieces'):
             gsvk.Fit(self.dev.tensor(primal), [term])
 
+    def test_diagonal_limit(self):
+        """A Jacobian over the diagonal's 128 nonzeros fails diagonal() only."""
+        term, primal, _ = self.base(extents=(9,), orders=(4,), C=16, n=300,
+                                    variants=[[0], [1], [2], [3]], P=1,
+                                    program=lambda E, p, k: [
+                                        sum((E[j][c] for j in range(4) for c in range(16)), 0.0)
+                                        * (m + 1) - p[0] for m in range(3)])
+        fit = gsvk.Fit(self.dev.tensor(primal), [term])
+        fit.gradient(self.dev.zeros(primal.shape))
+        with self.assertRaisesRegex(InvalidError, 'nonzero'):
+            fit.diagonal(self.dev.zeros(primal.shape))
+
     def test_unused_tpbs_do_not_count(self):
         """Only the tpbs the program reads are evaluated (5 variants, 2 read)."""
         term, primal, o = self.base(variants=[[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]],
@@ -468,7 +541,7 @@ class FitKnobs(unittest.TestCase):
         from tests.common import device_under_test, rel_err
         dev = device_under_test()
         worst = 0.0
-        for name in ('2d_nonlinear', '3d_ns', '2d_tables_nan', '2d_16ch_jet64'):
+        for name in ('2d_nonlinear', '3d_ns', '2d_tables_nan', '2d_16ch_jet64', '2d_dup_table'):
             rng = np.random.default_rng(len(name))
             term, primal, o = make_term(dev, rng, **CASES[name])
             v = rng.standard_normal(primal.shape).astype(np.float32)
@@ -477,8 +550,11 @@ class FitKnobs(unittest.TestCase):
             g = fit.gradient(dev.zeros(primal.shape), accumulate=False).numpy()
             D = fit.scaling().numpy()
             h = fit.hvp(dev.tensor(v), dev.zeros(primal.shape), accumulate=False).numpy()
+            dg = fit.diagonal(dev.zeros(primal.shape), accumulate=False).numpy()
+            dw = oracle(o, primal, diagonal=True)['diagonal']
             worst = max(worst, rel_err(g, want['gradient']), rel_err(D, want['scaling']),
-                        rel_err(h, want['hvp']), rel_err(fit.residuals()[0], want['residuals']))
+                        rel_err(h, want['hvp']), rel_err(dg, dw),
+                        rel_err(fit.residuals()[0], want['residuals']))
         print('WORST', worst, fit.fk.adj_spv_name)
     '''
 

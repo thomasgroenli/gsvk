@@ -134,6 +134,7 @@ for _ in range(500):
     fit.step(omega=1.5)                                # Jacobi-scaled gradient step
 fit.gradient(g)                                        # or the gradient, for your optimiser
 fit.hvp(v, Hv)                                         # and J^T J v, for Gauss-Newton CG
+fit.diagonal(d)                                        # and diag(J^T J): damping, preconditioning
 ```
 
 A term's N tpbs share one walk over the combos per pass: 0.32–0.33× the cost of
