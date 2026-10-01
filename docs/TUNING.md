@@ -1799,3 +1799,140 @@ The final tree passed the following gates:
 - VVL synchronization validation on llvmpipe with no messages, in six configurations: default, sync, grouped scatter forced, UMA, pool off, and transfer queue;
 - the seeded stress test at 4 × 1500 ops on both GPUs;
 - an 8-thread correctness run on both GPUs, in both modes.
+
+## 9. Fit kernels (`gsvk.fit`)
+
+The fit's design is in docs/FIT.md. This section keeps the measurements
+behind it: RTX 3090 (595.91), 1e6 samples sorted by cell, a periodic uniform
+cubic with value / first / second-derivative variants, 4 channels. The
+prototypes are in the 2026-09-29/30 session scratchpad (`nop/`, `delayed/`).
+
+### 9.1 Cost against N separate applies
+
+The N-tpb term walks the combos once per pass for all its tpbs. The baseline
+is N tuned forwards plus N tuned adjoints, timed one tpb at a time (cycling
+eight different apply calls through the caches in one loop measured 2.5×
+slower and is not a fair baseline).
+
+| Term | N | Jet | Saved | `gradient` | `step` | N × (fwd + adj) | Ratio |
+|---|---|---|---|---|---|---|---|
+| 2D 64², data fit | 1 | 4 | 4 | 0.150 ms | 0.153 | 0.177 | 0.85 |
+| 2D 64², Σ_j p_j E_j − y | 4 | 16 | 4 | 0.226 | 0.260 | 0.687 | 0.33 |
+| 3D 16³, data fit | 1 | 4 | 4 | 0.456 | 0.516 | 0.507 | 0.90 |
+| 3D 16³, Σ_j p_j E_j − y | 4 | 16 | 4 | 0.654 | 0.733 | 2.055 | 0.32 |
+| 3D 16³, Navier–Stokes | 7 | 24 | 16 | 0.951 | 1.056 | 3.771 | 0.25 |
+| 3D 24³ (72 per cell), Navier–Stokes | 7 | 24 | 16 | 0.971 | 1.085 | 4.222 | 0.23 |
+
+Medians of three interleaved runs; the ratio is `gradient` against the
+baseline.
+
+- **At N = 1 the fit costs about the tuned apply pair** (0.85–0.90×), so
+  the ratios measure the design, not a tuning gap.
+- **Coefficient loads and scatters dominate a walk.** Navier–Stokes, with 7
+  tpbs and a 24-entry jet, costs 2.0× a single-tpb step.
+- **`step` costs 2–15% over `gradient`.**
+
+### 9.2 The program tape folds
+
+With the tape as specialisation constants (`kernel_fit_tape.glsl`), every
+fit pipeline compiles to 0 bytes of local memory. The tape's 512-step
+unrolled walk folds to the program's instructions:
+
+| Pipeline | Tape | TILE_K | Registers |
+|---|---|---|---|
+| NS forward | 79 | 1 | 72 |
+| NS adjoint, gradient | 74 | 1 | 56 |
+| NS adjoint, scaling | 161 | 1 | 56 |
+| Σ_j p_j E_j − y adjoint, gradient | 40 | 1 | 56 |
+| data fit forward / adjoint | 16 / 8 | 1 | 38 / 38 |
+
+- **Against straight-line GLSL:** a standalone probe of the same NS program
+  compiled to 63 registers and 4992 bytes from the tape, and to 62 registers
+  and 5120 bytes from straight-line GLSL.
+- **Against a tape read from a buffer at runtime:** 256 B of local memory per
+  thread, a 233 KB binary and 9.7 KB of shared-memory spill.
+- **Build time:** 0.05–0.15 s a pipeline (tapes up to 173 instructions).
+- **llvmpipe** runs the fit suite in 76 s.
+
+### 9.3 Knob choices
+
+- **Forward TILE_K = 1.** In the prototype, K = 2 cost +16% for the 2D
+  four-tpb term and +9% for the 3D data fit, and was within 4% for
+  Navier–Stokes.
+- **Adjoint TILE_K:** apply's density rule (§1.1: K = 2 only past a
+  subgroup's span), with K = 1 above 32 jet entries. Navier–Stokes at K = 2
+  takes 128 registers.
+  - At 72 samples per cell (3D 24³ Navier–Stokes) K = 2 takes 0.91× the
+    time of K = 1: `gradient` 0.97 ms against 1.07, `step` 1.09 against
+    1.19. Before apply's adjacent sample mapping (e9426e3), a lane's
+    samples were a workgroup apart, and a forced K = 2 there was the §1.1
+    cliff: 4.9 ms against 0.68.
+- **CLUSTER_ADD, SG_FULL, RUNS:** as the apply adjoint's, CLUSTER_ADD
+  from the term's measured change rate (`gsvk.order_stats`, §1.11). The
+  fit adjoint shares apply's sample mapping (adjacent with CLUSTER_ADD)
+  and its runs class.
+- **The residency cap only for per-lane atomics.** Apply's rule (§1.4)
+  sizes the window that its chunk queue keeps contiguous. The fit kernels
+  stride the grid, so with CLUSTER_ADD a capped grid spreads the
+  workgroups apart instead. RTX 3090, 4D 48³×80, 5 channels, 6.4M
+  samples, the vkjet phantom's shape:
+  - sorted (CLUSTER_ADD on): every fit adjoint takes 123 ms on the natural
+    grid, 179 at the rule's 8 workgroups per SM, 154-189 at 1-12 per SM;
+  - unsorted (per-lane atomics): the rule's 1 per SM takes 634 ms, the
+    natural grid 1208.
+
+  With CLUSTER_ADD the fit keeps the natural grid until its kernels take
+  their chunks from the queue.
+- **Order-1 dims stay in the combo loop.** Folding them at load, as apply
+  does, would need per-tpb tails.
+
+### 9.4 Schemes measured and rejected
+
+- **Scattering the step straight into the primal.** The fit stalls at
+  |u − u_ls|/|y| ≈ 1e-6 (2D 64², ω 0.5–1.1) where the float64 model reaches
+  1e-9: near convergence each atomic adds about 1e-9 to coefficients of order
+  1, under half a float32 ulp. `step` gathers the whole gradient in a buffer
+  and applies it with `kernel_fit_update`.
+- **The delayed residual.** One walk per step, scattering the residual saved
+  at the sample's previous visit while gathering the next.
+  - It converges to least squares, and is stable to ω ≈ 1.3–1.6 on the GPU
+    (the synchronous model: ω < 1), because updates within a dispatch
+    shorten the delay.
+  - It costs 0.75–1.13× a forward plus an adjoint, and needs about twice the
+    updates of a fresh residual (stable to ω < 2): error 1.7e-6 against
+    8.8e-7 after 400 updates.
+- **Both walks fused in one dispatch.** Correct, and as fast to converge as
+  separate dispatches, but 1.3–1.5× their cost on dense data: its first walk
+  gathers with the adjoint's loop layout, at half the forward's speed.
+- **Per-coefficient local updates**, `c_i += η w_i (y − c_i)`. This is exact
+  SGD on the separable bound Σ w_i (y − c_i)².
+  - It converges to a local average, with error about h² f''/3 for a cubic:
+    1.3e-2 at 64 cells, against 3.5e-6 for least squares.
+  - A stencil correction on the coefficients stalls at a sample-placement
+    floor of about f'·h/√(samples per basis), 1.5e-3 at 256 cells.
+  - With a derivative operator the error is O(1).
+
+### 9.5 Precision of D
+
+D sums positive terms, and float32 atomics limit it once one coefficient
+receives about 1e4 additions or more. In the fuzz's worst case, 4D orders
+(4, 4, 3, 5) on a 2⁴ grid put about 96,000 additions on each coefficient,
+and D came within 7.5e-5 of the float64 oracle. The error was 1.2e-6 at
+9,600 additions and 5e-7 at 960, and residuals and gradients stayed near
+1e-6. The grouped scatter at TILE_K 2 adds its partial sums in another order.
+One case was 4D, orders (5, 5, 5, 4), with about 62,500 additions a
+coefficient. At that case's full size D was off by 1.2e-4 and the gradient by
+3.6e-5; at 1/10 of the samples by 8.6e-6 and 1.9e-6, at 1/100 by 7.2e-7.
+D only sets the step size, so this costs nothing. A fuzz tolerance has to
+allow for how many additions a coefficient receives.
+
+The fit fuzz ran 12 knob sets over 250 random cases each: the defaults,
+TILE_K 1, 2, 3 and 5, workgroups of 48, 80 and 256 (partial subgroups), the
+CAS build, the plain module, CLUSTER_ADD off, and no shared memory. The cases
+drew 1D–4D, orders 1–5, up to 6 tpbs with random variants, 1–8 channels,
+random polynomial programs, densities 0.5–400 per cell, and unsorted input,
+NaN rows, negative intervals, explicit tables and strides.
+- Residuals were within 1.2e-6 and gradients within 3.9e-5 of the float64
+  oracle everywhere.
+- The only results over its 1e-4 tolerance were D in four cases of 46,875 to
+  100,000 additions a coefficient (at most 1.6e-4).

@@ -118,6 +118,27 @@ Results agree with the unsorted computation to float32 rounding. For
 fixed positions, resetting `r` with `copy_` from a sorted copy of `-b` is
 cheaper than another permute.
 
+### Fitting
+
+`gsvk.Fit` fits a primal against terms with programmable residuals:
+data fits, linear PDEs with per-sample coefficients, boundary conditions,
+and polynomial nonlinear PDEs. A term's program is a Python function of its
+tpbs' values `E[j][c]`, per-sample payload `p[i]` and constants `k.name`,
+compiled into the kernels (docs/FIT.md):
+
+```python
+pde = gsvk.Term([[Bxx, B], [B, Byy]], lambda E, p, k: [E[0][0] + E[1][0] - p[0]],
+                x_col, payload=f)
+fit = gsvk.Fit(primal, [gsvk.Term([[B, B]], lambda E, p, k: [E[0][0] - p[0]], x_data, y), pde])
+for _ in range(500):
+    fit.step(omega=1.5)                                # Jacobi-scaled gradient step
+fit.gradient(g)                                        # or the gradient, for your optimiser
+```
+
+A term's N tpbs share one walk over the combos per pass: 0.32–0.33× the cost of
+N separate forward and adjoint applies at N = 4, and 0.23–0.25× for 3D
+Navier–Stokes (TUNING §9).
+
 | C ABI (`gs_kernel_vtable`)         | gsvk                                                  |
 |------------------------------------|-------------------------------------------------------|
 | `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
@@ -211,6 +232,9 @@ gsvk/_perf.py      VK_KHR_performance_query (GS_VK_TUNED_PERF)
 gsvk/_abi.py       meta layouts, bindings, spec-constant order (checked by tests/test_abi.py)
 gsvk/_pool.py      caching tensor allocator
 gsvk/sortplan.py   sort_plan / SortPlan
+gsvk/fit.py        Fit / Term: least squares with programmable residuals (docs/FIT.md)
+gsvk/_trace.py     fit programs: tracer, tapes, float64 evaluators
+gsvk/_fitkernel.py fit pipelines per device
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
 gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
@@ -222,6 +246,7 @@ scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG 
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
 bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)
 bench/bench_host.py        per-call host cost with the GPU stubbed out
+bench/bench_fit.py         gsvk.Fit against N separate applies (TUNING §9.1)
 tests/                     unittest suite; GSVK_TEST_DEVICE picks the device
 ```
 

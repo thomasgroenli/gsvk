@@ -1,0 +1,581 @@
+"""Least-squares fitting of one primal against terms with programmable residuals.
+
+A :class:`Term` is a set of sample positions with the tpbs evaluated there,
+per-sample payload and a residual program::
+
+    def pde(E, p, k):                     # E[j][c]: tpb j on channel c at the sample
+        return [E[1][0] + E[2][0] - p[0]]  # p[i]: payload column; k.name: a constant
+
+    term = gsvk.Term([tpb_xx, tpb_yy], pde, x_col, payload=f)
+    fit = gsvk.Fit(primal, [data_term, term])
+    for _ in range(steps):
+        fit.step(omega=1.5)               # primal -= omega * D^-1 * grad(1/2 sum r^2)
+
+The program language (``gsvk._trace``): ``E[j][c]``, ``p[i]``, ``k.name``,
+``+ - *``, unary minus, positive integer powers, division by a Python number;
+Python numbers are compiled in, ``k.`` values are not. The loss is
+1/2 sum over terms, samples and residuals of r^2; weight a term by scaling
+its residuals.
+
+Per call, every term runs a forward pass (the jet of its tpbs, then the
+program, which stores each sample's minimal saved state) before any
+adjoint pass (the backward program on the saved state, scattered through
+the tpbs). The tpbs of a term share their addressing in every dim and may
+differ in their pieces; one walk over the combos serves them all.
+
+Limits of this version: primal ndim <= 8 and <= 16 channels; per term <= 16
+tpbs, <= 4 distinct pieces (variants) per dim, degp1 <= 15, the jet <= 64
+(tpb, channel) pairs, the order of the highest-order dim <= 16, programs up
+to 512 instructions per tape. Needs VK_KHR_push_descriptor.
+"""
+
+from __future__ import annotations
+
+import math
+import weakref
+
+import numpy as np
+import volkano as vk
+
+from . import knobs
+from ._abi import (
+    _AM,
+    _FIT_BINDINGS,
+    _FIT_UPDATE_BINDINGS,
+    APPLY_META_INTS,
+    FIT_MAX_CH,
+    FIT_MAX_JET,
+    FIT_MAX_LIT,
+    FIT_MAX_NDIM,
+    FIT_MAX_OPS,
+    FIT_MAX_ORDER0,
+    FIT_MAX_TAPE,
+    FIT_MAX_VAR,
+    FIT_META_INTS,
+    FIT_META_TOTAL,
+    FIT_SPEC_FIELDS,
+    FIT_UPDATE_LOCAL_SIZE,
+    FIT_UPDATE_META_INTS,
+    INT32_MAX,
+    pack_degp1,
+    pack_fit_tables,
+    pack_identity_mask,
+    pack_x_col,
+)
+from ._fitkernel import fit_kernel_for
+from ._kernel import kernel_for
+from ._ring import (
+    _COMPUTE,
+    _MB_T2C_RW,
+    _ST_COMPUTE,
+    _ST_TRANSFER,
+    _WHOLE,
+    _AC_SR,
+    _AC_SW,
+    _barrier,
+    _begin,
+    _end,
+    _memory_barrier,
+    _record_flags,
+    _vkCmdBindPipeline,
+    _vkCmdDispatch,
+    _vkCmdFillBuffer,
+)
+from ._trace import Trace
+from .device import Tensor
+from .encoded import ENCODED
+from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
+from .validate import validate_tpb
+
+_F32 = np.dtype(np.float32)
+# Dispatch -> dispatch that reads, writes or atomically updates what the first wrote.
+_MB_RW = _memory_barrier(_AC_SW, _AC_SR | _AC_SW)
+
+
+def _rw_barrier(cmd) -> None:
+    _barrier(cmd, _ST_COMPUTE, _ST_COMPUTE, _MB_RW)
+
+
+class Term:
+    """One set of sample positions of a :class:`Fit`.
+
+    tpbs    : sequence of tpbs, each a sequence of :class:`gsvk.Basis1D`, one
+              per primal dim. In every dim they share order, coef_period,
+              stride and table (the same tensor); their pieces may differ.
+    program : ``fn(E, p, k) -> [residuals]``, traced when the Fit is made.
+    x       : (n, ndim) gsvk.ENCODED sample positions, in any order (sorted
+              by cell is much faster for the adjoint pass; see sort_plan).
+    payload : (n, P) float32 per-sample data, rows in x's order, or None.
+    consts  : {name: value} the program may read as ``k.name``; change them
+              with :meth:`Fit.set_consts`.
+    """
+
+    def __init__(self, tpbs, program, x, payload=None, consts=None):
+        self.tpbs = [list(t) for t in tpbs]
+        self.program = program
+        self.x = x
+        self.payload = payload
+        self.consts = {str(k): float(v) for k, v in (consts or {}).items()}
+
+
+class _Plan:
+    """A term compiled against the fit's primal: tables, specs, buffers."""
+
+    def __init__(self, fit: 'Fit', t: int, term: Term):
+        dev, fk, k = fit.dev, fit.fk, fit.k
+        primal = fit.primal
+        what = f'terms[{t}]'
+        ndim, C = primal.ndim - 1, primal.shape[-1]
+        tpbs = term.tpbs
+        if not 1 <= len(tpbs) <= FIT_MAX_OPS:
+            raise InvalidError(f'{what}: {len(tpbs)} tpbs (1 to {FIT_MAX_OPS})')
+        for j, tpb in enumerate(tpbs):
+            if validate_tpb(tpb) is not dev:
+                raise DeviceMismatchError(f'{what}.tpbs[{j}] is not on the primal\'s device')
+            if len(tpb) != ndim:
+                raise NdimError(f'{what}.tpbs[{j}]: {len(tpb)} dims, the primal has {ndim}')
+        for d in range(ndim):
+            b0 = tpbs[0][d]
+            for j, tpb in enumerate(tpbs[1:], 1):
+                b = tpb[d]
+                if b.coefficients.shape[:2] != b0.coefficients.shape[:2]:
+                    raise ShapeError(f'{what}.tpbs[{j}][{d}]: (coef_period, order) '
+                                     f'{b.coefficients.shape[:2]} != tpbs[0][{d}]\'s '
+                                     f'{b0.coefficients.shape[:2]}: a term\'s tpbs share '
+                                     'their addressing')
+                if b.stride != b0.stride or b.table is not b0.table:
+                    raise InvalidError(f'{what}.tpbs[{j}][{d}]: stride / table differ from '
+                                       f'tpbs[0][{d}]\'s: a term\'s tpbs share their '
+                                       'addressing (pass the same table tensor)')
+            for j, tpb in enumerate(tpbs):
+                if tpb[d].coefficients.shape[2] > 15:
+                    raise InvalidError(f'{what}.tpbs[{j}][{d}]: degp1 '
+                                       f'{tpb[d].coefficients.shape[2]} > 15')
+        x = term.x
+        if not isinstance(x, Tensor):
+            raise InvalidError(f'{what}.x: expected gsvk.Tensor, got {type(x).__name__}')
+        if not x._finalizer.alive:
+            raise InvalidError(f'{what}.x: tensor has been freed')
+        if x.device is not dev:
+            raise DeviceMismatchError(f'{what}.x is on device {x.device.index}, expected {dev.index}')
+        if x.dtype != ENCODED:
+            raise InvalidError(f'{what}.x: dtype {x.dtype}, expected gsvk.ENCODED')
+        if x.ndim != 2 or x.shape[1] != ndim:
+            raise ShapeError(f'{what}.x: shape {x.shape}, expected (n, {ndim})')
+        n = x.shape[0]
+        pay = term.payload
+        if pay is None:
+            P = 0
+        else:
+            if not isinstance(pay, Tensor) or not pay._finalizer.alive:
+                raise InvalidError(f'{what}.payload: expected a live gsvk.Tensor')
+            if pay.device is not dev:
+                raise DeviceMismatchError(f'{what}.payload is on device {pay.device.index}')
+            if pay.dtype != _F32:
+                raise InvalidError(f'{what}.payload: dtype {pay.dtype}, expected float32')
+            if pay.ndim != 2 or pay.shape[0] != n:
+                raise ShapeError(f'{what}.payload: shape {pay.shape}, expected ({n}, P)')
+            P = pay.shape[1]
+        for tt, name in ((x, 'x'), (pay, 'payload')):
+            if tt is not None and tt.nbytes > dev.max_ssbo_bytes:
+                raise InvalidError(f'{what}.{name}: {tt.nbytes} bytes exceeds maxStorageBufferRange')
+
+        tr = self.trace = Trace(term.program, len(tpbs), C, P, term.consts)
+        self.const_names = tr.const_names
+        if tr.J > FIT_MAX_JET:
+            raise InvalidError(f'{what}: the program reads {tr.J} (tpb, channel) pairs, '
+                               f'more than {FIT_MAX_JET}')
+        ops = tr.ops_used                                  # tpbs the program reads
+        opmap = {j: i for i, j in enumerate(ops)}
+        jet = [(opmap[j], c) for j, c in tr.jet]
+
+        # Shader dims: descending order, as apply (TUNING §2.6).
+        perm = sorted(range(ndim), key=lambda d: -tpbs[0][d].coefficients.shape[1])
+        self.perm = perm
+        variants, opvar, vdeg = [], [[0] * ndim for _ in ops], []
+        for i, d in enumerate(perm):
+            vs = []
+            for oi, j in enumerate(ops):
+                c = tpbs[j][d].coefficients
+                for v, cv in enumerate(vs):
+                    if cv is c:
+                        break
+                else:
+                    v = len(vs)
+                    vs.append(c)
+                opvar[oi][i] = v
+            if len(vs) > FIT_MAX_VAR:
+                raise InvalidError(f'{what}: dim {d} has {len(vs)} distinct pieces among '
+                                   f'the tpbs, more than {FIT_MAX_VAR}')
+            variants.append(vs)
+            vdeg.append([c.shape[2] for c in vs])
+        orders = [tpbs[0][d].coefficients.shape[1] for d in perm]
+        if orders[0] > FIT_MAX_ORDER0:
+            raise InvalidError(f'{what}: order {orders[0]} > {FIT_MAX_ORDER0}')
+        combos = math.prod(orders)
+        if combos > INT32_MAX:
+            raise InvalidError(f'{what}: Π(order) = {combos} > INT32_MAX')
+
+        # Coefficient / table concat: every variant of every dim, then the tables.
+        var_off, parts, nc = np.zeros(FIT_META_INTS, np.int32), [], 0
+        for i, vs in enumerate(variants):
+            for v, c in enumerate(vs):
+                var_off[i * FIT_MAX_VAR + v] = nc
+                parts.append((c, 4 * nc))
+                nc += c.nbytes // 4
+        var_off[FIT_META_TOTAL] = nc
+        table_base = -(-4 * nc // k.ssbo_align) * k.ssbo_align
+        tables = [tpbs[0][d].table for d in perm]
+        table_offs, nt = [], 0
+        for tb in tables:
+            table_offs.append(nt)
+            parts.append((tb, table_base + 4 * nt))
+            nt += tb.nbytes // 4
+        self.concat_parts = parts
+        self.concat_key = ('fit', tuple(t.uid for t, _ in parts))
+        self.concat_bytes = table_base + 4 * nt
+        self.coefs_bytes, self.table_base, self.table_bytes = 4 * nc, table_base, 4 * nt
+        if self.concat_bytes > dev.max_ssbo_bytes:
+            raise InvalidError(f'{what}: coefficients and tables exceed maxStorageBufferRange')
+
+        meta = np.zeros(APPLY_META_INTS, np.int32)
+        meta[0], meta[1], meta[2] = n, C, combos
+        for i, d in enumerate(perm):
+            b = tpbs[0][d]
+            meta[_AM['coef_period']][i] = b.coefficients.shape[0]
+            meta[_AM['order']][i] = orders[i]
+            meta[_AM['degp1']][i] = vdeg[i][0]
+            meta[_AM['stride']][i] = b.stride
+            meta[_AM['table_period']][i] = b.table.shape[0]
+            meta[_AM['primal_extent']][i] = primal.shape[d]
+            meta[_AM['pstride']][i] = primal.strides[d]
+            meta[_AM['coef_offset']][i] = var_off[i * FIT_MAX_VAR]
+            meta[_AM['table_offset']][i] = table_offs[i]
+
+        # Spec constants shared by the three pipelines, then per pipeline.
+        periods = {b.table.shape[0] for b in tpbs[0]}
+        strides = {b.stride for b in tpbs[0]}
+        spc = n / max(1, math.prod(primal.shape[:ndim]))
+        cluster_add = knobs.cluster_add_env_decision(C)
+        if cluster_add is None:
+            # From the samples' measured order, as apply's adjoint (docs/ORDER.md §4.1).
+            pairs, changes, _, _ = k._order_stats(tpbs[0], x, primal, ())
+            cluster_add = knobs.cluster_add_default(C, changes / pairs if pairs else 1.0,
+                                                    fk.group_reduce, k.subgroup_size)
+        if not fk.cluster_add_ok:
+            cluster_add = 0
+        wg_f = knobs.wg_size_value(ndim, False, True)
+        wg_a = knobs.wg_size_value(ndim, True, True)
+        tk_f = knobs._tile_k_env() or 1
+        tk_a = knobs.tile_k_value(ndim, bool(cluster_add) and fk.group_reduce, C, spc,
+                                  2 * k.subgroup_size)
+        if tr.J > 32 and knobs._tile_k_env() is None:
+            tk_a = 1                                         # register budget
+        runs = knobs.runs_scatter(cluster_add, fk.group_reduce, tk_a, spc, k.subgroup_size)
+        base = dict(ndim=ndim, max_cached_ch=C, max_register_ch=C,
+                    smem_floats=knobs.smem_floats_for_call(0, nc, k.max_smem_floats_per_wg),
+                    table_period=periods.pop() if len(periods) == 1 else 0,
+                    stride=strides.pop() if len(strides) == 1 else INT32_MAX,
+                    identity_mask=pack_identity_mask(tpbs[0][d].table.identity for d in perm),
+                    dim0_cache=0, nact=ndim, cluster_add=cluster_add, queue=0,
+                    **pack_degp1([g[0] for g in vdeg]),
+                    **pack_x_col(perm), fit_nops=len(ops), fit_jet=len(jet), fit_nsave=tr.n_saved,
+                    fit_npay=max(P, 1), fit_order0=orders[0],
+                    **pack_fit_tables(opvar, vdeg, jet))
+        base['sg_full'] = knobs.full_subgroups(wg_a, k.subgroup_size, cluster_add, fk.group_reduce)
+
+        def spec(tape_name, mode, wg, tk, runs=0):
+            tp = tr.tape(tape_name)
+            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_mode=mode,
+                     fit_tape_len=len(tp.words), fit_nreg=tp.n_reg)
+            for i in range(FIT_MAX_LIT):
+                v[f'fit_lit_{i}'] = tp.literals[i] if i < len(tp.literals) else 0
+            for i in range(FIT_MAX_TAPE):
+                v[f'fit_tape_{i}'] = tp.words[i] if i < len(tp.words) else 0
+            return tuple(v[f] for f in FIT_SPEC_FIELDS)
+
+        self.variant = dict(base, tile_k_fwd=tk_f, tile_k_adj=tk_a, wg_fwd=wg_f, wg_adj=wg_a,
+                            runs=runs)
+        self.pipe_fwd = fk.fwd.get(spec('forward', 0, wg_f, tk_f))
+        self.pipe_adj = (fk.adj.get(spec('backward', 0, wg_a, tk_a, runs)),
+                         fk.adj.get(spec('scaling', 1, wg_a, tk_a, runs)))
+        gx = lambda wg, tk: max(1, min(-(-n // (wg * tk)), knobs.max_workgroups(k.max_group_x)))
+        self.groups_fwd = gx(wg_f, tk_f)
+        self.groups_adj = gx(wg_a, tk_a)
+        # Per-lane atomics (CLUSTER_ADD off): residency from the samples'
+        # measured working set, as apply's adjoint (§1.4). With CLUSTER_ADD,
+        # the natural grid: apply's rule sizes the window its chunk queue keeps
+        # contiguous, and the fit kernels stride the grid instead (§9.3).
+        cap = 0 if cluster_add else k._adjoint_cap(tpbs[0], x, primal, wg_a, wg_a * tk_a,
+                                                   combos, C, False)
+        if cap:
+            self.groups_adj = min(self.groups_adj, cap)
+        self.n, self.M = n, tr.M
+
+        # Buffers and descriptors. The binding slot's meta UBO holds the apply
+        # meta (binding 5); the fit meta is a second UBO (binding 8).
+        self.saved = dev.zeros((max(n, 1), tr.n_saved))
+        self.consts = dev.tensor(np.zeros(max(1, len(self.const_names)), np.float32))
+        self.payload = pay if pay is not None else dev.zeros((1,))
+        self.slot = fk.slot(APPLY_META_INTS, len(_FIT_BINDINGS), _FIT_BINDINGS, 5)
+        self.slot.write_meta(meta)
+        self.fmeta_buf, self.fmeta_mem, raw, _ = dev.create_host_visible(
+            4 * FIT_META_INTS, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        raw[:4 * FIT_META_INTS].view(np.int32)[:] = var_off
+        items = self.slot.dbi_items
+        for i, tt in ((0, x), (2, self.saved), (6, self.payload), (7, self.consts)):
+            items[i].buffer, items[i].offset, items[i].range = tt.buffer, 0, _WHOLE
+        items[8].buffer, items[8].offset, items[8].range = self.fmeta_buf, 0, 4 * FIT_META_INTS
+        self.term = term
+        self.tensors = [x, self.saved, self.consts] + ([pay] if pay is not None else []) \
+            + [t for t, _ in parts]
+        self.set_consts(term.consts)
+
+    def set_consts(self, values: dict) -> None:
+        missing = [n for n in self.const_names if n not in values]
+        if missing:
+            raise InvalidError(f'constants {missing} have no value')
+        self.values = {n: float(values[n]) for n in self.const_names}
+        if self.const_names:
+            self.consts.write(np.array([self.values[n] for n in self.const_names], np.float32))
+
+    def refresh(self, k) -> None:
+        """Bind the concat buffer at its current contents (a refill is queued
+        ahead of the caller's submission when a basis changed)."""
+        c = k._concat_for(self.concat_key, self.concat_parts, self.concat_bytes, 'fit')
+        items = self.slot.dbi_items
+        items[3].buffer, items[3].offset, items[3].range = c.buf, 0, max(self.coefs_bytes, 4)
+        items[4].buffer, items[4].offset, items[4].range = c.buf, self.table_base, \
+            max(self.table_bytes, 4)
+        self.concat_id = c.id
+
+
+class Fit:
+    """A primal (``(*extents, n_channels)`` float32) fitted against terms.
+
+    Every call records its passes once and resubmits them; it returns once the
+    work is queued (``residuals`` and ``loss`` read back and wait)."""
+
+    def __init__(self, primal: Tensor, terms):
+        if not isinstance(primal, Tensor) or not primal._finalizer.alive:
+            raise InvalidError('primal: expected a live gsvk.Tensor')
+        if primal.dtype != _F32:
+            raise InvalidError(f'primal: dtype {primal.dtype}, expected float32')
+        if not 2 <= primal.ndim <= FIT_MAX_NDIM + 1:
+            raise NdimError(f'primal: ndim {primal.ndim}: (*extents, n_channels), '
+                            f'1 to {FIT_MAX_NDIM} dims')
+        if not 1 <= primal.shape[-1] <= FIT_MAX_CH:
+            raise ShapeError(f'primal: {primal.shape[-1]} channels (1 to {FIT_MAX_CH})')
+        if primal.nbytes > primal.device.max_ssbo_bytes:
+            raise InvalidError('primal exceeds maxStorageBufferRange')
+        terms = list(terms)
+        if not terms:
+            raise InvalidError('terms: empty')
+        self.dev = dev = primal.device
+        self.primal = primal
+        with dev._lock:
+            self.k = k = kernel_for(dev)
+            self.fk = fk = fit_kernel_for(k)
+            self._slots = []                         # (slot, meta ints) returned on drop
+            self._fmeta = []
+            self._signal = 0
+            self.plans = []
+            try:
+                for t, term in enumerate(terms):
+                    p = _Plan(self, t, term)
+                    self._slots.append((p.slot, APPLY_META_INTS))
+                    self._fmeta.append((p.fmeta_buf, p.fmeta_mem))
+                    self.plans.append(p)
+                self._grad = None                    # step's gradient buffer
+                self._D = None                       # step's scaling
+                self._omega = None
+                self._recs: dict[str, object] = {}
+                self._upd = fk.slot(FIT_UPDATE_META_INTS, len(_FIT_UPDATE_BINDINGS),
+                                    _FIT_UPDATE_BINDINGS, 3)
+                self._slots.append((self._upd, FIT_UPDATE_META_INTS))
+            finally:
+                self._finalizer = weakref.finalize(self, _release, fk, dev, self._slots,
+                                                   self._fmeta)
+            self._epoch = dev.free_epoch
+
+    # ---- public ----------------------------------------------------------------------------
+    @property
+    def terms(self):
+        return [p.term for p in self.plans]
+
+    def set_consts(self, term: int, **values) -> None:
+        """Change term ``term``'s constants (k.name values); no recompile."""
+        with self.dev._lock:
+            p = self.plans[term]
+            unknown = sorted(set(values) - set(p.term.consts))
+            if unknown:
+                raise InvalidError(f'terms[{term}]: no constants {unknown}; it has '
+                                   f'{sorted(p.term.consts)}')
+            p.term.consts.update({n: float(v) for n, v in values.items()})
+            p.set_consts({**p.values, **values})
+
+    def residuals(self) -> list[np.ndarray]:
+        """Each term's residuals at the current primal, (n, n_residuals) float32
+        in its x order; NaN-skipped samples read as zeros."""
+        with self.dev._lock:
+            self._check_alive()
+            self._submit('residuals', None, lambda cmd: self._rec_forwards(cmd))
+        return [p.saved.numpy()[:p.n, :p.M] for p in self.plans]
+
+    def loss(self) -> float:
+        """1/2 sum of every residual squared (float64 on the host)."""
+        return 0.5 * float(sum(np.square(r.astype(np.float64)).sum() for r in self.residuals()))
+
+    def gradient(self, out: Tensor, accumulate: bool = True) -> Tensor:
+        """``out (+)= d loss / d primal``; out has the primal's shape."""
+        with self.dev._lock:
+            self._check_out(out, 'out')
+            self._check_alive(out)
+            fill = None if accumulate else out
+
+            def rec(cmd):
+                self._rec_forwards(cmd, fill)
+                _rw_barrier(cmd)
+                self._rec_adjoints(cmd, out, 0)
+            self._submit('gradient', (out.uid, bool(accumulate)), rec)
+            out.version += 1
+        return out
+
+    def scaling(self, out: Tensor | None = None) -> Tensor:
+        """The Jacobi scaling D: per coefficient, the absolute row sum of the
+        loss's Gauss-Newton matrix at the current primal (so step's omega < 2
+        is stable for a linear program). Into ``out`` (the primal's shape),
+        or the fit's own D, which step uses."""
+        with self.dev._lock:
+            if out is None:
+                if self._D is None:
+                    self._D = self.dev.zeros(self.primal.shape)
+                out = self._D
+            self._check_out(out, 'out')
+            self._check_alive(out)
+
+            def rec(cmd):
+                self._rec_forwards(cmd, out)
+                _rw_barrier(cmd)
+                self._rec_adjoints(cmd, out, 1)
+            self._submit('scaling', (out.uid,), rec)
+            out.version += 1
+        return out
+
+    def step(self, omega: float = 1.0) -> None:
+        """One Jacobi-scaled gradient step: ``primal -= omega * grad / D``, D
+        from the last ``scaling()`` (made now if there is none). For a linear
+        program omega in (0, 2) is stable; for a nonlinear one, refresh D with
+        ``scaling()`` as the primal moves."""
+        omega = float(omega)
+        if self._D is None:
+            self.scaling()
+        with self.dev._lock:
+            self._check_alive()
+            dev = self.dev
+            if self._grad is None:
+                self._grad = dev.zeros(self.primal.shape)
+            if omega != self._omega:
+                if self._upd.signal_value > dev.completed:   # a queued step still reads it
+                    dev.wait_value(self._upd.signal_value, 'fit.step: omega')
+                self._upd.meta_view[0] = int(np.prod(self.primal.shape))
+                self._upd.meta_view[1:2] = np.array([omega], np.float32).view(np.int32)
+                self._omega = omega
+
+            def rec(cmd):
+                self._rec_forwards(cmd)
+                _rw_barrier(cmd)
+                self._rec_adjoints(cmd, self._grad, 0)
+                _rw_barrier(cmd)
+                items = self._upd.dbi_items
+                for i, tt in enumerate((self.primal, self._grad, self._D)):
+                    items[i].buffer, items[i].offset, items[i].range = tt.buffer, 0, _WHOLE
+                _vkCmdBindPipeline(cmd, _COMPUTE, self.fk.upd.get())
+                self.k.push_descriptor(cmd, _COMPUTE, self.fk.upd.pll, 0, 4, self._upd.writes)
+                n = int(np.prod(self.primal.shape))
+                _vkCmdDispatch(cmd, -(-n // FIT_UPDATE_LOCAL_SIZE), 1, 1)
+            self._submit('step', (self._grad.uid, self._D.uid), rec, slot=self._upd)
+            self.primal.version += 1
+
+    # ---- recording ---------------------------------------------------------------------
+    def _rec_forwards(self, cmd, fill: Tensor | None = None) -> None:
+        if fill is not None:
+            _vkCmdFillBuffer(cmd, fill.buffer, 0, fill.nbytes, 0)
+            _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+        for p in self.plans:
+            if p.n == 0:
+                continue
+            p.slot.dbi_items[1].buffer = self.primal.buffer
+            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_fwd)
+            self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
+                                   p.slot.writes)
+            _vkCmdDispatch(cmd, p.groups_fwd, 1, 1)
+
+    def _rec_adjoints(self, cmd, out: Tensor, mode: int) -> None:
+        for p in self.plans:
+            if p.n == 0:
+                continue
+            p.slot.dbi_items[1].buffer = out.buffer
+            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_adj[mode])
+            self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
+                                   p.slot.writes)
+            _vkCmdDispatch(cmd, p.groups_adj, 1, 1)
+
+    def _submit(self, name: str, key, record, slot=None) -> None:
+        """Replay (or record) the recording ``name`` for ``key`` and queue it."""
+        k = self.k
+        for p in self.plans:
+            p.refresh(k)
+        full_key = (key, tuple(p.concat_id for p in self.plans))
+        s = slot if slot is not None else self._recs.get(name)
+        if s is None:
+            s = self._recs[name] = self.fk.slot(4, 1, (), 0)
+            self._slots.append((s, 4))
+        if s.key != full_key:
+            if s.signal_value > self.dev.completed and not s.simultaneous:
+                self.dev.wait_value(s.signal_value, f'fit.{name}: re-record')
+            flags = _record_flags()
+            _begin(s.cmd, f'fit.{name}', flags)
+            record(s.cmd)
+            _end(s.cmd, f'fit.{name}', self.dev.uma)
+            s.key, s.simultaneous = full_key, bool(flags)
+        s.submit(f'fit.{name}', wait=not knobs.async_dispatch())
+        self._signal = max(self._signal, s.signal_value)
+        for sl, _ in self._slots:
+            sl.signal_value = max(sl.signal_value, s.signal_value)
+
+    # ---- checks ------------------------------------------------------------------------
+    def _check_out(self, out, what: str) -> None:
+        if not isinstance(out, Tensor):
+            raise InvalidError(f'{what}: expected gsvk.Tensor, got {type(out).__name__}')
+        if out.device is not self.dev:
+            raise DeviceMismatchError(f'{what} is on device {out.device.index}')
+        if out.dtype != _F32 or out.shape != self.primal.shape:
+            raise ShapeError(f'{what}: {out.shape} {out.dtype}, expected the primal\'s '
+                             f'{self.primal.shape} float32')
+        if out is self.primal:
+            raise InvalidError(f'{what}: must not be the primal')
+
+    def _check_alive(self, *extra) -> None:
+        epoch = self.dev.free_epoch
+        tensors = list(extra)
+        if epoch != self._epoch:
+            tensors += [self.primal] + [t for p in self.plans for t in p.tensors] \
+                + [t for t in (self._grad, self._D) if t is not None]
+        for t in tensors:
+            if not t._finalizer.alive:
+                raise InvalidError('fit: a tensor it uses has been freed')
+        if epoch != self._epoch:
+            self._epoch = epoch
+
+
+def _release(fk, dev, slots, fmeta) -> None:
+    """Finalizer: hand the slots back and retire the fit-meta UBOs once the
+    GPU is past the fit's last submission. No lock, no waiting."""
+    signal = max([s.signal_value for s, _ in slots] + [0])
+    for s, meta_ints in slots:
+        fk.give_back(s, meta_ints, len(s.writes), signal)
+    if dev.closed:
+        return
+    for buf, mem in fmeta:
+        dev.retire_buffer(buf, mem)

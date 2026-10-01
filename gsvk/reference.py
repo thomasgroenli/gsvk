@@ -184,3 +184,74 @@ def order_stats(x_encoded, strides, tables, primal_shape, windows, starts=4):
             distinct[i, j] = len(cells)
             working_set[i, j] = len(_stencil_image(cells, tables, pext))
     return OrderStats(n, pairs, changes, windows, st, distinct, working_set)
+
+
+def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, consts=None):
+    """Float64 oracle of one :class:`gsvk.Term` at ``primal``, on numpy arrays.
+
+    tpbs    : per tpb, the per-dim coefficient arrays (coef_period, order, degp1)
+    strides, tables : per dim, shared by the tpbs (a term's tpbs share addressing)
+    payload : (n, P) or None;  consts : {name: value}
+
+    Returns a dict: ``residuals`` (n, M), ``saved`` (the forward's saved state),
+    ``gradient`` (d/d primal of 1/2 sum r^2) and ``scaling`` (the absolute row
+    sums of the Gauss-Newton matrix, gsvk.Fit.scaling's D), the last two
+    shaped like primal. Rows with a NaN fraction are skipped (zeros).
+    """
+    from ._trace import Trace
+    x = _encoded(x_encoded)
+    n, ndim = x.shape
+    primal = np.asarray(primal)
+    C = primal.shape[-1]
+    P = 0 if payload is None else np.asarray(payload).shape[1]
+    consts = dict(consts or {})
+    tr = Trace(program, len(tpbs), C, P, consts)
+    K = [consts[name] for name in tr.const_names]
+    Pm = np.zeros((n, max(P, 1))) if payload is None else np.asarray(payload, np.float64)
+    extents = primal.shape[:ndim]
+    pflat = primal.astype(np.float64).reshape(-1, C)
+    pstride = np.cumprod((1,) + extents[::-1][:-1])[::-1]
+    rows = np.nonzero(~np.isnan(x['frac']).any(axis=1))[0]
+    frac = x['frac'][rows].astype(np.float64)
+    ix = x['interval'][rows].astype(np.int64)
+    orders = [c.shape[1] for c in tpbs[0]]
+    ops = sorted({j for j, _ in tr.jet})
+
+    def weight(c, idx, d):
+        p = np.asarray(c, np.float64)[np.mod(ix[:, d], c.shape[0]), idx]
+        r = p[:, -1]
+        for kk in range(p.shape[1] - 2, -1, -1):
+            r = r * frac[:, d] + p[:, kk]
+        return r
+
+    combos = []
+    for combo in np.ndindex(*orders):
+        prim = np.zeros(len(rows), np.int64)
+        w = {j: np.ones(len(rows)) for j in ops}
+        for d in range(ndim):
+            tb, idx = np.asarray(tables[d]), combo[d]
+            s = ix[:, d] * strides[d] + tb[np.mod(ix[:, d], tb.shape[0]), idx]
+            prim += np.mod(s, extents[d]) * pstride[d]
+            for j in ops:
+                w[j] = w[j] * weight(tpbs[j][d], idx, d)
+        combos.append((prim, w))
+    E = np.zeros((len(rows), tr.J))
+    for prim, w in combos:
+        for e, (j, c) in enumerate(tr.jet):
+            E[:, e] += w[j] * pflat[prim, c]
+    S = tr.host_saved(E, Pm[rows], K)
+    G = tr.host_backward(S, Pm[rows], K)
+    X = np.ones((len(rows), tr.J))
+    for e, (j, c) in enumerate(tr.jet):
+        for d in range(ndim):
+            X[:, e] *= sum(np.abs(weight(tpbs[j][d], i, d)) for i in range(orders[d]))
+    Gh = tr.host_scaling(S, Pm[rows], K, X)
+    grad, D = np.zeros_like(pflat), np.zeros_like(pflat)
+    for prim, w in combos:
+        for e, (j, c) in enumerate(tr.jet):
+            np.add.at(grad[:, c], prim, w[j] * G[:, e])
+            np.add.at(D[:, c], prim, np.abs(w[j]) * Gh[:, e])
+    saved = np.zeros((n, tr.n_saved))
+    saved[rows] = S
+    return dict(residuals=saved[:, :tr.M], saved=saved, gradient=grad.reshape(primal.shape),
+                scaling=D.reshape(primal.shape))

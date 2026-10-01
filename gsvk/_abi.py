@@ -109,3 +109,59 @@ _APPLY_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
 APPLY_QUEUE_ROWS = 16384
 # Encode-family DSL: 4 SSBO, meta UBO at 4, SSBO at 5 (unused slots dummy-bound).
 _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
+
+# ---- fit (gsvk.fit): kernel_fit_common.glsl, kernel_fit_tape.glsl -------------------------
+
+FIT_MAX_NDIM, FIT_MAX_OPS, FIT_MAX_VAR, FIT_MAX_JET, FIT_MAX_CH, FIT_MAX_ORDER0 = 8, 16, 4, 64, 16, 16
+FIT_MAX_TAPE, FIT_MAX_LIT = 512, 32
+# Fit DSL: x, primal (forward) / output (adjoint), saved state, coefs, table
+# (SSBO), apply meta (UBO), payload, constants (SSBO), fit meta (UBO).
+_FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO)
+# Fit meta UBO (binding 8): var_off[FIT_MAX_NDIM * FIT_MAX_VAR], total_coef_floats.
+FIT_META_INTS = FIT_MAX_NDIM * FIT_MAX_VAR + 1
+FIT_META_TOTAL = FIT_MAX_NDIM * FIT_MAX_VAR
+# Jacobi step: c, g, D (SSBO), (n, omega) (UBO, std140).
+_FIT_UPDATE_BINDINGS = (_SSBO, _SSBO, _SSBO, _UBO)
+FIT_UPDATE_META_INTS = 4
+FIT_UPDATE_LOCAL_SIZE = 256
+
+# Fit spec constants: the apply adjoint's tuple (the fit forward ignores
+# CLUSTER_ADD and SG_FULL), then the fit's own ids.
+_FIT_OWN_SPEC = (
+    ('fit_nops', 64), ('fit_jet', 65), ('fit_nsave', 66), ('fit_npay', 67),
+    ('fit_tape_len', 68), ('fit_nreg', 69), ('fit_mode', 70), ('fit_order0', 71),
+    ('fit_nvar', 72),
+    *((f'fit_opvar_{i}', 73 + i) for i in range(8)),
+    *((f'fit_vdeg_{i}', 81 + i) for i in range(4)),
+    *((f'fit_jetw_{i}', 85 + i) for i in range(16)),
+    *((f'fit_lit_{i}', 101 + i) for i in range(FIT_MAX_LIT)),
+    *((f'fit_tape_{i}', 256 + i) for i in range(FIT_MAX_TAPE)),
+)
+FIT_SPEC = ADJ_SPEC + _FIT_OWN_SPEC
+FIT_SPEC_FIELDS = tuple(f for f, _ in FIT_SPEC)
+FIT_SPEC_IDS = tuple(i for _, i in FIT_SPEC)
+
+
+def pack_fit_tables(opvar, vdeg, jet) -> dict[str, int]:
+    """The fit's table spec words. opvar[j][d]: the variant of shader dim d in
+    op j (2 bits, entry j * 8 + d); vdeg[d][v]: degp1 of variant v of dim d (4
+    bits, entry d * 4 + v); jet: (op, channel) per entry (8 bits, 4 a word);
+    nvar(d) - 1 in 2 bits per dim."""
+    ow, dw, jw = [0] * 8, [0] * 4, [0] * 16
+    for j, row in enumerate(opvar):
+        for d, v in enumerate(row):
+            e = j * 8 + d
+            ow[e // 16] |= v << (2 * (e % 16))
+    nvar = 0
+    for d, degs in enumerate(vdeg):
+        nvar |= (len(degs) - 1) << (2 * d)
+        for v, g in enumerate(degs):
+            e = d * 4 + v
+            dw[e // 8] |= g << (4 * (e % 8))
+    for e, (op, ch) in enumerate(jet):
+        jw[e // 4] |= (op | (ch << 4)) << (8 * (e % 4))
+    out = {'fit_nvar': _int32(nvar)}
+    out.update({f'fit_opvar_{i}': _int32(w) for i, w in enumerate(ow)})
+    out.update({f'fit_vdeg_{i}': _int32(w) for i, w in enumerate(dw)})
+    out.update({f'fit_jetw_{i}': _int32(w) for i, w in enumerate(jw)})
+    return out

@@ -1,0 +1,206 @@
+# gsvk.fit — least squares with programmable residuals
+
+`gsvk.Fit` fits one primal (a coefficient grid, `(*extents, n_channels)`)
+against any number of **terms**. A term is a set of sample positions, the
+tpbs evaluated there, per-sample data, and a **residual program**: a Python
+function that the tracer compiles into the kernels. One kernel pair serves
+data fits, linear PDEs with variable coefficients, boundary conditions,
+regularisers and polynomial nonlinear PDEs (Burgers, Navier–Stokes). Measured
+numbers are in TUNING §9.
+
+## 1. Usage
+
+```python
+import gsvk
+
+B, Bxx, Byy = ...                         # gsvk.Basis1D: value and second-derivative pieces,
+                                          # same table / stride / coef_period / order per dim
+data = gsvk.Term([[B, B]], lambda E, p, k: [E[0][0] - p[0]],
+                 x_data, payload=y)                          # y: (n, 1) targets
+pde = gsvk.Term([[Bxx, B], [B, Byy]],                        # tpb 0 = d2/dx2, tpb 1 = d2/dy2
+                lambda E, p, k: [k.w * (E[0][0] + E[1][0] - p[0])],
+                x_col, payload=f, consts={'w': 0.1})         # weight: scale the residual
+
+fit = gsvk.Fit(primal, [data, pde])
+fit.scaling()                             # D: the Jacobi scaling (once per positions / payload)
+for _ in range(500):
+    fit.step(omega=1.5)                   # primal -= omega * grad / D, on the GPU
+print(fit.loss())                         # 1/2 sum of every residual squared
+
+fit.gradient(g)                           # or: g += d loss / d primal, for your own optimiser
+fit.set_consts(1, w=0.5)                  # constants change without recompiling
+```
+
+- **`Term(tpbs, program, x, payload=None, consts=None)`**
+  - `tpbs`: a list of tpbs, each a list of `Basis1D` per primal dim.
+  - `x`: `(n, ndim)` `gsvk.ENCODED` positions.
+  - `payload`: `(n, P)` float32, rows in `x`'s order.
+  - `consts`: `{name: value}`.
+- **`Fit(primal, terms)`** traces every program and builds the pipelines.
+  Calls record their passes once and resubmit them, like `apply`; they return
+  once the work is queued.
+- **`residuals()`** returns each term's `(n, n_residuals)` array (NaN-skipped
+  rows read as zeros). **`loss()`** is 1/2 Σ r² in float64 on the host.
+- **`gradient(out, accumulate=True)`**: `out (+)= ∂loss/∂primal`.
+- **`scaling(out=None)`**: D, see §4. **`step(omega)`**: one Jacobi step, see §4.
+- **`gsvk.reference.fit_term`** is the float64 oracle of one term.
+
+Sorted positions (by cell, `gsvk.sort_plan`) matter as much as for
+`apply(adjoint=True)`: the adjoint pass uses the same grouped scatter. With
+a plan, pass `plan.x_sorted` as `x` and the payload in the same order:
+`gsvk.permute(payload, payload_sorted, plan.sample_indices)`.
+
+## 2. The program language
+
+```python
+def program(E, p, k):          # returns a list of residuals; loss = 1/2 sum r^2
+    E[j][c]    # tpb j of the term applied to primal channel c at the sample
+    p[i]       # payload column i
+    k.name     # a constant from the term's consts
+```
+
+- **Instructions:** `+ - *`, unary minus, integer powers (`x**3`), and
+  division by a Python number.
+- **Python numbers are compiled in.** Changing one builds a new pipeline;
+  `k.` values change for free.
+- **Python control flow runs at trace time.** Loops and helper functions
+  unroll. `if`, comparisons, division by a traced value or numpy functions
+  on traced values raise `InvalidError`.
+- **Weighting:** weight a term by scaling its residuals.
+- **Coupling:** residuals may mix channels and tpbs freely (div u, u·∇u).
+- **Only what the program reads is evaluated.** Unread tpbs, and entries
+  multiplied by a literal 0, drop out of the jet.
+
+The language knows only tpbs: what a tpb means (a derivative, an integral, a
+custom table) belongs to whoever built its pieces.
+
+Left out of the first version, each a later instruction plus a derivative
+rule: division by traced values, sqrt, exp, log, abs, min/max, select;
+constants per channel; several primals per term; tpbs with different
+addressing in one term; world coordinates in the program.
+
+## 3. How a term runs
+
+The tracer (`gsvk/_trace.py`) derives:
+- **the jet:** the `(tpb, channel)` pairs the program reads;
+- **the saved state:** every residual, then the jet entries that the
+  backward reads. This is the minimal state: for linear programs, only the
+  residuals;
+- **three tapes:**
+  - forward: jet → saved state;
+  - backward: saved state → G = J_Rᵀ R per jet entry;
+  - scaling: see §4.
+
+Each tape is a hash-consed graph (common subexpressions merged, literals
+folded), register-allocated and encoded one word per instruction.
+
+Per call, every term's forward runs before any adjoint:
+
+- **Forward** (`kernel_fit_fwd`): one walk over the combos accumulates the
+  jet. Every tpb shares that walk: one primal load per channel per combo, a
+  stacked partial product per tpb, each variant's factor evaluated once per
+  index change. The forward tape then writes the saved state.
+- **Adjoint** (`kernel_fit_adj`): the backward tape turns the saved state
+  (plus payload and constants) into G. One walk scatters
+  `Σ_e G[e]·w_op(e)` per channel through the apply adjoint's grouped
+  scatter (`kernel_apply_scatter*.glsl`).
+
+**The tape as specialisation constants.** The kernels walk the tape in a
+fully unrolled loop over a local copy of the words. Once the pipeline is
+specialised, every index is constant, so the program compiles to
+straight-line register code: no interpreter, no local memory. That is how
+a Python program ends up in a prebuilt SPIR-V module with no runtime
+compiler. The tables (per dim, which variant each tpb uses; each variant's
+degp1; the jet's operators and channels) are specialisation words too.
+
+## 4. The step and the scaling D
+
+`step(omega)` is one Jacobi-scaled gradient step:
+`primal -= omega · g / D`. It runs every forward, then every adjoint
+scattering into a gradient buffer g, then `kernel_fit_update`. Gathering g
+first matters: scattering straight into the primal stalls once each
+atomic's increment falls below half an ulp of the coefficient, near 1e-6
+relative (TUNING §9).
+
+**D** bounds the absolute row sums of the loss's Gauss–Newton matrix. It is
+computed by the scaling tape and an adjoint pass with absolute weights:
+
+```
+D_i = Σ_s Σ_m ( Σ_e |J_me| |w_e(i)| ) · ( Σ_e |J_me| Σ_k |w_e(k)| )
+      J_me = ∂r_m/∂E_e at the sample,  w_e(i) = jet entry e's weight on coefficient i
+```
+
+Each factor bounds |∂r_m/∂c_i| and Σ_k |∂r_m/∂c_k| by the triangle
+inequality, and is exact when one jet entry reaches the coefficient.
+
+- **Why this D:** by Gershgorin, the eigenvalues of D⁻¹JᵀJ are at most 1,
+  so omega in (0, 2) is stable for a linear program with any signs: data
+  terms, derivatives and coupled residuals alike.
+- **How it is computed:** the per-entry row sums `Σ_k |w_e(k)|` are exact
+  products of per-dim sums of |pieces|, computed on the GPU.
+- **Nonlinear programs:** D depends on the primal, so call `scaling()`
+  again as the fit moves.
+
+Jacobi-scaled gradient descent reduces smooth error quickly and oscillatory
+error slowly. The rate is set by the conditioning of the Gauss–Newton
+matrix. For B-spline data fits that is mild; a second-derivative operator
+is conditioned about h⁻⁴. For a PDE on a fine grid, use `gradient()` inside
+a Krylov method or multigrid, and keep `step` for data fits or as a smoother.
+
+## 5. Limits of this version
+
+| Limit | Value |
+|---|---|
+| Primal | ndim ≤ 8, ≤ 16 channels |
+| Per term | ≤ 16 tpbs, ≤ 4 distinct pieces per dim, degp1 ≤ 15 |
+| Jet | ≤ 64 (tpb, channel) pairs |
+| Order | the highest-order dim ≤ 16 |
+| Tapes | ≤ 512 instructions each, ≤ 32 distinct literals, ≤ 256 registers |
+| Device | needs `VK_KHR_push_descriptor` |
+
+Order-1 dims run in the combo loop, not folded at load as in apply.
+
+## 6. Design decisions and the experiments behind them
+
+Measured on an RTX 3090, 1e6 sorted samples. The details and the prototypes
+are in TUNING §9.
+
+- **One walk per term and pass, not one per tpb.** Coefficient loads and
+  scatters dominate a walk, and weight arithmetic is cheap. An N-tpb
+  gradient therefore costs 0.32–0.33× N separate forward and adjoint
+  applies at N = 4, and 0.23–0.25× for 3D Navier–Stokes (7 tpbs, 24 jet
+  entries).
+- **A fresh residual, two walks per step.**
+  - **The delayed residual** scatters the residual saved on the previous
+    visit, in the same walk that gathers the next one. It reaches the same
+    least-squares answer, but costs as much as a forward plus an adjoint, and
+    its delay limits ω to about 1.3, against 2.
+  - **Fusing both walks into one dispatch** cost 1.3–1.5×, because the
+    adjoint's loop layout gathers at half the forward's speed.
+- **No per-coefficient local update.** `c_i += η·w_i·(y − c_i)` is exact
+  gradient descent on Σ w_i (y − c_i)², a Jensen upper bound of the data
+  fit. It converges to a local average of the data, which is only h²
+  accurate. A fit needs the whole row's residual.
+- **Minimal saved state (option B),** so the backward runs in the adjoint.
+  It saves 5–15% of a step's traffic over saving G. For linear programs only
+  the residuals are saved.
+- **Programs are compiled in, not interpreted.** A tape read from a buffer at
+  runtime spilled every register to local memory; in specialisation
+  constants it compiles to the same code as hand-written GLSL.
+- **Terms per set of positions.** Data and collocation points get their own
+  tpbs and programs, so no sample pays for operators it does not use.
+
+## 7. Files
+
+| File | What |
+|---|---|
+| `gsvk/fit.py` | `Term`, `Fit`: validation, plans, recordings |
+| `gsvk/_trace.py` | tracer, tapes, float64 evaluators |
+| `gsvk/_fitkernel.py` | per-device pipelines and recycled slots |
+| `gsvk/shaders/kernel_fit_common.glsl` | fit spec constants, tables, the per-tpb stack |
+| `gsvk/shaders/kernel_fit_tape.glsl` | the tape's spec constants |
+| `gsvk/shaders/kernel_fit_fwd.comp.glsl` | forward |
+| `gsvk/shaders/kernel_fit_adj.comp.glsl` | adjoint, six builds as apply's |
+| `gsvk/shaders/kernel_fit_update.comp.glsl` | Jacobi step |
+| `gsvk/shaders/kernel_apply_scatter_head.glsl`, `kernel_apply_scatter.glsl`, `kernel_apply_classify.glsl` | the apply adjoint's scatter, shared (apply's SPIR-V is unchanged) |
+| `tests/test_fit.py` | tracer, oracle, step, validation, knob grid, ABI |
