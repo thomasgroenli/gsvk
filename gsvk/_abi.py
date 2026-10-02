@@ -86,6 +86,19 @@ ENCODE_META_INTS = 4 + 2 * MAX_NDIM
 _EM_N_KNOTS = slice(4, 4 + MAX_NDIM)
 _EM_KV_OFFSET = slice(4 + MAX_NDIM, 4 + 2 * MAX_NDIM)
 
+# Order statistics (kernel_order_*, docs/ORDER.md §5): meta = 8 header ints
+# (n_samples, ndim, start, n_levels, key_total, cells, 2 pad), the window
+# lengths, then per-dim records. Result = pairs, changes, then level counts
+# of the marked keys (D) and of their stencil image (WS).
+ORDER_MAX_LEVELS = 16
+ORDER_META_INTS = 8 + ORDER_MAX_LEVELS + 5 * MAX_NDIM
+_OM_BOUNDS = slice(8, 8 + ORDER_MAX_LEVELS)
+_OM = {name: slice(8 + ORDER_MAX_LEVELS + i * MAX_NDIM, 8 + ORDER_MAX_LEVELS + (i + 1) * MAX_NDIM)
+       for i, name in enumerate(('pext', 'tper', 'order', 'stride', 'toff'))}
+ORDER_RESULT_INTS = 2 + 2 * ORDER_MAX_LEVELS
+#: Largest key space the order maps take (three uint maps of this size).
+ORDER_MAX_KEYS = 1 << 26
+
 _SSBO = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 _UBO = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 

@@ -53,6 +53,10 @@ VARIANTS = [
     ('kernel_indices_tuned',     'kernel_indices_tuned',     []),
     ('kernel_permute_tuned',     'kernel_permute_tuned',     []),
     ('kernel_unpermute_tuned',   'kernel_unpermute_tuned',   []),
+    ('kernel_order_changes_tuned', 'kernel_order_changes_tuned', []),
+    ('kernel_order_mark_tuned',  'kernel_order_mark_tuned',  []),
+    ('kernel_order_dilate_tuned', 'kernel_order_dilate_tuned', []),
+    ('kernel_order_hist_tuned',  'kernel_order_hist_tuned',  []),
 ]
 
 

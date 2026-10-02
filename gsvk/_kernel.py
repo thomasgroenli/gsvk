@@ -21,6 +21,8 @@ from ._abi import (
     _EM_KV_OFFSET,
     _EM_N_KNOTS,
     _ENCODE_BINDINGS,
+    _OM,
+    _OM_BOUNDS,
     _SSBO,
     _UBO,
     ADJ_SPEC_FIELDS,
@@ -31,6 +33,10 @@ from ._abi import (
     FWD_SPEC_IDS,
     INT32_MAX,
     LOCAL_SIZE_X,
+    ORDER_MAX_KEYS,
+    ORDER_MAX_LEVELS,
+    ORDER_META_INTS,
+    ORDER_RESULT_INTS,
     SCAN_TILE,
     pack_degp1,
     pack_identity_mask,
@@ -233,7 +239,8 @@ class Kernel:
         self.encode_slots: dict[str, PipelineSlot] = {}
         if use_push:
             for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',
-                         'indices', 'permute', 'unpermute'):
+                         'indices', 'permute', 'unpermute', 'order_changes', 'order_mark',
+                         'order_dilate', 'order_hist'):
                 self.encode_slots[name] = PipelineSlot(
                     dev, f'kernel_{name}_tuned', _ENCODE_BINDINGS, True, self.pipeline_cache,
                     stats_fns)
@@ -257,6 +264,10 @@ class Kernel:
         self.hist_cursors = _Scratch(dev)    # per-bucket cursors (indices, atomic mode)
         self.hist_rank = _Scratch(dev)       # per-sample rank (rank mode)
         self.hist_partials = _Scratch(dev)   # per-tile sums of the 3-pass scan
+        # Order statistics: the marked key map and the stencil image's ping-pong
+        # pair, and their recording slot (made on first use).
+        self.order_maps = [_Scratch(dev) for _ in range(3)]
+        self._order_slot = None
 
         # One recording cache per encode-family op: a sort iteration runs 5
         # ops, so a shared ring of 4 would evict on every call.
@@ -873,6 +884,102 @@ class Kernel:
         self._finish(slot, 'histogram', key, flags, op)
         slot.submit(op, wait=not knobs.async_dispatch())
 
+    def order_stats(self, tpb, x_encoded: Tensor, primal_shape, windows, starts):
+        """Device side of gsvk.order_stats (validated inputs): ``(pairs,
+        changes, distinct, working_set)``, the last two ``(len(starts),
+        len(windows))`` arrays of counts. docs/ORDER.md §5."""
+        op = 'order_stats'
+        p_changes, p_mark, p_dilate, p_hist = (
+            self._require(f'order_{n}') for n in ('changes', 'mark', 'dilate', 'hist'))
+        dev = self.dev
+        ndim, n = len(tpb), x_encoded.shape[0]
+        pext = [int(e) for e in primal_shape[:ndim]]
+        tables = [np.asarray(b.table.numpy(), np.int32) for b in tpb]
+        tper = [t.shape[0] for t in tables]
+        keys = math.prod(tp * pe for tp, pe in zip(tper, pext))
+        cells = math.prod(pext)
+        if keys > ORDER_MAX_KEYS:
+            raise InvalidError(f'{op}: {keys} cell keys (Π table_period × primal_extent) '
+                               f'> {ORDER_MAX_KEYS}')
+        levels = len(windows)
+        toff = np.cumsum([0] + [t.size for t in tables])[:-1]
+        meta = np.zeros(ORDER_META_INTS, np.int32)
+        meta[0:6] = [n, ndim, 0, levels, keys, cells]
+        meta[_OM_BOUNDS][:levels] = windows
+        for name, vals in (('pext', pext), ('tper', tper), ('order', [t.shape[1] for t in tables]),
+                           ('stride', [b.stride for b in tpb]), ('toff', toff)):
+            meta[_OM[name]][:ndim] = vals
+        if self._order_slot is None:
+            self._order_slot = RingSlot(dev, self.cmd_pool, ORDER_META_INTS, 5, 0)
+            self._order_slot.preset(_ENCODE_BINDINGS, 4)
+        slot = self._order_slot
+        for m in self.order_maps:
+            m.ensure(4 * keys)
+        key_map = self.order_maps[0].buf
+        image = [self.order_maps[1].buf, self.order_maps[2].buf]
+        tab = dev.tensor(np.concatenate([t.ravel() for t in tables]))
+        res = dev.zeros((ORDER_RESULT_INTS,), np.int32)
+        xe, tb, rb = x_encoded.buffer, tab.buffer, res.buffer
+
+        def hist_groups(total: int) -> int:
+            return max(1, min(-(-total // (LOCAL_SIZE_X * 16)), 1024))
+
+        def submit(record) -> np.ndarray:
+            slot.write_meta(meta)
+            cmd = slot.cmd
+            _begin(cmd, op, 0)
+            record(cmd)
+            _end(cmd, op, dev.uma)
+            slot.submit(op, wait=True)
+            return res.numpy().view(np.uint32).astype(np.int64)
+
+        def changes(cmd):
+            _vkCmdFillBuffer(cmd, rb, 0, 4 * ORDER_RESULT_INTS, 0)
+            _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+            if n > 1:
+                _vkCmdBindPipeline(cmd, _COMPUTE, p_changes.get())
+                self._push5(cmd, slot, p_changes.pll, xe, tb, rb, tb)
+                _vkCmdDispatch(cmd, self._check_groups(-(-(n - 1) // LOCAL_SIZE_X), op), 1, 1)
+
+        def window(cmd, start):
+            _vkCmdFillBuffer(cmd, key_map, 0, 4 * keys, 0xFFFFFFFF)
+            _vkCmdFillBuffer(cmd, rb, 8, 8 * ORDER_MAX_LEVELS, 0)
+            _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+            marked = min(windows[-1], n - start)
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_mark.get())
+            self._push5(cmd, slot, p_mark.pll, xe, tb, key_map, tb)
+            _vkCmdDispatch(cmd, self._check_groups(-(-marked // LOCAL_SIZE_X), op), 1, 1)
+            _compute_to_compute(cmd)
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_hist.get((0, 0)))
+            self._push5(cmd, slot, p_hist.pll, key_map, tb, rb, tb)
+            _vkCmdDispatch(cmd, hist_groups(keys), 1, 1)
+            src = key_map
+            for d in range(ndim):
+                dst = image[d % 2]
+                _vkCmdBindPipeline(cmd, _COMPUTE, p_dilate.get((d,)))
+                self._push5(cmd, slot, p_dilate.pll, src, tb, dst, tb)
+                _vkCmdDispatch(cmd, min(-(-keys // LOCAL_SIZE_X), 65535), 1, 1)
+                _compute_to_compute(cmd)
+                src = dst
+            _vkCmdBindPipeline(cmd, _COMPUTE, p_hist.get((1, 1)))
+            self._push5(cmd, slot, p_hist.pll, src, tb, rb, tb)
+            _vkCmdDispatch(cmd, hist_groups(cells), 1, 1)
+
+        try:
+            counts = submit(changes)
+            pairs, n_changes = int(counts[0]), int(counts[1])
+            distinct = np.zeros((len(starts), levels), np.int64)
+            working_set = np.zeros((len(starts), levels), np.int64)
+            for i, start in enumerate(starts):
+                meta[2] = start
+                c = submit(lambda cmd, start=start: window(cmd, start))
+                distinct[i] = np.cumsum(c[2:2 + levels])
+                working_set[i] = np.cumsum(c[2 + ORDER_MAX_LEVELS:2 + ORDER_MAX_LEVELS + levels])
+        finally:
+            tab.free()
+            res.free()
+        return pairs, n_changes, distinct, working_set
+
     def permute(self, src: Tensor, dst: Tensor, sample_indices: Tensor, lanes: int,
                 inverse: bool) -> None:
         """inverse=False: dst[i] = src[si[i]] (gather); True: dst[si[i]] = src[i].
@@ -933,7 +1040,7 @@ class Kernel:
         for c in self._concat.values():
             self.dev.destroy_buffer(c.buf, c.mem)
         self._concat.clear()
-        for sc in (self.hist_cursors, self.hist_rank, self.hist_partials):
+        for sc in (self.hist_cursors, self.hist_rank, self.hist_partials, *self.order_maps):
             sc.destroy()
         self.adj_slot.destroy()     # shares fwd_slot's layouts: destroy it first
         self.fwd_slot.destroy()

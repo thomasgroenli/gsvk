@@ -138,3 +138,49 @@ def bucket_keys(kvs, x_encoded):
     for d, nint in enumerate(nints):
         b = b * nint + np.mod(x['interval'][:, d].astype(np.int64), nint)
     return np.where(nan, 0, b)
+
+
+def _stencil_image(cells, tables, pext):
+    """Primal cells the stencils of ``cells`` touch: each row holds a
+    sample's key per dim (row * pext + b); dim d's key (row, b) touches
+    (b + table[row][o]) mod pext, o < order, applied one dim at a time."""
+    cur = cells
+    for d, (t, pe) in enumerate(zip(tables, pext)):
+        if len(cur) == 0:
+            break
+        row, b = cur[:, d] // pe, cur[:, d] % pe
+        rep = np.repeat(cur, t.shape[1], axis=0)
+        rep[:, d] = np.mod(b[:, None] + t[row], pe).ravel()
+        cur = np.unique(rep, axis=0)
+    return cur
+
+
+def order_stats(x_encoded, strides, tables, primal_shape, windows, starts=4):
+    """Host version of :func:`gsvk.order_stats` from host arrays: the same
+    keys, windows, starts and counts (docs/ORDER.md §3, §5)."""
+    from .order import OrderStats, window_starts
+    x = _encoded(x_encoded)
+    n, ndim = x.shape
+    iv = x['interval'].astype(np.int64)
+    valid = ~np.isnan(x['frac']).any(axis=1)
+    both = valid[1:] & valid[:-1]
+    pairs = int(both.sum())
+    changes = int((both & (iv[1:] != iv[:-1]).any(axis=1)).sum())
+    tables = [np.asarray(t, np.int64) for t in tables]
+    pext = [int(e) for e in primal_shape[:ndim]]
+    keys = np.empty((n, ndim), np.int64)
+    for d in range(ndim):
+        prod = iv[:, d] * int(strides[d])
+        prod = (prod + 2 ** 31) % 2 ** 32 - 2 ** 31          # int32, as the shaders
+        keys[:, d] = np.mod(iv[:, d], tables[d].shape[0]) * pext[d] + np.mod(prod, pext[d])
+    windows = tuple(int(w) for w in windows)
+    st = window_starts(n, windows[-1], int(starts))
+    distinct = np.zeros((len(st), len(windows)), np.int64)
+    working_set = np.zeros_like(distinct)
+    for i, s in enumerate(st):
+        for j, length in enumerate(windows):
+            win = keys[s:s + length][valid[s:s + length]]
+            cells = np.unique(win, axis=0) if len(win) else win
+            distinct[i, j] = len(cells)
+            working_set[i, j] = len(_stencil_image(cells, tables, pext))
+    return OrderStats(n, pairs, changes, windows, st, distinct, working_set)
