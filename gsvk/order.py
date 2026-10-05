@@ -107,8 +107,8 @@ def order_stats(tpb, x_encoded: Tensor, primal_shape, windows, starts: int = 4) 
     against the basis ``tpb`` and a primal of ``primal_shape`` (its leading
     ``len(tpb)`` extents; channels may follow). ``windows``: up to 16
     increasing window lengths in samples; ``starts``: how many windows of
-    each length to measure, spread over the samples. Needs
-    ``VK_KHR_push_descriptor``. See :class:`OrderStats` and docs/ORDER.md."""
+    each length to measure, spread over the samples. See
+    :class:`OrderStats` and docs/ORDER.md."""
     from .kernel import _lock_of, kernel_for
     with _lock_of(x_encoded, 'x_encoded'):
         dev, shape, w = _check(tpb, x_encoded, primal_shape, windows, starts)

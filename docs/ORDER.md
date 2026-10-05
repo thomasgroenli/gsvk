@@ -198,6 +198,12 @@ The maps take 4 bytes per key, three of them: 12 MB for 1M cells. The key
 space is capped at 2²⁶ keys.
 
 It takes one submission for the change count and one per window start.
+Those submissions copy the basis tables in and the counts out themselves,
+with no `Tensor` transfer: the measurement runs under the device lock, and a
+transfer takes the transfer lock, which comes first (a transfer inside the
+device lock deadlocked against another thread's transfer). Without
+`VK_KHR_push_descriptor` the passes bind descriptor sets, so every device
+measures.
 
 `tests/test_order.py` checks three things:
 - the device equals the reference over strides, random tables, wraps, NaN

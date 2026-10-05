@@ -66,6 +66,7 @@ _MB_T2C_R = _memory_barrier(_AC_TW, _AC_SR)            # copy -> shader read
 _MB_T2C_RW = _memory_barrier(_AC_TW, _AC_SR | _AC_SW)  # fill -> shader read/write
 _MB_C2C = _memory_barrier(_AC_SW, _AC_SR)              # dispatch -> dispatch
 _MB_C2TC = _memory_barrier(_AC_SW, _AC_TW | _AC_SR)    # dispatch -> fill / dispatch
+_MB_TC2T = _memory_barrier(_AC_SW | _AC_TW, int(vk.VK_ACCESS_TRANSFER_READ_BIT))  # -> copy
 _MB_TC2H = _memory_barrier(_AC_SW | _AC_TW, int(vk.VK_ACCESS_HOST_READ_BIT))  # -> host read (UMA)
 _ONE_TIME = int(vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
 _SIMULTANEOUS = int(vk.VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)

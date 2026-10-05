@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import itertools
+import threading
 import unittest
 
 import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test, upload_tpb
+from tests.common import device_under_test, knob_env, upload_tpb
 
 
 def encoded(intervals, rng, nan_every=0):
@@ -135,6 +136,53 @@ class OrderStats(unittest.TestCase):
         for st_ in (s, r):
             self.assertTrue((st_.working_set <= np.minimum(16 ** 3, 64 * st_.distinct)).all())
             self.assertTrue((st_.working_set >= 64).all())
+
+    def test_without_push_descriptors(self):
+        """Without VK_KHR_push_descriptor the passes bind descriptor sets:
+        the same counts as the reference."""
+        extents, orders = (8, 6, 5), (4, 4, 1)
+        iv = row_major_sort(self.rng.integers(0, 8, (700, 3)) % np.array(extents), extents)
+        _, st, tb = self.basis(extents, orders, [1, -1, 1], [1, 3, 1])
+        with knob_env(self.dev, {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
+            self.assertIsNone(gsvk.kernel.kernel_for(self.dev).push_descriptor)
+            self.compare(encoded(iv.astype(np.int32), self.rng, 29), extents, extents, orders,
+                         st, tb, (1, 7, 64, 250, 1000), 3)
+
+    def test_with_concurrent_transfers(self):
+        """order_stats runs under the device lock and makes no Tensor
+        transfer, which takes the transfer lock first: with one, a thread
+        uploading at the same time deadlocked against it."""
+        extents = (16, 16)
+        _, st, tb = self.basis(extents, (4, 4))
+        tpb = upload_tpb(self.dev, [np.ones((16, 4, 1), np.float32)] * 2, st, tb)
+        X = self.dev.tensor(encoded(self.rng.integers(0, 16, (5000, 2)).astype(np.int32),
+                                    self.rng))
+        stop, errors = threading.Event(), []
+
+        def upload():
+            try:
+                while not stop.is_set():
+                    self.dev.tensor(np.ones(4096, np.float32)).numpy()
+            except Exception as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+
+        def measure():
+            try:
+                for _ in range(50):
+                    gsvk.order_stats(tpb, X, extents, (96, 960))
+            except Exception as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+
+        threads = [threading.Thread(target=upload, daemon=True) for _ in range(2)]
+        threads.append(threading.Thread(target=measure, daemon=True))
+        for t in threads:
+            t.start()
+        threads[-1].join(60)
+        stop.set()
+        for t in threads[:-1]:
+            t.join(60)
+        self.assertFalse(any(t.is_alive() for t in threads), 'deadlocked')
+        self.assertEqual(errors, [])
 
     def test_validation(self):
         _, st, tb = self.basis((8,), (4,))

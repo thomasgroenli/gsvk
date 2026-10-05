@@ -54,6 +54,7 @@ from ._pipeline import (
 from ._ring import (
     _COMPUTE,
     _MB_T2C_RW,
+    _MB_TC2T,
     _SIMULTANEOUS,
     _ST_BOTTOM,
     _ST_COMPUTE,
@@ -80,7 +81,7 @@ from ._ring import (
 )
 from ._vk import check, device_command, handle_value, void_ptr
 from .basis import bucket_count
-from .device import Device, Tensor
+from .device import _READBACK_FLAGS, Device, Tensor
 from .errors import InvalidError, UnsupportedError
 
 log = logging.getLogger('gsvk')
@@ -89,6 +90,10 @@ RING_SIZE = 4        # recordings kept per encode-family op (encode, histogram, 
 APPLY_RECORDINGS = 8  # apply recordings kept (key-indexed LRU)
 CONCAT_ENTRIES = 8   # concatenated source sets kept (LRU)
 HIST_SMEM_SAMPLES_PER_WG = 4096   # shared-memory count: samples per workgroup (grid stride)
+# Descriptor sets an order statistics recording binds without push
+# descriptors: one per distinct binding (mark, 2 histograms, 3 dilation
+# ping-pongs), the change count's one less.
+ORDER_SETS = 6
 
 
 class _ApplyPrep:
@@ -209,14 +214,16 @@ class Kernel:
         self.cmd_pool = vk.VkCommandPool()
         check(vk.vkCreateCommandPool(d, cpci.ref, None, self.cmd_pool.ref), 'vkCreateCommandPool')
 
-        # Descriptor pool only for the non-push-descriptor apply path.
+        # Descriptor pool only for the non-push-descriptor apply and order
+        # statistics paths.
         self.desc_pool = vk.VkDescriptorPool()
         if not use_push:
+            sets = APPLY_RECORDINGS + ORDER_SETS
             sizes = (vk.VkDescriptorPoolSize * 2)()
-            sizes[0].type, sizes[0].descriptorCount = _SSBO, APPLY_RECORDINGS * 5 + 4
-            sizes[1].type, sizes[1].descriptorCount = _UBO, APPLY_RECORDINGS
+            sizes[0].type, sizes[0].descriptorCount = _SSBO, APPLY_RECORDINGS * 5 + 4 + ORDER_SETS * 4
+            sizes[1].type, sizes[1].descriptorCount = _UBO, sets
             dpci = vk.VkDescriptorPoolCreateInfo(
-                sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=APPLY_RECORDINGS,
+                sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=sets,
                 poolSizeCount=2, pPoolSizes=sizes)
             check(vk.vkCreateDescriptorPool(d, dpci.ref, None, self.desc_pool.ref),
                   'vkCreateDescriptorPool')
@@ -239,11 +246,18 @@ class Kernel:
         self.encode_slots: dict[str, PipelineSlot] = {}
         if use_push:
             for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',
-                         'indices', 'permute', 'unpermute', 'order_changes', 'order_mark',
-                         'order_dilate', 'order_hist'):
+                         'indices', 'permute', 'unpermute'):
                 self.encode_slots[name] = PipelineSlot(
                     dev, f'kernel_{name}_tuned', _ENCODE_BINDINGS, True, self.pipeline_cache,
                     stats_fns)
+        # Order statistics run inside apply's prepare, so on every device:
+        # push descriptors where available, else descriptor sets (_order_bind).
+        first = None
+        self.order_slots: dict[str, PipelineSlot] = {}
+        for name in ('changes', 'mark', 'dilate', 'hist'):
+            self.order_slots[name] = first = PipelineSlot(
+                dev, f'kernel_order_{name}_tuned', _ENCODE_BINDINGS, use_push,
+                self.pipeline_cache, stats_fns, layout_of=first)
 
         self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 6, i)
                            for i in range(APPLY_RECORDINGS)]
@@ -265,9 +279,14 @@ class Kernel:
         self.hist_rank = _Scratch(dev)       # per-sample rank (rank mode)
         self.hist_partials = _Scratch(dev)   # per-tile sums of the 3-pass scan
         # Order statistics: the marked key map and the stencil image's ping-pong
-        # pair, and their recording slot (made on first use).
+        # pair, the packed tables, the counts and their host-mapped copy, the
+        # recording slot and (no push descriptors) its sets; made on first use.
         self.order_maps = [_Scratch(dev) for _ in range(3)]
+        self.order_tables = _Scratch(dev)
         self._order_slot = None
+        self._order_result = None
+        self._order_readback = None
+        self._order_sets: list = []
 
         # One recording cache per encode-family op: a sort iteration runs 5
         # ops, so a shared ring of 4 would evict on every call.
@@ -887,58 +906,89 @@ class Kernel:
     def order_stats(self, tpb, x_encoded: Tensor, primal_shape, windows, starts):
         """Device side of gsvk.order_stats (validated inputs): ``(pairs,
         changes, distinct, working_set)``, the last two ``(len(starts),
-        len(windows))`` arrays of counts. docs/ORDER.md §5."""
+        len(windows))`` arrays of counts. docs/ORDER.md §5.
+
+        No Device transfer: prepare runs this under the device lock, and a
+        transfer takes ``_xfer_lock``, which comes first. The tables are
+        copied and the counts read back by the recordings themselves."""
         op = 'order_stats'
-        p_changes, p_mark, p_dilate, p_hist = (
-            self._require(f'order_{n}') for n in ('changes', 'mark', 'dilate', 'hist'))
+        o = self.order_slots
+        p_changes, p_mark, p_dilate, p_hist = o['changes'], o['mark'], o['dilate'], o['hist']
         dev = self.dev
         ndim, n = len(tpb), x_encoded.shape[0]
         pext = [int(e) for e in primal_shape[:ndim]]
-        tables = [np.asarray(b.table.numpy(), np.int32) for b in tpb]
+        tables = [b.table for b in tpb]
         tper = [t.shape[0] for t in tables]
         keys = math.prod(tp * pe for tp, pe in zip(tper, pext))
         cells = math.prod(pext)
-        if keys > ORDER_MAX_KEYS:
+        if windows and keys > ORDER_MAX_KEYS:
             raise InvalidError(f'{op}: {keys} cell keys (Π table_period × primal_extent) '
                                f'> {ORDER_MAX_KEYS}')
         levels = len(windows)
-        toff = np.cumsum([0] + [t.size for t in tables])[:-1]
+        toff = np.cumsum([0] + [t.nbytes // 4 for t in tables])[:-1]
+        starts = starts if levels else ()
         meta = np.zeros(ORDER_META_INTS, np.int32)
         meta[0:6] = [n, ndim, 0, levels, keys, cells]
         meta[_OM_BOUNDS][:levels] = windows
         for name, vals in (('pext', pext), ('tper', tper), ('order', [t.shape[1] for t in tables]),
                            ('stride', [b.stride for b in tpb]), ('toff', toff)):
             meta[_OM[name]][:ndim] = vals
-        if self._order_slot is None:
-            self._order_slot = RingSlot(dev, self.cmd_pool, ORDER_META_INTS, 5, 0)
-            self._order_slot.preset(_ENCODE_BINDINGS, 4)
-        slot = self._order_slot
+        slot, view = self._order_state()
         for m in self.order_maps:
-            m.ensure(4 * keys)
+            m.ensure(4 * keys if levels else 4)
+        self.order_tables.ensure(4 * int(toff[-1]) + tables[-1].nbytes)
         key_map = self.order_maps[0].buf
         image = [self.order_maps[1].buf, self.order_maps[2].buf]
-        tab = dev.tensor(np.concatenate([t.ravel() for t in tables]))
-        res = dev.zeros((ORDER_RESULT_INTS,), np.int32)
-        xe, tb, rb = x_encoded.buffer, tab.buffer, res.buffer
+        xe, tb, rb = x_encoded.buffer, self.order_tables.buf, self._order_result[0]
+        region = vk.VkBufferCopy()
+        sets: dict = {}   # bindings -> descriptor set, per recording (no push descriptors)
+
+        def bind(cmd, pll, b0, b2):
+            if self.push_descriptor is not None:
+                self._push5(cmd, slot, pll, b0, tb, b2, tb)
+                return
+            k = (handle_value(b0), handle_value(b2))
+            ds = sets.get(k)
+            if ds is None:
+                ds = sets[k] = self._order_sets[len(sets)]
+                d0, d1, d2, d3, _ = slot.dbi_items
+                d0.buffer, d1.buffer, d2.buffer, d3.buffer = b0, tb, b2, tb
+                for w in slot.writes:
+                    w.dstSet = ds
+                _vkUpdateDescriptorSets(dev.device, 5, slot.writes, 0, None)
+            _vkCmdBindDescriptorSets(cmd, _COMPUTE, pll, 0, 1, ds.ptr, 0, None)
 
         def hist_groups(total: int) -> int:
             return max(1, min(-(-total // (LOCAL_SIZE_X * 16)), 1024))
 
         def submit(record) -> np.ndarray:
             slot.write_meta(meta)
+            sets.clear()
             cmd = slot.cmd
             _begin(cmd, op, 0)
             record(cmd)
-            _end(cmd, op, dev.uma)
+            _barrier(cmd, _ST_COMPUTE | _ST_TRANSFER, _ST_TRANSFER, _MB_TC2T)
+            region.srcOffset, region.dstOffset, region.size = 0, 0, 4 * ORDER_RESULT_INTS
+            _vkCmdCopyBuffer(cmd, rb, self._order_readback[0], 1, region.ref)
+            _end(cmd, op, True)
             slot.submit(op, wait=True)
-            return res.numpy().view(np.uint32).astype(np.int64)
+            if not self._order_readback[3] & vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT:
+                rng = vk.VkMappedMemoryRange(sType=vk.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                             memory=self._order_readback[1], offset=0,
+                                             size=vk.VK_WHOLE_SIZE)
+                check(vk.vkInvalidateMappedMemoryRanges(dev.device, 1, rng.ref),
+                      f'{op}: invalidate')
+            return view.view(np.uint32).astype(np.int64)
 
         def changes(cmd):
+            for t, off in zip(tables, toff):
+                region.srcOffset, region.dstOffset, region.size = 0, 4 * int(off), t.nbytes
+                _vkCmdCopyBuffer(cmd, t.buffer, tb, 1, region.ref)
             _vkCmdFillBuffer(cmd, rb, 0, 4 * ORDER_RESULT_INTS, 0)
             _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
             if n > 1:
                 _vkCmdBindPipeline(cmd, _COMPUTE, p_changes.get())
-                self._push5(cmd, slot, p_changes.pll, xe, tb, rb, tb)
+                bind(cmd, p_changes.pll, xe, rb)
                 _vkCmdDispatch(cmd, self._check_groups(-(-(n - 1) // LOCAL_SIZE_X), op), 1, 1)
 
         def window(cmd, start):
@@ -947,38 +997,61 @@ class Kernel:
             _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
             marked = min(windows[-1], n - start)
             _vkCmdBindPipeline(cmd, _COMPUTE, p_mark.get())
-            self._push5(cmd, slot, p_mark.pll, xe, tb, key_map, tb)
+            bind(cmd, p_mark.pll, xe, key_map)
             _vkCmdDispatch(cmd, self._check_groups(-(-marked // LOCAL_SIZE_X), op), 1, 1)
             _compute_to_compute(cmd)
             _vkCmdBindPipeline(cmd, _COMPUTE, p_hist.get((0, 0)))
-            self._push5(cmd, slot, p_hist.pll, key_map, tb, rb, tb)
+            bind(cmd, p_hist.pll, key_map, rb)
             _vkCmdDispatch(cmd, hist_groups(keys), 1, 1)
             src = key_map
             for d in range(ndim):
                 dst = image[d % 2]
                 _vkCmdBindPipeline(cmd, _COMPUTE, p_dilate.get((d,)))
-                self._push5(cmd, slot, p_dilate.pll, src, tb, dst, tb)
+                bind(cmd, p_dilate.pll, src, dst)
                 _vkCmdDispatch(cmd, min(-(-keys // LOCAL_SIZE_X), 65535), 1, 1)
                 _compute_to_compute(cmd)
                 src = dst
             _vkCmdBindPipeline(cmd, _COMPUTE, p_hist.get((1, 1)))
-            self._push5(cmd, slot, p_hist.pll, src, tb, rb, tb)
+            bind(cmd, p_hist.pll, src, rb)
             _vkCmdDispatch(cmd, hist_groups(cells), 1, 1)
 
-        try:
-            counts = submit(changes)
-            pairs, n_changes = int(counts[0]), int(counts[1])
-            distinct = np.zeros((len(starts), levels), np.int64)
-            working_set = np.zeros((len(starts), levels), np.int64)
-            for i, start in enumerate(starts):
-                meta[2] = start
-                c = submit(lambda cmd, start=start: window(cmd, start))
-                distinct[i] = np.cumsum(c[2:2 + levels])
-                working_set[i] = np.cumsum(c[2 + ORDER_MAX_LEVELS:2 + ORDER_MAX_LEVELS + levels])
-        finally:
-            tab.free()
-            res.free()
+        counts = submit(changes)
+        pairs, n_changes = int(counts[0]), int(counts[1])
+        distinct = np.zeros((len(starts), levels), np.int64)
+        working_set = np.zeros((len(starts), levels), np.int64)
+        for i, start in enumerate(starts):
+            meta[2] = start
+            c = submit(lambda cmd, start=start: window(cmd, start))
+            distinct[i] = np.cumsum(c[2:2 + levels])
+            working_set[i] = np.cumsum(c[2 + ORDER_MAX_LEVELS:2 + ORDER_MAX_LEVELS + levels])
         return pairs, n_changes, distinct, working_set
+
+    def _order_state(self):
+        """The order statistics recording slot and the host view of its
+        counts' readback buffer; made on first use with the counts' buffer,
+        and the descriptor sets when there are no push descriptors."""
+        if self._order_slot is None:
+            dev = self.dev
+            slot = RingSlot(dev, self.cmd_pool, ORDER_META_INTS, 5, 0)
+            slot.preset(_ENCODE_BINDINGS, 4)
+            nbytes = 4 * ORDER_RESULT_INTS
+            self._order_result = dev.create_device_local(
+                nbytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+            self._order_readback = dev.create_host_visible(
+                nbytes, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, *_READBACK_FLAGS)
+            if self.push_descriptor is None:
+                dsai = vk.VkDescriptorSetAllocateInfo(
+                    sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    descriptorPool=self.desc_pool, descriptorSetCount=1,
+                    pSetLayouts=self.order_slots['changes'].dsl.ptr)
+                for _ in range(ORDER_SETS):
+                    ds = vk.VkDescriptorSet()
+                    check(vk.vkAllocateDescriptorSets(dev.device, dsai.ref, ds.ref),
+                          'vkAllocateDescriptorSets')
+                    self._order_sets.append(ds)
+            self._order_slot = slot
+        return self._order_slot, self._order_readback[2][:4 * ORDER_RESULT_INTS].view(np.int32)
 
     def permute(self, src: Tensor, dst: Tensor, sample_indices: Tensor, lanes: int,
                 inverse: bool) -> None:
@@ -1040,11 +1113,18 @@ class Kernel:
         for c in self._concat.values():
             self.dev.destroy_buffer(c.buf, c.mem)
         self._concat.clear()
-        for sc in (self.hist_cursors, self.hist_rank, self.hist_partials, *self.order_maps):
+        for sc in (self.hist_cursors, self.hist_rank, self.hist_partials, *self.order_maps,
+                   self.order_tables):
             sc.destroy()
+        if self._order_slot is not None:
+            self._order_slot.destroy()
+            self.dev.destroy_buffer(*self._order_result)
+            self.dev.destroy_buffer(*self._order_readback[:2])
         self.adj_slot.destroy()     # shares fwd_slot's layouts: destroy it first
         self.fwd_slot.destroy()
         for p in self.encode_slots.values():
+            p.destroy()
+        for p in reversed(self.order_slots.values()):   # the first owns the layouts
             p.destroy()
         _save_pipeline_cache(self.dev, self.pipeline_cache)
         if self.pipeline_cache:
