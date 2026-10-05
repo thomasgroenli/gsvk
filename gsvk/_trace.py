@@ -40,13 +40,49 @@ from .errors import InvalidError
 
 # Tape opcodes: kernel_fit_tape.glsl.
 OP_LDE, OP_LDS, OP_LDP, OP_LDK, OP_LIT, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_ABS, OP_LDX, \
-    OP_STS, OP_STG, OP_LDA, OP_STQ = range(1, 16)
+    OP_STS, OP_STG, OP_LDA, OP_STQ, OP_ACC, OP_MAD = range(1, 18)
+TAP_U, TAP_G = 64, 192   # tap-phase operands: U[0, 64), G[x - 64], then the tap's weights
 MAX_TAPE, MAX_LIT, MAX_REG = 512, 32, 256
 MAX_JAC = 128           # nonzero dr_m/dE_e a jacobian tape may store (registers)
 _LEAVES = {'lde': OP_LDE, 'lds': OP_LDS, 'ldp': OP_LDP, 'ldk': OP_LDK, 'lit': OP_LIT,
            'ldx': OP_LDX, 'lda': OP_LDA}
 _BINARY = {'add': OP_ADD, 'sub': OP_SUB, 'mul': OP_MUL}
 _UNARY = {'neg': OP_NEG, 'abs': OP_ABS}
+
+
+def encode(instrs) -> list[int]:
+    """Tape words: op (6 bits) | dst (8) | a (10) | b (8, always a register),
+    as signed 32-bit ints for the spec constants."""
+    words = []
+    for op, d, a, b in instrs:
+        if a >= 1024 or b >= 256 or d >= 256:
+            raise InvalidError(f'fit program: operand index {max(a, b, d)} out of range')
+        w = op | (d << 6) | (a << 14) | (b << 24)
+        words.append(w - (1 << 32) if w >= 1 << 31 else w)
+    return words
+
+
+def tap_phase(tape: 'Tape', kind: str, jet, n_ops: int) -> list:
+    """The per-tap phase of an adjoint tape (kernel_fit_tape.glsl): per tap,
+    ``linear`` adds G[e] w_op(e) to e's channel, ``abs`` the same with |w|,
+    ``square`` each jacobian group's (sum J[nz] w_op(e))^2 to the group's
+    channel."""
+    G = lambda i: TAP_U + i
+    W = lambda j: TAP_G + j
+    if kind == 'linear':
+        return [(OP_ACC, ch, G(e), W(op)) for e, (op, ch) in enumerate(jet)]
+    if kind == 'abs':
+        return [(OP_ABS, j, W(j), 0) for j in range(n_ops)] \
+            + [(OP_ACC, ch, G(e), op) for e, (op, ch) in enumerate(jet)]
+    ins, first = [], True
+    for o in tape.outs:
+        if o[0] == 'stj':
+            ins.append((OP_MUL if first else OP_MAD, 0, G(o[1]), W(jet[o[3]][0])))
+            first = False
+        elif o[0] == 'stq':
+            ins.append((OP_ACC, o[1], 0, 0))
+            first = True
+    return ins
 
 
 def _f32(v: float) -> float:
@@ -622,12 +658,8 @@ class Tape:
         if n_reg > MAX_REG:
             raise InvalidError(f'fit program: the {name} tape needs {n_reg} registers, '
                                f'more than {MAX_REG}')
-        for op, d, a, b in instrs:
-            if a >= 1024 or b >= 1024:
-                raise InvalidError(f'fit program: operand index {max(a, b)} out of range')
         self.instrs = instrs
-        self.words = [op | (d << 4) | (a << 12) | (b << 22) for op, d, a, b in instrs]
-        self.words = [w - (1 << 32) if w >= 1 << 31 else w for w in self.words]
+        self.words = encode(instrs)
         self.literals = [b for b, _ in sorted(lits.items(), key=lambda kv: kv[1])]
         self.n_reg = max(n_reg, 1)
 

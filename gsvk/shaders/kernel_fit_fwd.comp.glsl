@@ -106,7 +106,7 @@ void main() {
         [[unroll]] for (int t = 0; t < FIT_MAX_TAPE; t++) {
             if (t >= FIT_TAPE_LEN) break;
             int w = tw[t];
-            int op = w & 15, dst = (w >> 4) & 255, a = (w >> 12) & 1023, b = (w >> 22) & 1023;
+            int op = w & 63, dst = (w >> 6) & 255, a = (w >> 14) & 1023, b = (w >> 24) & 255;
             if (op == FIT_OP_STS) { saved[row + uint(a)] = T[b]; continue; }
             float r = 0.0;
             if      (op == FIT_OP_LDE) r = acc[k][a];

@@ -114,6 +114,7 @@ _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
 
 FIT_MAX_NDIM, FIT_MAX_OPS, FIT_MAX_VAR, FIT_MAX_JET, FIT_MAX_CH, FIT_MAX_ORDER0 = 8, 16, 4, 64, 16, 16
 FIT_MAX_TAPE, FIT_MAX_LIT = 512, 32
+FIT_MAX_TAP = 256          # the adjoint's per-tap words
 # Fit DSL: x, primal (forward) / output (adjoint), saved state, coefs, table
 # (SSBO), apply meta (UBO), payload, constants (SSBO), fit meta (UBO), aux
 # (SSBO: the tangent forward's saved state, the hvp adjoint's J v).
@@ -137,14 +138,15 @@ FIT_UPDATE_LOCAL_SIZE = 256
 # CLUSTER_ADD and SG_FULL), then the fit's own ids.
 _FIT_OWN_SPEC = (
     ('fit_nops', 64), ('fit_jet', 65), ('fit_nsave', 66), ('fit_npay', 67),
-    ('fit_tape_len', 68), ('fit_nreg', 69), ('fit_mode', 70), ('fit_order0', 71),
+    ('fit_tape_len', 68), ('fit_nreg', 69), ('fit_needx', 70), ('fit_order0', 71),
     ('fit_nvar', 72),
     *((f'fit_opvar_{i}', 73 + i) for i in range(8)),
     *((f'fit_vdeg_{i}', 81 + i) for i in range(4)),
     *((f'fit_jetw_{i}', 85 + i) for i in range(16)),
     *((f'fit_lit_{i}', 101 + i) for i in range(FIT_MAX_LIT)),
-    ('fit_naux', 133), ('fit_ng', 134), ('fit_out0', 135), ('fit_merge', 136),
+    ('fit_naux', 133), ('fit_ng', 134), ('fit_tap_len', 135), ('fit_merge', 136),
     *((f'fit_tape_{i}', 256 + i) for i in range(FIT_MAX_TAPE)),
+    *((f'fit_tap_{i}', 768 + i) for i in range(FIT_MAX_TAP)),
 )
 FIT_SPEC = ADJ_SPEC + _FIT_OWN_SPEC
 FIT_SPEC_FIELDS = tuple(f for f, _ in FIT_SPEC)

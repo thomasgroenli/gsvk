@@ -5,16 +5,12 @@
  * trees for one- and two-cell subgroups, one atomic per run of equal cells
  * (GRP_RUNS), per-lane atomics otherwise.
  *
- *   FIT_MODE 0 (gradient): G = J_R^T R, so out += the gradient of 1/2 |R|^2;
- *     with the hvp tape, G = J_R^T y for the tangent forward's y = J_R v
- *     (aux binding), so out += J^T J v.
- *   FIT_MODE 2 (diagonal): the jacobian tape stores the nonzero J_me in
- *     groups of one residual and channel; per combo each group's
- *     (sum J_me w_e)^2 goes to its channel: out += diag(J^T J).
- *   FIT_MODE 1 (scaling):  the scaling tape turns |dR/dE| and X[e] (the jet
- *     entry's absolute row sum, prod_d sum_idx |f_{d,v}(idx)|) into G, and
- *     the scatter takes |w|: out += the absolute row sums of the term's
- *     Gauss-Newton matrix, the D of the fit's Jacobi step.
+ * The tape's per-tap phase (kernel_fit_tape.glsl) turns G and the tap's
+ * weights into its scatter values: sum_e G[e] w_op(e) per channel for the
+ * gradient and hvp, the same with |w| for the scaling, the jacobian groups'
+ * (sum J_me w_e)^2 for the diagonal. The kernel knows none of them.
+ * FIT_NEEDX: the per-sample phase reads X[e] (the jet entry's absolute row
+ * sum, prod_d sum_idx |f_{d,v}(idx)|), as the scaling tape does.
  *
  * Builds as the apply adjoint's: -DUSE_ATOMIC_FLOAT (_af), -DNO_SUBGROUP
  * (_nosg), -DSG_GROUP (_grp). */
@@ -50,6 +46,7 @@ void main() {
 #endif
     int tw[FIT_MAX_TAPE] = FIT_TAPE_WORDS;
     int lw[FIT_MAX_LIT]  = FIT_LIT_WORDS;
+    int pw[FIT_MAX_TAP]  = FIT_TAP_WORDS;
     fit_stage_coefs(tid);
 
   for (uint chunk_base = gl_WorkGroupID.x * chunk_size;
@@ -85,7 +82,7 @@ void main() {
         [[unroll]] for (int e = 0; e < FIT_NG; e++) G[k][e] = 0.0;
         if (!valid[k]) continue;
         float X[FIT_JET];
-        if (FIT_MODE == 1) {
+        if (FIT_NEEDX != 0) {
             /* X[e] = prod_d sum_idx |f_{d, opvar(op(e), d)}(idx)|: the absolute
              * row sum of jet entry e's weights, exact for a tensor product. */
             float S[NACT][FIT_MAX_VAR];
@@ -110,7 +107,7 @@ void main() {
         [[unroll]] for (int t = 0; t < FIT_MAX_TAPE; t++) {
             if (t >= FIT_TAPE_LEN) break;
             int w = tw[t];
-            int op = w & 15, dst = (w >> 4) & 255, a = (w >> 12) & 1023, b = (w >> 22) & 1023;
+            int op = w & 63, dst = (w >> 6) & 255, a = (w >> 14) & 1023, b = (w >> 24) & 255;
             if (op == FIT_OP_STG) { G[k][a] = T[b]; continue; }
             if (op == FIT_OP_STQ) continue;
             float r = 0.0;
@@ -155,25 +152,30 @@ void main() {
                 prim[k] = p0c[k][i0] + ((NACT > 1) ? pp[min(1, NACT - 1)][k] : 0);
                 [[unroll]] for (int c = 0; c < DV_N; c++) dvw[k][c] = 0.0;
                 float wop[FIT_NOPS];
-                [[unroll]] for (int j = 0; j < FIT_NOPS; j++) {
+                [[unroll]] for (int j = 0; j < FIT_NOPS; j++)
                     wop[j] = w0c[k][fit_opvar(j, 0)][i0] * ((NACT > 1) ? wp[j][min(1, NACT - 1)][k] : 1.0);
-                    if (FIT_MODE == 1) wop[j] = abs(wop[j]);
-                }
-                if (FIT_MODE == 2) {
-                    /* The jacobian's groups, from its output instructions:
-                     * STG adds J[a] w_e (e in dst), STQ squares into channel a. */
-                    float s = 0.0;
-                    [[unroll]] for (int i = 0; i < FIT_MAX_TAPE; i++) {
-                        int t = FIT_OUT0 + i;
-                        if (t >= FIT_TAPE_LEN) break;
-                        int w = tw[t];
-                        int op = w & 15, e = (w >> 4) & 255, a = (w >> 12) & 1023;
-                        if (op == FIT_OP_STG) s += G[k][a] * wop[fit_jop(e)];
-                        else { dvw[k][a] += s * s; s = 0.0; }
-                    }
-                } else {
-                    [[unroll]] for (int e = 0; e < FIT_JET; e++)
-                        dvw[k][fit_jch(e)] += G[k][e] * wop[fit_jop(e)];
+                /* The per-tap phase: this tap's scatter values. */
+                float U[FIT_TAP_U];
+                [[unroll]] for (int t = 0; t < FIT_MAX_TAP; t++) {
+                    if (t >= FIT_TAP_LEN) break;
+                    int w = pw[t];
+                    int op = w & 63, dst = (w >> 6) & 255, a = (w >> 14) & 1023, b = (w >> 24) & 255;
+                    float ra = (a < FIT_TAP_U) ? U[min(a, FIT_TAP_U - 1)]
+                             : (a < FIT_TAP_G) ? G[k][clamp(a - FIT_TAP_U, 0, FIT_NG - 1)]
+                             : wop[clamp(a - FIT_TAP_G, 0, FIT_NOPS - 1)];
+                    float rb = (b < FIT_TAP_U) ? U[min(b, FIT_TAP_U - 1)]
+                             : (b < FIT_TAP_G) ? G[k][clamp(b - FIT_TAP_U, 0, FIT_NG - 1)]
+                             : wop[clamp(b - FIT_TAP_G, 0, FIT_NOPS - 1)];
+                    if (op == FIT_OP_ACC) { dvw[k][min(dst, DV_N - 1)] += ra * rb; continue; }
+                    float r = 0.0;
+                    if      (op == FIT_OP_MAD) r = U[min(dst, FIT_TAP_U - 1)] + ra * rb;
+                    else if (op == FIT_OP_LIT) r = intBitsToFloat(lw[a]);
+                    else if (op == FIT_OP_ADD) r = ra + rb;
+                    else if (op == FIT_OP_SUB) r = ra - rb;
+                    else if (op == FIT_OP_MUL) r = ra * rb;
+                    else if (op == FIT_OP_NEG) r = -ra;
+                    else if (op == FIT_OP_ABS) r = abs(ra);
+                    U[min(dst, FIT_TAP_U - 1)] = r;
                 }
             }
             /* No `continue` for invalid lanes: the scatter may run subgroup ops

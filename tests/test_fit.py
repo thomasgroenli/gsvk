@@ -679,7 +679,7 @@ class FitAbi(unittest.TestCase):
         self.assertEqual(r['local_size'], A.FIT_LOSS_WG)
 
     def test_opcodes(self):
-        """The tracer's opcodes are kernel_fit_tape.glsl's, and fit in 4 bits."""
+        """The tracer's opcodes are kernel_fit_tape.glsl's, and fit in 6 bits."""
         import re
         from importlib.resources import files
         from gsvk import _trace
@@ -687,7 +687,7 @@ class FitAbi(unittest.TestCase):
         glsl = {m[1]: int(m[2]) for m in re.finditer(r'const int FIT_OP_(\w+) = (\d+);', text)}
         host = {n[3:]: getattr(_trace, n) for n in dir(_trace) if n.startswith('OP_')}
         self.assertEqual(glsl, host)
-        self.assertLess(max(host.values()), 16)
+        self.assertLess(max(host.values()), 64)
 
     def test_pack_fit_tables(self):
         """The decode below is the shader's fit_opvar / fit_vdeg / fit_nvar / fit_jop / fit_jch."""

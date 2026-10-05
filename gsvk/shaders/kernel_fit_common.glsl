@@ -12,17 +12,18 @@
  * The jet is the (op, channel) pairs the term's program reads: the forward
  * accumulates E[e] = (A_op(e) c_ch(e))(x) for e < FIT_JET, then runs the
  * program tape, which stores the per-sample saved state. The adjoint runs
- * the backward tape on the saved state (G = J_R^T R, or the absolute-weight
- * scaling in FIT_MODE 1) and scatters sum_e G[e] w_op(e) per channel.
+ * the backward tape on the saved state (G = J_R^T R), then per tap the
+ * tape's per-tap phase (kernel_fit_tape.glsl), which turns G and the tap's
+ * weights into the values scattered per channel: sum_e G[e] w_op(e).
  *
  * The Gauss-Newton product J^T J v runs the same two kernels with other
  * tapes: the forward walks v and its tangent tape writes y = J_R v from v's
  * jet and the saved state (read from the aux binding); the adjoint's hvp
  * tape reads y from the aux binding in place of the residuals. The
- * Gauss-Newton diagonal (FIT_MODE 2) runs the adjoint with the jacobian
- * tape, which stores each sample's nonzero dr_m/dE_e grouped by (residual,
- * channel); per combo, a group's sum of J w_e squared is that residual's
- * (dr_m/dc_i)^2.
+ * Gauss-Newton diagonal runs the adjoint with the jacobian tape, which
+ * stores each sample's nonzero dr_m/dE_e grouped by (residual, channel); its
+ * per-tap phase adds each group's (sum J w_e)^2, that residual's
+ * (dr_m/dc_i)^2. The scaling's per-tap phase scatters with |w|.
  *
  * Everything structural is a spec constant, so the tape and the tables fold
  * at pipeline creation: the per-sample program compiles to straight-line
@@ -35,6 +36,8 @@ const int FIT_MAX_VAR  = 4;
 const int FIT_MAX_JET  = 64;
 const int FIT_MAX_TAPE = 512;
 const int FIT_MAX_LIT  = 32;
+const int FIT_MAX_TAP  = 256;  /* the adjoint's per-tap words */
+const int FIT_TAP_U = 64, FIT_TAP_G = 192;   /* tap-phase operand spaces */
 
 layout(constant_id = 64) const int FIT_NOPS     = 1;
 layout(constant_id = 65) const int FIT_JET      = 1;
@@ -42,8 +45,7 @@ layout(constant_id = 66) const int FIT_NSAVE    = 1;   /* saved row width */
 layout(constant_id = 67) const int FIT_NPAY     = 1;   /* payload row width (>= 1) */
 layout(constant_id = 68) const int FIT_TAPE_LEN = 0;
 layout(constant_id = 69) const int FIT_NREG     = 1;   /* tape register file */
-layout(constant_id = 70) const int FIT_MODE     = 0;   /* adjoint: 0 gradient or hvp,
-                                                          1 scaling, 2 diagonal */
+layout(constant_id = 70) const int FIT_NEEDX    = 0;   /* adjoint: the tape reads X (LDX) */
 layout(constant_id = 71) const int FIT_ORDER0   = 1;   /* order of shader dim 0 */
 /* nvar(d) - 1 in 2 bits per dim. */
 layout(constant_id = 72) const int FIT_NVAR     = 0;
@@ -83,11 +85,12 @@ layout(constant_id = 100) const int FIT_JETW_15 = 0;
 layout(constant_id = 133) const int FIT_NAUX = 1;
 /* The adjoint's per-sample G width: FIT_JET, or the jacobian's nonzeros. */
 layout(constant_id = 134) const int FIT_NG = 1;
-/* The tape's first output instruction (the diagonal walks the jacobian's groups). */
-layout(constant_id = 135) const int FIT_OUT0 = 0;
+/* The adjoint's per-tap words (kernel_fit_tape.glsl). */
+layout(constant_id = 135) const int FIT_TAP_LEN = 0;
 /* Per shader dim, bit d: two taps of one sample can address the same
  * coefficient (an extent below the order, or a table row with entries equal
- * mod the extent). The diagonal then merges them (fit_wm). */
+ * mod the extent). A tap phase that is nonlinear in the weights (the
+ * diagonal's) needs them merged (fit_wm). */
 layout(constant_id = 136) const int FIT_MERGE = 0;
 #include "kernel_fit_tape.glsl"
 
@@ -155,12 +158,12 @@ float fit_w(int d, int v, int idx, float frac, int crow) {
 /* Primal offset of dim d at slot idx: dim_factor's addressing. */
 int fit_addr(int d, int idx, int ix);
 
-/* fit_w, except in the diagonal with FIT_MERGE bit d: taps that address the
+/* fit_w, except with FIT_MERGE bit d: taps that address the
  * same coefficient merge into the first of them, which carries their summed
  * weight (the others 0), so the walk meets each coefficient once with its
  * whole weight before the square. */
 float fit_wm(int d, int v, int idx, float frac, int crow, int ix) {
-    if (FIT_MODE != 2 || ((FIT_MERGE >> d) & 1) == 0) return fit_w(d, v, idx, frac, crow);
+    if (((FIT_MERGE >> d) & 1) == 0) return fit_w(d, v, idx, frac, crow);
     int at = fit_addr(d, idx, ix);
     float s = 0.0;
     for (int j = 0; j < meta.dim[d].order; j++) {

@@ -55,6 +55,7 @@ from ._abi import (
     FIT_MAX_NDIM,
     FIT_MAX_OPS,
     FIT_MAX_ORDER0,
+    FIT_MAX_TAP,
     FIT_MAX_TAPE,
     FIT_MAX_VAR,
     FIT_META_INTS,
@@ -87,6 +88,7 @@ from ._ring import (
     _vkCmdDispatch,
     _vkCmdFillBuffer,
 )
+from . import _trace
 from ._trace import Trace
 from .device import Tensor
 from .encoded import ENCODED
@@ -290,23 +292,31 @@ class _Plan:
                     **pack_fit_tables(opvar, vdeg, jet))
         base['sg_full'] = knobs.full_subgroups(wg_a, k.subgroup_size, cluster_add, fk.group_reduce)
 
-        def spec(tape_name, mode, wg, tk, runs=0, **fields):
+        def spec(tape_name, tap, wg, tk, runs=0, **fields):
+            # tap: the adjoint's per-tap phase (_trace.tap_phase), None in a forward.
             tp = tr.tape(tape_name)
-            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_mode=mode, fit_naux=1,
-                     fit_ng=tr.J, fit_out0=0, fit_merge=0, fit_tape_len=len(tp.words),
-                     fit_nreg=tp.n_reg)
+            tap = [] if tap is None else _trace.encode(_trace.tap_phase(tp, tap, jet, len(ops)))
+            if len(tap) > FIT_MAX_TAP:
+                raise InvalidError(f'fit program: the {tape_name} tape\'s per-tap phase has '
+                                   f'{len(tap)} instructions, more than {FIT_MAX_TAP}')
+            needx = int(any(i[0] == _trace.OP_LDX for i in tp.instrs))
+            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_needx=needx, fit_naux=1,
+                     fit_ng=tr.J, fit_tap_len=len(tap), fit_merge=0,
+                     fit_tape_len=len(tp.words), fit_nreg=tp.n_reg)
             v.update(fields)
             for i in range(FIT_MAX_LIT):
                 v[f'fit_lit_{i}'] = tp.literals[i] if i < len(tp.literals) else 0
             for i in range(FIT_MAX_TAPE):
                 v[f'fit_tape_{i}'] = tp.words[i] if i < len(tp.words) else 0
+            for i in range(FIT_MAX_TAP):
+                v[f'fit_tap_{i}'] = tap[i] if i < len(tap) else 0
             return tuple(v[f] for f in FIT_SPEC_FIELDS)
 
         self.variant = dict(base, tile_k_fwd=tk_f, tile_k_adj=tk_a, wg_fwd=wg_f, wg_adj=wg_a,
                             runs=runs)
-        self.pipe_fwd = fk.fwd.get(spec('forward', 0, wg_f, tk_f))
-        self.pipe_adj = (fk.adj.get(spec('backward', 0, wg_a, tk_a, runs)),
-                         fk.adj.get(spec('scaling', 1, wg_a, tk_a, runs)))
+        self.pipe_fwd = fk.fwd.get(spec('forward', None, wg_f, tk_f))
+        self.pipe_adj = (fk.adj.get(spec('backward', 'linear', wg_a, tk_a, runs)),
+                         fk.adj.get(spec('scaling', 'abs', wg_a, tk_a, runs)))
         # hvp's and the diagonal's pipelines, and J v's buffer: on first use.
         self._spec, self._hvp_args = spec, (wg_f, tk_f, wg_a, tk_a, runs)
         self.pipe_tan, self.jv = None, None
@@ -359,9 +369,9 @@ class _Plan:
             self.jv = fit.dev.zeros((max(self.n, 1), tr.M))
             self.tensors.append(self.jv)
         if len(self.pipe_adj) == 2:
-            self.pipe_adj += (fit.fk.adj.get(self._spec('hvp', 0, wg_a, tk_a, runs,
+            self.pipe_adj += (fit.fk.adj.get(self._spec('hvp', 'linear', wg_a, tk_a, runs,
                                                         fit_naux=tr.M)),)
-        self.pipe_tan = fit.fk.fwd.get(self._spec('tangent', 0, wg_f, tk_f, fit_nsave=tr.M,
+        self.pipe_tan = fit.fk.fwd.get(self._spec('tangent', None, wg_f, tk_f, fit_nsave=tr.M,
                                                   fit_naux=tr.n_saved))
 
     def diag_ready(self, fit: 'Fit') -> None:
@@ -384,12 +394,12 @@ class _Plan:
         pipe = self._diag_pipes.get(mask)
         if pipe is None:
             tr, (_, _, wg_a, tk_a, _) = self.trace, self._hvp_args
-            tp = tr.tape('jacobian')
+            tr.tape('jacobian')                              # sets jac_entries
             nnz = len(tr.jac_entries)
             # G[TILE_K][nonzeros] per lane: K 1 past 32 of them.
             tk = 1 if nnz > 32 and knobs._tile_k_env() is None else tk_a
             pipe = self._diag_pipes[mask] = fit.fk.adj.get(self._spec(
-                'jacobian', 2, wg_a, tk, self._runs(tk), fit_ng=max(nnz, 1), fit_out0=tp.out0,
+                'jacobian', 'square', wg_a, tk, self._runs(tk), fit_ng=max(nnz, 1),
                 fit_merge=mask))
             self.groups_diag = self._gx(wg_a, tk, True)
         self.pipe_diag = pipe

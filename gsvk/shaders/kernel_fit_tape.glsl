@@ -1,10 +1,18 @@
 /* gsvk fit: the program tape as spec constants (included by
  * kernel_fit_common.glsl). Regular by construction: FIT_LIT_i at id 101 + i
  * (float bits), FIT_TAPE_i at id 256 + i. gsvk/_trace.py encodes the words;
- * each instruction is op (bits 0-3) | dst (4-11) | a (12-21) | b (22-31).
+ * each instruction is op (bits 0-5) | dst (6-13) | a (14-23) | b (24-31);
+ * b is always a register.
  * The kernels copy the words into a local array and walk it in an unrolled
  * loop: after specialization every index is constant, so the walk folds to
- * straight-line code over registers (TUNING §9). */
+ * straight-line code over registers (TUNING §9).
+ *
+ * An adjoint also has a per-tap phase, FIT_TAP_i at id 768 + i: after the
+ * per-sample tape has left G, these words run once per tap and give the
+ * tap's per-channel scatter values. Their operands a and b name tap
+ * registers U[0, 64), then G[x - 64] (x < 192), then the tap's weight in op
+ * x - 192: the constant indices fold to the same code a hand-written
+ * scatter step would have. */
 
 const int FIT_OP_LDE = 1;   /* T[dst] = jet entry a (forward) */
 const int FIT_OP_LDS = 2;   /* T[dst] = saved[a] (adjoint) */
@@ -22,6 +30,8 @@ const int FIT_OP_STG = 13;  /* G[a] = T[b] (adjoint); in the jacobian tape dst i
 const int FIT_OP_LDA = 14;  /* T[dst] = aux[a]: the saved state (tangent forward) or J v
                                (hvp adjoint) */
 const int FIT_OP_STQ = 15;  /* the end of a jacobian group, channel a (diagonal) */
+const int FIT_OP_ACC = 16;  /* dvw[dst] += a * b: the tap's scatter value, channel dst (tap phase) */
+const int FIT_OP_MAD = 17;  /* U[dst] += a * b (tap phase) */
 
 layout(constant_id = 101) const int FIT_LIT_0 = 0;
 layout(constant_id = 102) const int FIT_LIT_1 = 0;
@@ -568,5 +578,263 @@ layout(constant_id = 765) const int FIT_TAPE_509 = 0;
 layout(constant_id = 766) const int FIT_TAPE_510 = 0;
 layout(constant_id = 767) const int FIT_TAPE_511 = 0;
 
+layout(constant_id = 768) const int FIT_TAP_0 = 0;
+layout(constant_id = 769) const int FIT_TAP_1 = 0;
+layout(constant_id = 770) const int FIT_TAP_2 = 0;
+layout(constant_id = 771) const int FIT_TAP_3 = 0;
+layout(constant_id = 772) const int FIT_TAP_4 = 0;
+layout(constant_id = 773) const int FIT_TAP_5 = 0;
+layout(constant_id = 774) const int FIT_TAP_6 = 0;
+layout(constant_id = 775) const int FIT_TAP_7 = 0;
+layout(constant_id = 776) const int FIT_TAP_8 = 0;
+layout(constant_id = 777) const int FIT_TAP_9 = 0;
+layout(constant_id = 778) const int FIT_TAP_10 = 0;
+layout(constant_id = 779) const int FIT_TAP_11 = 0;
+layout(constant_id = 780) const int FIT_TAP_12 = 0;
+layout(constant_id = 781) const int FIT_TAP_13 = 0;
+layout(constant_id = 782) const int FIT_TAP_14 = 0;
+layout(constant_id = 783) const int FIT_TAP_15 = 0;
+layout(constant_id = 784) const int FIT_TAP_16 = 0;
+layout(constant_id = 785) const int FIT_TAP_17 = 0;
+layout(constant_id = 786) const int FIT_TAP_18 = 0;
+layout(constant_id = 787) const int FIT_TAP_19 = 0;
+layout(constant_id = 788) const int FIT_TAP_20 = 0;
+layout(constant_id = 789) const int FIT_TAP_21 = 0;
+layout(constant_id = 790) const int FIT_TAP_22 = 0;
+layout(constant_id = 791) const int FIT_TAP_23 = 0;
+layout(constant_id = 792) const int FIT_TAP_24 = 0;
+layout(constant_id = 793) const int FIT_TAP_25 = 0;
+layout(constant_id = 794) const int FIT_TAP_26 = 0;
+layout(constant_id = 795) const int FIT_TAP_27 = 0;
+layout(constant_id = 796) const int FIT_TAP_28 = 0;
+layout(constant_id = 797) const int FIT_TAP_29 = 0;
+layout(constant_id = 798) const int FIT_TAP_30 = 0;
+layout(constant_id = 799) const int FIT_TAP_31 = 0;
+layout(constant_id = 800) const int FIT_TAP_32 = 0;
+layout(constant_id = 801) const int FIT_TAP_33 = 0;
+layout(constant_id = 802) const int FIT_TAP_34 = 0;
+layout(constant_id = 803) const int FIT_TAP_35 = 0;
+layout(constant_id = 804) const int FIT_TAP_36 = 0;
+layout(constant_id = 805) const int FIT_TAP_37 = 0;
+layout(constant_id = 806) const int FIT_TAP_38 = 0;
+layout(constant_id = 807) const int FIT_TAP_39 = 0;
+layout(constant_id = 808) const int FIT_TAP_40 = 0;
+layout(constant_id = 809) const int FIT_TAP_41 = 0;
+layout(constant_id = 810) const int FIT_TAP_42 = 0;
+layout(constant_id = 811) const int FIT_TAP_43 = 0;
+layout(constant_id = 812) const int FIT_TAP_44 = 0;
+layout(constant_id = 813) const int FIT_TAP_45 = 0;
+layout(constant_id = 814) const int FIT_TAP_46 = 0;
+layout(constant_id = 815) const int FIT_TAP_47 = 0;
+layout(constant_id = 816) const int FIT_TAP_48 = 0;
+layout(constant_id = 817) const int FIT_TAP_49 = 0;
+layout(constant_id = 818) const int FIT_TAP_50 = 0;
+layout(constant_id = 819) const int FIT_TAP_51 = 0;
+layout(constant_id = 820) const int FIT_TAP_52 = 0;
+layout(constant_id = 821) const int FIT_TAP_53 = 0;
+layout(constant_id = 822) const int FIT_TAP_54 = 0;
+layout(constant_id = 823) const int FIT_TAP_55 = 0;
+layout(constant_id = 824) const int FIT_TAP_56 = 0;
+layout(constant_id = 825) const int FIT_TAP_57 = 0;
+layout(constant_id = 826) const int FIT_TAP_58 = 0;
+layout(constant_id = 827) const int FIT_TAP_59 = 0;
+layout(constant_id = 828) const int FIT_TAP_60 = 0;
+layout(constant_id = 829) const int FIT_TAP_61 = 0;
+layout(constant_id = 830) const int FIT_TAP_62 = 0;
+layout(constant_id = 831) const int FIT_TAP_63 = 0;
+layout(constant_id = 832) const int FIT_TAP_64 = 0;
+layout(constant_id = 833) const int FIT_TAP_65 = 0;
+layout(constant_id = 834) const int FIT_TAP_66 = 0;
+layout(constant_id = 835) const int FIT_TAP_67 = 0;
+layout(constant_id = 836) const int FIT_TAP_68 = 0;
+layout(constant_id = 837) const int FIT_TAP_69 = 0;
+layout(constant_id = 838) const int FIT_TAP_70 = 0;
+layout(constant_id = 839) const int FIT_TAP_71 = 0;
+layout(constant_id = 840) const int FIT_TAP_72 = 0;
+layout(constant_id = 841) const int FIT_TAP_73 = 0;
+layout(constant_id = 842) const int FIT_TAP_74 = 0;
+layout(constant_id = 843) const int FIT_TAP_75 = 0;
+layout(constant_id = 844) const int FIT_TAP_76 = 0;
+layout(constant_id = 845) const int FIT_TAP_77 = 0;
+layout(constant_id = 846) const int FIT_TAP_78 = 0;
+layout(constant_id = 847) const int FIT_TAP_79 = 0;
+layout(constant_id = 848) const int FIT_TAP_80 = 0;
+layout(constant_id = 849) const int FIT_TAP_81 = 0;
+layout(constant_id = 850) const int FIT_TAP_82 = 0;
+layout(constant_id = 851) const int FIT_TAP_83 = 0;
+layout(constant_id = 852) const int FIT_TAP_84 = 0;
+layout(constant_id = 853) const int FIT_TAP_85 = 0;
+layout(constant_id = 854) const int FIT_TAP_86 = 0;
+layout(constant_id = 855) const int FIT_TAP_87 = 0;
+layout(constant_id = 856) const int FIT_TAP_88 = 0;
+layout(constant_id = 857) const int FIT_TAP_89 = 0;
+layout(constant_id = 858) const int FIT_TAP_90 = 0;
+layout(constant_id = 859) const int FIT_TAP_91 = 0;
+layout(constant_id = 860) const int FIT_TAP_92 = 0;
+layout(constant_id = 861) const int FIT_TAP_93 = 0;
+layout(constant_id = 862) const int FIT_TAP_94 = 0;
+layout(constant_id = 863) const int FIT_TAP_95 = 0;
+layout(constant_id = 864) const int FIT_TAP_96 = 0;
+layout(constant_id = 865) const int FIT_TAP_97 = 0;
+layout(constant_id = 866) const int FIT_TAP_98 = 0;
+layout(constant_id = 867) const int FIT_TAP_99 = 0;
+layout(constant_id = 868) const int FIT_TAP_100 = 0;
+layout(constant_id = 869) const int FIT_TAP_101 = 0;
+layout(constant_id = 870) const int FIT_TAP_102 = 0;
+layout(constant_id = 871) const int FIT_TAP_103 = 0;
+layout(constant_id = 872) const int FIT_TAP_104 = 0;
+layout(constant_id = 873) const int FIT_TAP_105 = 0;
+layout(constant_id = 874) const int FIT_TAP_106 = 0;
+layout(constant_id = 875) const int FIT_TAP_107 = 0;
+layout(constant_id = 876) const int FIT_TAP_108 = 0;
+layout(constant_id = 877) const int FIT_TAP_109 = 0;
+layout(constant_id = 878) const int FIT_TAP_110 = 0;
+layout(constant_id = 879) const int FIT_TAP_111 = 0;
+layout(constant_id = 880) const int FIT_TAP_112 = 0;
+layout(constant_id = 881) const int FIT_TAP_113 = 0;
+layout(constant_id = 882) const int FIT_TAP_114 = 0;
+layout(constant_id = 883) const int FIT_TAP_115 = 0;
+layout(constant_id = 884) const int FIT_TAP_116 = 0;
+layout(constant_id = 885) const int FIT_TAP_117 = 0;
+layout(constant_id = 886) const int FIT_TAP_118 = 0;
+layout(constant_id = 887) const int FIT_TAP_119 = 0;
+layout(constant_id = 888) const int FIT_TAP_120 = 0;
+layout(constant_id = 889) const int FIT_TAP_121 = 0;
+layout(constant_id = 890) const int FIT_TAP_122 = 0;
+layout(constant_id = 891) const int FIT_TAP_123 = 0;
+layout(constant_id = 892) const int FIT_TAP_124 = 0;
+layout(constant_id = 893) const int FIT_TAP_125 = 0;
+layout(constant_id = 894) const int FIT_TAP_126 = 0;
+layout(constant_id = 895) const int FIT_TAP_127 = 0;
+layout(constant_id = 896) const int FIT_TAP_128 = 0;
+layout(constant_id = 897) const int FIT_TAP_129 = 0;
+layout(constant_id = 898) const int FIT_TAP_130 = 0;
+layout(constant_id = 899) const int FIT_TAP_131 = 0;
+layout(constant_id = 900) const int FIT_TAP_132 = 0;
+layout(constant_id = 901) const int FIT_TAP_133 = 0;
+layout(constant_id = 902) const int FIT_TAP_134 = 0;
+layout(constant_id = 903) const int FIT_TAP_135 = 0;
+layout(constant_id = 904) const int FIT_TAP_136 = 0;
+layout(constant_id = 905) const int FIT_TAP_137 = 0;
+layout(constant_id = 906) const int FIT_TAP_138 = 0;
+layout(constant_id = 907) const int FIT_TAP_139 = 0;
+layout(constant_id = 908) const int FIT_TAP_140 = 0;
+layout(constant_id = 909) const int FIT_TAP_141 = 0;
+layout(constant_id = 910) const int FIT_TAP_142 = 0;
+layout(constant_id = 911) const int FIT_TAP_143 = 0;
+layout(constant_id = 912) const int FIT_TAP_144 = 0;
+layout(constant_id = 913) const int FIT_TAP_145 = 0;
+layout(constant_id = 914) const int FIT_TAP_146 = 0;
+layout(constant_id = 915) const int FIT_TAP_147 = 0;
+layout(constant_id = 916) const int FIT_TAP_148 = 0;
+layout(constant_id = 917) const int FIT_TAP_149 = 0;
+layout(constant_id = 918) const int FIT_TAP_150 = 0;
+layout(constant_id = 919) const int FIT_TAP_151 = 0;
+layout(constant_id = 920) const int FIT_TAP_152 = 0;
+layout(constant_id = 921) const int FIT_TAP_153 = 0;
+layout(constant_id = 922) const int FIT_TAP_154 = 0;
+layout(constant_id = 923) const int FIT_TAP_155 = 0;
+layout(constant_id = 924) const int FIT_TAP_156 = 0;
+layout(constant_id = 925) const int FIT_TAP_157 = 0;
+layout(constant_id = 926) const int FIT_TAP_158 = 0;
+layout(constant_id = 927) const int FIT_TAP_159 = 0;
+layout(constant_id = 928) const int FIT_TAP_160 = 0;
+layout(constant_id = 929) const int FIT_TAP_161 = 0;
+layout(constant_id = 930) const int FIT_TAP_162 = 0;
+layout(constant_id = 931) const int FIT_TAP_163 = 0;
+layout(constant_id = 932) const int FIT_TAP_164 = 0;
+layout(constant_id = 933) const int FIT_TAP_165 = 0;
+layout(constant_id = 934) const int FIT_TAP_166 = 0;
+layout(constant_id = 935) const int FIT_TAP_167 = 0;
+layout(constant_id = 936) const int FIT_TAP_168 = 0;
+layout(constant_id = 937) const int FIT_TAP_169 = 0;
+layout(constant_id = 938) const int FIT_TAP_170 = 0;
+layout(constant_id = 939) const int FIT_TAP_171 = 0;
+layout(constant_id = 940) const int FIT_TAP_172 = 0;
+layout(constant_id = 941) const int FIT_TAP_173 = 0;
+layout(constant_id = 942) const int FIT_TAP_174 = 0;
+layout(constant_id = 943) const int FIT_TAP_175 = 0;
+layout(constant_id = 944) const int FIT_TAP_176 = 0;
+layout(constant_id = 945) const int FIT_TAP_177 = 0;
+layout(constant_id = 946) const int FIT_TAP_178 = 0;
+layout(constant_id = 947) const int FIT_TAP_179 = 0;
+layout(constant_id = 948) const int FIT_TAP_180 = 0;
+layout(constant_id = 949) const int FIT_TAP_181 = 0;
+layout(constant_id = 950) const int FIT_TAP_182 = 0;
+layout(constant_id = 951) const int FIT_TAP_183 = 0;
+layout(constant_id = 952) const int FIT_TAP_184 = 0;
+layout(constant_id = 953) const int FIT_TAP_185 = 0;
+layout(constant_id = 954) const int FIT_TAP_186 = 0;
+layout(constant_id = 955) const int FIT_TAP_187 = 0;
+layout(constant_id = 956) const int FIT_TAP_188 = 0;
+layout(constant_id = 957) const int FIT_TAP_189 = 0;
+layout(constant_id = 958) const int FIT_TAP_190 = 0;
+layout(constant_id = 959) const int FIT_TAP_191 = 0;
+layout(constant_id = 960) const int FIT_TAP_192 = 0;
+layout(constant_id = 961) const int FIT_TAP_193 = 0;
+layout(constant_id = 962) const int FIT_TAP_194 = 0;
+layout(constant_id = 963) const int FIT_TAP_195 = 0;
+layout(constant_id = 964) const int FIT_TAP_196 = 0;
+layout(constant_id = 965) const int FIT_TAP_197 = 0;
+layout(constant_id = 966) const int FIT_TAP_198 = 0;
+layout(constant_id = 967) const int FIT_TAP_199 = 0;
+layout(constant_id = 968) const int FIT_TAP_200 = 0;
+layout(constant_id = 969) const int FIT_TAP_201 = 0;
+layout(constant_id = 970) const int FIT_TAP_202 = 0;
+layout(constant_id = 971) const int FIT_TAP_203 = 0;
+layout(constant_id = 972) const int FIT_TAP_204 = 0;
+layout(constant_id = 973) const int FIT_TAP_205 = 0;
+layout(constant_id = 974) const int FIT_TAP_206 = 0;
+layout(constant_id = 975) const int FIT_TAP_207 = 0;
+layout(constant_id = 976) const int FIT_TAP_208 = 0;
+layout(constant_id = 977) const int FIT_TAP_209 = 0;
+layout(constant_id = 978) const int FIT_TAP_210 = 0;
+layout(constant_id = 979) const int FIT_TAP_211 = 0;
+layout(constant_id = 980) const int FIT_TAP_212 = 0;
+layout(constant_id = 981) const int FIT_TAP_213 = 0;
+layout(constant_id = 982) const int FIT_TAP_214 = 0;
+layout(constant_id = 983) const int FIT_TAP_215 = 0;
+layout(constant_id = 984) const int FIT_TAP_216 = 0;
+layout(constant_id = 985) const int FIT_TAP_217 = 0;
+layout(constant_id = 986) const int FIT_TAP_218 = 0;
+layout(constant_id = 987) const int FIT_TAP_219 = 0;
+layout(constant_id = 988) const int FIT_TAP_220 = 0;
+layout(constant_id = 989) const int FIT_TAP_221 = 0;
+layout(constant_id = 990) const int FIT_TAP_222 = 0;
+layout(constant_id = 991) const int FIT_TAP_223 = 0;
+layout(constant_id = 992) const int FIT_TAP_224 = 0;
+layout(constant_id = 993) const int FIT_TAP_225 = 0;
+layout(constant_id = 994) const int FIT_TAP_226 = 0;
+layout(constant_id = 995) const int FIT_TAP_227 = 0;
+layout(constant_id = 996) const int FIT_TAP_228 = 0;
+layout(constant_id = 997) const int FIT_TAP_229 = 0;
+layout(constant_id = 998) const int FIT_TAP_230 = 0;
+layout(constant_id = 999) const int FIT_TAP_231 = 0;
+layout(constant_id = 1000) const int FIT_TAP_232 = 0;
+layout(constant_id = 1001) const int FIT_TAP_233 = 0;
+layout(constant_id = 1002) const int FIT_TAP_234 = 0;
+layout(constant_id = 1003) const int FIT_TAP_235 = 0;
+layout(constant_id = 1004) const int FIT_TAP_236 = 0;
+layout(constant_id = 1005) const int FIT_TAP_237 = 0;
+layout(constant_id = 1006) const int FIT_TAP_238 = 0;
+layout(constant_id = 1007) const int FIT_TAP_239 = 0;
+layout(constant_id = 1008) const int FIT_TAP_240 = 0;
+layout(constant_id = 1009) const int FIT_TAP_241 = 0;
+layout(constant_id = 1010) const int FIT_TAP_242 = 0;
+layout(constant_id = 1011) const int FIT_TAP_243 = 0;
+layout(constant_id = 1012) const int FIT_TAP_244 = 0;
+layout(constant_id = 1013) const int FIT_TAP_245 = 0;
+layout(constant_id = 1014) const int FIT_TAP_246 = 0;
+layout(constant_id = 1015) const int FIT_TAP_247 = 0;
+layout(constant_id = 1016) const int FIT_TAP_248 = 0;
+layout(constant_id = 1017) const int FIT_TAP_249 = 0;
+layout(constant_id = 1018) const int FIT_TAP_250 = 0;
+layout(constant_id = 1019) const int FIT_TAP_251 = 0;
+layout(constant_id = 1020) const int FIT_TAP_252 = 0;
+layout(constant_id = 1021) const int FIT_TAP_253 = 0;
+layout(constant_id = 1022) const int FIT_TAP_254 = 0;
+layout(constant_id = 1023) const int FIT_TAP_255 = 0;
+
 #define FIT_LIT_WORDS int[FIT_MAX_LIT](FIT_LIT_0, FIT_LIT_1, FIT_LIT_2, FIT_LIT_3, FIT_LIT_4, FIT_LIT_5, FIT_LIT_6, FIT_LIT_7, FIT_LIT_8, FIT_LIT_9, FIT_LIT_10, FIT_LIT_11, FIT_LIT_12, FIT_LIT_13, FIT_LIT_14, FIT_LIT_15, FIT_LIT_16, FIT_LIT_17, FIT_LIT_18, FIT_LIT_19, FIT_LIT_20, FIT_LIT_21, FIT_LIT_22, FIT_LIT_23, FIT_LIT_24, FIT_LIT_25, FIT_LIT_26, FIT_LIT_27, FIT_LIT_28, FIT_LIT_29, FIT_LIT_30, FIT_LIT_31)
 #define FIT_TAPE_WORDS int[FIT_MAX_TAPE](FIT_TAPE_0, FIT_TAPE_1, FIT_TAPE_2, FIT_TAPE_3, FIT_TAPE_4, FIT_TAPE_5, FIT_TAPE_6, FIT_TAPE_7, FIT_TAPE_8, FIT_TAPE_9, FIT_TAPE_10, FIT_TAPE_11, FIT_TAPE_12, FIT_TAPE_13, FIT_TAPE_14, FIT_TAPE_15, FIT_TAPE_16, FIT_TAPE_17, FIT_TAPE_18, FIT_TAPE_19, FIT_TAPE_20, FIT_TAPE_21, FIT_TAPE_22, FIT_TAPE_23, FIT_TAPE_24, FIT_TAPE_25, FIT_TAPE_26, FIT_TAPE_27, FIT_TAPE_28, FIT_TAPE_29, FIT_TAPE_30, FIT_TAPE_31, FIT_TAPE_32, FIT_TAPE_33, FIT_TAPE_34, FIT_TAPE_35, FIT_TAPE_36, FIT_TAPE_37, FIT_TAPE_38, FIT_TAPE_39, FIT_TAPE_40, FIT_TAPE_41, FIT_TAPE_42, FIT_TAPE_43, FIT_TAPE_44, FIT_TAPE_45, FIT_TAPE_46, FIT_TAPE_47, FIT_TAPE_48, FIT_TAPE_49, FIT_TAPE_50, FIT_TAPE_51, FIT_TAPE_52, FIT_TAPE_53, FIT_TAPE_54, FIT_TAPE_55, FIT_TAPE_56, FIT_TAPE_57, FIT_TAPE_58, FIT_TAPE_59, FIT_TAPE_60, FIT_TAPE_61, FIT_TAPE_62, FIT_TAPE_63, FIT_TAPE_64, FIT_TAPE_65, FIT_TAPE_66, FIT_TAPE_67, FIT_TAPE_68, FIT_TAPE_69, FIT_TAPE_70, FIT_TAPE_71, FIT_TAPE_72, FIT_TAPE_73, FIT_TAPE_74, FIT_TAPE_75, FIT_TAPE_76, FIT_TAPE_77, FIT_TAPE_78, FIT_TAPE_79, FIT_TAPE_80, FIT_TAPE_81, FIT_TAPE_82, FIT_TAPE_83, FIT_TAPE_84, FIT_TAPE_85, FIT_TAPE_86, FIT_TAPE_87, FIT_TAPE_88, FIT_TAPE_89, FIT_TAPE_90, FIT_TAPE_91, FIT_TAPE_92, FIT_TAPE_93, FIT_TAPE_94, FIT_TAPE_95, FIT_TAPE_96, FIT_TAPE_97, FIT_TAPE_98, FIT_TAPE_99, FIT_TAPE_100, FIT_TAPE_101, FIT_TAPE_102, FIT_TAPE_103, FIT_TAPE_104, FIT_TAPE_105, FIT_TAPE_106, FIT_TAPE_107, FIT_TAPE_108, FIT_TAPE_109, FIT_TAPE_110, FIT_TAPE_111, FIT_TAPE_112, FIT_TAPE_113, FIT_TAPE_114, FIT_TAPE_115, FIT_TAPE_116, FIT_TAPE_117, FIT_TAPE_118, FIT_TAPE_119, FIT_TAPE_120, FIT_TAPE_121, FIT_TAPE_122, FIT_TAPE_123, FIT_TAPE_124, FIT_TAPE_125, FIT_TAPE_126, FIT_TAPE_127, FIT_TAPE_128, FIT_TAPE_129, FIT_TAPE_130, FIT_TAPE_131, FIT_TAPE_132, FIT_TAPE_133, FIT_TAPE_134, FIT_TAPE_135, FIT_TAPE_136, FIT_TAPE_137, FIT_TAPE_138, FIT_TAPE_139, FIT_TAPE_140, FIT_TAPE_141, FIT_TAPE_142, FIT_TAPE_143, FIT_TAPE_144, FIT_TAPE_145, FIT_TAPE_146, FIT_TAPE_147, FIT_TAPE_148, FIT_TAPE_149, FIT_TAPE_150, FIT_TAPE_151, FIT_TAPE_152, FIT_TAPE_153, FIT_TAPE_154, FIT_TAPE_155, FIT_TAPE_156, FIT_TAPE_157, FIT_TAPE_158, FIT_TAPE_159, FIT_TAPE_160, FIT_TAPE_161, FIT_TAPE_162, FIT_TAPE_163, FIT_TAPE_164, FIT_TAPE_165, FIT_TAPE_166, FIT_TAPE_167, FIT_TAPE_168, FIT_TAPE_169, FIT_TAPE_170, FIT_TAPE_171, FIT_TAPE_172, FIT_TAPE_173, FIT_TAPE_174, FIT_TAPE_175, FIT_TAPE_176, FIT_TAPE_177, FIT_TAPE_178, FIT_TAPE_179, FIT_TAPE_180, FIT_TAPE_181, FIT_TAPE_182, FIT_TAPE_183, FIT_TAPE_184, FIT_TAPE_185, FIT_TAPE_186, FIT_TAPE_187, FIT_TAPE_188, FIT_TAPE_189, FIT_TAPE_190, FIT_TAPE_191, FIT_TAPE_192, FIT_TAPE_193, FIT_TAPE_194, FIT_TAPE_195, FIT_TAPE_196, FIT_TAPE_197, FIT_TAPE_198, FIT_TAPE_199, FIT_TAPE_200, FIT_TAPE_201, FIT_TAPE_202, FIT_TAPE_203, FIT_TAPE_204, FIT_TAPE_205, FIT_TAPE_206, FIT_TAPE_207, FIT_TAPE_208, FIT_TAPE_209, FIT_TAPE_210, FIT_TAPE_211, FIT_TAPE_212, FIT_TAPE_213, FIT_TAPE_214, FIT_TAPE_215, FIT_TAPE_216, FIT_TAPE_217, FIT_TAPE_218, FIT_TAPE_219, FIT_TAPE_220, FIT_TAPE_221, FIT_TAPE_222, FIT_TAPE_223, FIT_TAPE_224, FIT_TAPE_225, FIT_TAPE_226, FIT_TAPE_227, FIT_TAPE_228, FIT_TAPE_229, FIT_TAPE_230, FIT_TAPE_231, FIT_TAPE_232, FIT_TAPE_233, FIT_TAPE_234, FIT_TAPE_235, FIT_TAPE_236, FIT_TAPE_237, FIT_TAPE_238, FIT_TAPE_239, FIT_TAPE_240, FIT_TAPE_241, FIT_TAPE_242, FIT_TAPE_243, FIT_TAPE_244, FIT_TAPE_245, FIT_TAPE_246, FIT_TAPE_247, FIT_TAPE_248, FIT_TAPE_249, FIT_TAPE_250, FIT_TAPE_251, FIT_TAPE_252, FIT_TAPE_253, FIT_TAPE_254, FIT_TAPE_255, FIT_TAPE_256, FIT_TAPE_257, FIT_TAPE_258, FIT_TAPE_259, FIT_TAPE_260, FIT_TAPE_261, FIT_TAPE_262, FIT_TAPE_263, FIT_TAPE_264, FIT_TAPE_265, FIT_TAPE_266, FIT_TAPE_267, FIT_TAPE_268, FIT_TAPE_269, FIT_TAPE_270, FIT_TAPE_271, FIT_TAPE_272, FIT_TAPE_273, FIT_TAPE_274, FIT_TAPE_275, FIT_TAPE_276, FIT_TAPE_277, FIT_TAPE_278, FIT_TAPE_279, FIT_TAPE_280, FIT_TAPE_281, FIT_TAPE_282, FIT_TAPE_283, FIT_TAPE_284, FIT_TAPE_285, FIT_TAPE_286, FIT_TAPE_287, FIT_TAPE_288, FIT_TAPE_289, FIT_TAPE_290, FIT_TAPE_291, FIT_TAPE_292, FIT_TAPE_293, FIT_TAPE_294, FIT_TAPE_295, FIT_TAPE_296, FIT_TAPE_297, FIT_TAPE_298, FIT_TAPE_299, FIT_TAPE_300, FIT_TAPE_301, FIT_TAPE_302, FIT_TAPE_303, FIT_TAPE_304, FIT_TAPE_305, FIT_TAPE_306, FIT_TAPE_307, FIT_TAPE_308, FIT_TAPE_309, FIT_TAPE_310, FIT_TAPE_311, FIT_TAPE_312, FIT_TAPE_313, FIT_TAPE_314, FIT_TAPE_315, FIT_TAPE_316, FIT_TAPE_317, FIT_TAPE_318, FIT_TAPE_319, FIT_TAPE_320, FIT_TAPE_321, FIT_TAPE_322, FIT_TAPE_323, FIT_TAPE_324, FIT_TAPE_325, FIT_TAPE_326, FIT_TAPE_327, FIT_TAPE_328, FIT_TAPE_329, FIT_TAPE_330, FIT_TAPE_331, FIT_TAPE_332, FIT_TAPE_333, FIT_TAPE_334, FIT_TAPE_335, FIT_TAPE_336, FIT_TAPE_337, FIT_TAPE_338, FIT_TAPE_339, FIT_TAPE_340, FIT_TAPE_341, FIT_TAPE_342, FIT_TAPE_343, FIT_TAPE_344, FIT_TAPE_345, FIT_TAPE_346, FIT_TAPE_347, FIT_TAPE_348, FIT_TAPE_349, FIT_TAPE_350, FIT_TAPE_351, FIT_TAPE_352, FIT_TAPE_353, FIT_TAPE_354, FIT_TAPE_355, FIT_TAPE_356, FIT_TAPE_357, FIT_TAPE_358, FIT_TAPE_359, FIT_TAPE_360, FIT_TAPE_361, FIT_TAPE_362, FIT_TAPE_363, FIT_TAPE_364, FIT_TAPE_365, FIT_TAPE_366, FIT_TAPE_367, FIT_TAPE_368, FIT_TAPE_369, FIT_TAPE_370, FIT_TAPE_371, FIT_TAPE_372, FIT_TAPE_373, FIT_TAPE_374, FIT_TAPE_375, FIT_TAPE_376, FIT_TAPE_377, FIT_TAPE_378, FIT_TAPE_379, FIT_TAPE_380, FIT_TAPE_381, FIT_TAPE_382, FIT_TAPE_383, FIT_TAPE_384, FIT_TAPE_385, FIT_TAPE_386, FIT_TAPE_387, FIT_TAPE_388, FIT_TAPE_389, FIT_TAPE_390, FIT_TAPE_391, FIT_TAPE_392, FIT_TAPE_393, FIT_TAPE_394, FIT_TAPE_395, FIT_TAPE_396, FIT_TAPE_397, FIT_TAPE_398, FIT_TAPE_399, FIT_TAPE_400, FIT_TAPE_401, FIT_TAPE_402, FIT_TAPE_403, FIT_TAPE_404, FIT_TAPE_405, FIT_TAPE_406, FIT_TAPE_407, FIT_TAPE_408, FIT_TAPE_409, FIT_TAPE_410, FIT_TAPE_411, FIT_TAPE_412, FIT_TAPE_413, FIT_TAPE_414, FIT_TAPE_415, FIT_TAPE_416, FIT_TAPE_417, FIT_TAPE_418, FIT_TAPE_419, FIT_TAPE_420, FIT_TAPE_421, FIT_TAPE_422, FIT_TAPE_423, FIT_TAPE_424, FIT_TAPE_425, FIT_TAPE_426, FIT_TAPE_427, FIT_TAPE_428, FIT_TAPE_429, FIT_TAPE_430, FIT_TAPE_431, FIT_TAPE_432, FIT_TAPE_433, FIT_TAPE_434, FIT_TAPE_435, FIT_TAPE_436, FIT_TAPE_437, FIT_TAPE_438, FIT_TAPE_439, FIT_TAPE_440, FIT_TAPE_441, FIT_TAPE_442, FIT_TAPE_443, FIT_TAPE_444, FIT_TAPE_445, FIT_TAPE_446, FIT_TAPE_447, FIT_TAPE_448, FIT_TAPE_449, FIT_TAPE_450, FIT_TAPE_451, FIT_TAPE_452, FIT_TAPE_453, FIT_TAPE_454, FIT_TAPE_455, FIT_TAPE_456, FIT_TAPE_457, FIT_TAPE_458, FIT_TAPE_459, FIT_TAPE_460, FIT_TAPE_461, FIT_TAPE_462, FIT_TAPE_463, FIT_TAPE_464, FIT_TAPE_465, FIT_TAPE_466, FIT_TAPE_467, FIT_TAPE_468, FIT_TAPE_469, FIT_TAPE_470, FIT_TAPE_471, FIT_TAPE_472, FIT_TAPE_473, FIT_TAPE_474, FIT_TAPE_475, FIT_TAPE_476, FIT_TAPE_477, FIT_TAPE_478, FIT_TAPE_479, FIT_TAPE_480, FIT_TAPE_481, FIT_TAPE_482, FIT_TAPE_483, FIT_TAPE_484, FIT_TAPE_485, FIT_TAPE_486, FIT_TAPE_487, FIT_TAPE_488, FIT_TAPE_489, FIT_TAPE_490, FIT_TAPE_491, FIT_TAPE_492, FIT_TAPE_493, FIT_TAPE_494, FIT_TAPE_495, FIT_TAPE_496, FIT_TAPE_497, FIT_TAPE_498, FIT_TAPE_499, FIT_TAPE_500, FIT_TAPE_501, FIT_TAPE_502, FIT_TAPE_503, FIT_TAPE_504, FIT_TAPE_505, FIT_TAPE_506, FIT_TAPE_507, FIT_TAPE_508, FIT_TAPE_509, FIT_TAPE_510, FIT_TAPE_511)
+#define FIT_TAP_WORDS int[FIT_MAX_TAP](FIT_TAP_0, FIT_TAP_1, FIT_TAP_2, FIT_TAP_3, FIT_TAP_4, FIT_TAP_5, FIT_TAP_6, FIT_TAP_7, FIT_TAP_8, FIT_TAP_9, FIT_TAP_10, FIT_TAP_11, FIT_TAP_12, FIT_TAP_13, FIT_TAP_14, FIT_TAP_15, FIT_TAP_16, FIT_TAP_17, FIT_TAP_18, FIT_TAP_19, FIT_TAP_20, FIT_TAP_21, FIT_TAP_22, FIT_TAP_23, FIT_TAP_24, FIT_TAP_25, FIT_TAP_26, FIT_TAP_27, FIT_TAP_28, FIT_TAP_29, FIT_TAP_30, FIT_TAP_31, FIT_TAP_32, FIT_TAP_33, FIT_TAP_34, FIT_TAP_35, FIT_TAP_36, FIT_TAP_37, FIT_TAP_38, FIT_TAP_39, FIT_TAP_40, FIT_TAP_41, FIT_TAP_42, FIT_TAP_43, FIT_TAP_44, FIT_TAP_45, FIT_TAP_46, FIT_TAP_47, FIT_TAP_48, FIT_TAP_49, FIT_TAP_50, FIT_TAP_51, FIT_TAP_52, FIT_TAP_53, FIT_TAP_54, FIT_TAP_55, FIT_TAP_56, FIT_TAP_57, FIT_TAP_58, FIT_TAP_59, FIT_TAP_60, FIT_TAP_61, FIT_TAP_62, FIT_TAP_63, FIT_TAP_64, FIT_TAP_65, FIT_TAP_66, FIT_TAP_67, FIT_TAP_68, FIT_TAP_69, FIT_TAP_70, FIT_TAP_71, FIT_TAP_72, FIT_TAP_73, FIT_TAP_74, FIT_TAP_75, FIT_TAP_76, FIT_TAP_77, FIT_TAP_78, FIT_TAP_79, FIT_TAP_80, FIT_TAP_81, FIT_TAP_82, FIT_TAP_83, FIT_TAP_84, FIT_TAP_85, FIT_TAP_86, FIT_TAP_87, FIT_TAP_88, FIT_TAP_89, FIT_TAP_90, FIT_TAP_91, FIT_TAP_92, FIT_TAP_93, FIT_TAP_94, FIT_TAP_95, FIT_TAP_96, FIT_TAP_97, FIT_TAP_98, FIT_TAP_99, FIT_TAP_100, FIT_TAP_101, FIT_TAP_102, FIT_TAP_103, FIT_TAP_104, FIT_TAP_105, FIT_TAP_106, FIT_TAP_107, FIT_TAP_108, FIT_TAP_109, FIT_TAP_110, FIT_TAP_111, FIT_TAP_112, FIT_TAP_113, FIT_TAP_114, FIT_TAP_115, FIT_TAP_116, FIT_TAP_117, FIT_TAP_118, FIT_TAP_119, FIT_TAP_120, FIT_TAP_121, FIT_TAP_122, FIT_TAP_123, FIT_TAP_124, FIT_TAP_125, FIT_TAP_126, FIT_TAP_127, FIT_TAP_128, FIT_TAP_129, FIT_TAP_130, FIT_TAP_131, FIT_TAP_132, FIT_TAP_133, FIT_TAP_134, FIT_TAP_135, FIT_TAP_136, FIT_TAP_137, FIT_TAP_138, FIT_TAP_139, FIT_TAP_140, FIT_TAP_141, FIT_TAP_142, FIT_TAP_143, FIT_TAP_144, FIT_TAP_145, FIT_TAP_146, FIT_TAP_147, FIT_TAP_148, FIT_TAP_149, FIT_TAP_150, FIT_TAP_151, FIT_TAP_152, FIT_TAP_153, FIT_TAP_154, FIT_TAP_155, FIT_TAP_156, FIT_TAP_157, FIT_TAP_158, FIT_TAP_159, FIT_TAP_160, FIT_TAP_161, FIT_TAP_162, FIT_TAP_163, FIT_TAP_164, FIT_TAP_165, FIT_TAP_166, FIT_TAP_167, FIT_TAP_168, FIT_TAP_169, FIT_TAP_170, FIT_TAP_171, FIT_TAP_172, FIT_TAP_173, FIT_TAP_174, FIT_TAP_175, FIT_TAP_176, FIT_TAP_177, FIT_TAP_178, FIT_TAP_179, FIT_TAP_180, FIT_TAP_181, FIT_TAP_182, FIT_TAP_183, FIT_TAP_184, FIT_TAP_185, FIT_TAP_186, FIT_TAP_187, FIT_TAP_188, FIT_TAP_189, FIT_TAP_190, FIT_TAP_191, FIT_TAP_192, FIT_TAP_193, FIT_TAP_194, FIT_TAP_195, FIT_TAP_196, FIT_TAP_197, FIT_TAP_198, FIT_TAP_199, FIT_TAP_200, FIT_TAP_201, FIT_TAP_202, FIT_TAP_203, FIT_TAP_204, FIT_TAP_205, FIT_TAP_206, FIT_TAP_207, FIT_TAP_208, FIT_TAP_209, FIT_TAP_210, FIT_TAP_211, FIT_TAP_212, FIT_TAP_213, FIT_TAP_214, FIT_TAP_215, FIT_TAP_216, FIT_TAP_217, FIT_TAP_218, FIT_TAP_219, FIT_TAP_220, FIT_TAP_221, FIT_TAP_222, FIT_TAP_223, FIT_TAP_224, FIT_TAP_225, FIT_TAP_226, FIT_TAP_227, FIT_TAP_228, FIT_TAP_229, FIT_TAP_230, FIT_TAP_231, FIT_TAP_232, FIT_TAP_233, FIT_TAP_234, FIT_TAP_235, FIT_TAP_236, FIT_TAP_237, FIT_TAP_238, FIT_TAP_239, FIT_TAP_240, FIT_TAP_241, FIT_TAP_242, FIT_TAP_243, FIT_TAP_244, FIT_TAP_245, FIT_TAP_246, FIT_TAP_247, FIT_TAP_248, FIT_TAP_249, FIT_TAP_250, FIT_TAP_251, FIT_TAP_252, FIT_TAP_253, FIT_TAP_254, FIT_TAP_255)
