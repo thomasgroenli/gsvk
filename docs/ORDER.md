@@ -158,9 +158,15 @@ contiguous window, whatever the grid, with the work shared out
 dynamically.
 - A static first chunk split the window once the grid outgrew residency:
   the 65535-workgroup natural grid ran 1.26× slower than 12 per SM with it.
-- The natural grid keeps the grid stride. On short dispatches the queue's
-  atomic and two barriers per chunk cost 3–13%, and where nothing is capped
-  the queue measured no gain.
+- The natural grid needs no queue: it runs one chunk per workgroup up to
+  the device's `maxComputeWorkGroupCount[0]` (TUNING §1.4). On short
+  dispatches the queue's atomic and two barriers per chunk cost 3–13%.
+- Until 2026-10 the natural grid stopped at 65535 workgroups and strode
+  past 6.3M samples, with the same drift. Dispatching the natural count
+  instead (RTX 3090, against this rule with the 65535 grid): sorted 4-channel
+  adjoints at 1 sample per cell 0.73 (3D, 17.6M samples), 0.77 (4D, 17.9M)
+  and 0.91 (4D, 8.5M); other natural-grid calls 0.97–1.01, forwards
+  0.97–1.01, capped calls unchanged.
 
 **The rule** (`knobs.adjoint_residency`), per call:
 - `WS(k)` is the working set of `k` workgroups per SM:
@@ -359,6 +365,3 @@ same machine):
 7. **How many window starts** the measurement needs (§5), and whether `WS`
    varies along the samples enough to matter. Fit data may be denser in
    some regions than others.
-8. **The natural grid past 6.3M samples** (65535 workgroups) still takes
-   chunks a grid apart. The queue would keep its window contiguous, but
-   measured no gain on the configurations timed.

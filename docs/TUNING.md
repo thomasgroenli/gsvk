@@ -195,9 +195,55 @@ real workload before enabling.
 
 ### 1.4 `max_workgroups()` — dispatched WG count cap
 
-Default 65535 (the Vulkan-spec floor for `maxComputeWorkGroupCount[0]`,
-so `group_x = min(natural_wgs, 65535)` is always a valid dispatch on any
-device). Override via `GS_VK_TUNED_MAX_WGS`.
+Apply dispatches the natural count, one chunk per workgroup, up to the
+device's `maxComputeWorkGroupCount[0]` (2³¹−1 on NVIDIA, 65535 on
+llvmpipe): `group_x = min(natural_wgs, max_workgroups(device_max))`.
+`GS_VK_TUNED_MAX_WGS` caps it lower. The grid-stride loop covers the rest
+on devices with a small limit. The adjoint's residency rule (below) caps it
+further from the measured working set.
+
+**Why not 65535 (until 2026-10).** 65535 is the Vulkan floor for the
+limit, but a cap below the natural count makes the grid stride: workgroup
+g takes chunks g, g + G, g + 2G. The hardware launches workgroups in order,
+so at first the resident ones share a contiguous run of sorted samples.
+But a workgroup that finishes its chunk stays resident and jumps G chunks
+ahead while new ones still launch near the front, so the resident set
+splits across distant samples, each part with its own stencil halo of cache
+lines. Past 65535 chunks (6.3M samples for the adjoint's 96 × TILE_K 1) a
+sorted CLUSTER_ADD adjoint paid for it. RTX 3090, 1 sample per cell, ms
+(measured by the fit session against main 9533376):
+
+| shape | samples | at 65535 | natural count |
+|---|---:|---:|---:|
+| 3D 4 ch, 268 MiB | 17.6M | 57.1 | 41.8 |
+| 4D 4 ch, 272 MiB | 17.9M | 234.3 | 180.5 |
+| 4D 4 ch, 129 MiB | 8.5M | 94.3 | 86.0 |
+
+Per million samples the 3D case went from 3257 to 2344 µs, the same as a
+single-pass run on that grid. A footprint experiment (3D, 4 ch, sorted,
+CLUSTER_ADD forced on) separated the causes:
+- **Allocation size:** samples in a 124 MiB slab of the 268 MiB primal and
+  the same samples in a 124 MiB primal timed alike (21.60 / 21.61 ms).
+- **Address spread:** a 200³ sub-box (122 MiB touched over a 206 MiB span)
+  cost no more per sample than a contiguous slab (2450 against 2662 µs).
+- **Sample count:** at 65535 workgroups the full grid (17.6M samples, about
+  2.8 strides) cost 3257 µs per million, the 124 MiB slab (8.1M, about 1.3)
+  2662, and runs under 6.3M samples about 2400.
+
+So what looked like an effect of primal size was the sample count crossing
+the cap. With one chunk per workgroup, launched in order, the resident
+workgroups stay on one moving window of samples. The same drift is why a
+capped grid takes its chunks from a queue (below).
+
+bench_apply at 2e7 samples (1D–4D, 4 and 32 ch, 244 and 1 per cell, best of
+two interleaved rounds against the 65535 cap, fit session):
+- forwards 0.955–1.006 (−3 to −5% in 3D and 4D, and in 2D with 32 ch);
+- adjoints 0.997–1.007.
+
+Repeated on top of the working-set residency rule (below), interleaved
+in-process A/B on the 3090: the three adjoints above 0.73 / 0.77 / 0.91;
+other natural-grid calls past 65535 chunks (1D–4D, 4 and 32 ch, 1–16
+samples per cell) 0.97–1.01; forwards 0.97–1.01; capped calls unchanged.
 
 The apply shader is grid-stride-loop-aware: dispatching below the natural
 chunk count just means each WG processes more chunks. The previous default
@@ -216,8 +262,9 @@ to ≥ the natural WG count gives:
 The win is from filling the machine / removing grid-stride tail imbalance
 (at 1024 WGs each does `natural/1024` chunks with a ragged tail; at the
 natural count each does exactly one). It helps in both the cold and fully
-clock-ramped regimes. No dimension regresses, so 65535 (≈ "dispatch the
-natural count" for these workloads) is the safer default.
+clock-ramped regimes. No dimension regresses. (That measurement predates
+the move to the device limit; at the bench's 1e6 samples 65535 was already
+the natural count.)
 
 **DVFS measurement caveat (critical on this box):** the 3090's memory
 clock ramps 405→9751 MHz (24×) over ~6 s of sustained load, and the
@@ -1588,7 +1635,7 @@ code changes.
 | `GS_VK_TUNED_TILE_K` | from `tile_k_value(ndim, grouped_scatter, n_channels)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
 | `GS_VK_TUNED_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
 | `GS_VK_TUNED_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
-| `GS_VK_TUNED_MAX_WGS` | 65535 | ≥ 1 | Cap on dispatched WG count (grid-stride loop handles overflow) |
+| `GS_VK_TUNED_MAX_WGS` | the device's `maxComputeWorkGroupCount[0]` | ≥ 1 | Cap on dispatched WG count below the natural count (the grid-stride loop handles the rest). See §1.4 |
 | `GS_VK_TUNED_RESIDENCY` | the adjoint's working-set rule where the SM count and L2 size are known; the natural grid otherwise and for the forward | ≥ 0 | *New in gsvk.* Workgroups per SM, grid x × y, both directions; `0` the natural grid. A capped grid takes its chunks from the queue. See §1.4 |
 | `GS_VK_TUNED_L2_BYTES` | `knobs.L2_BYTES_BY_NAME` (6 MiB on GA102), else unknown | bytes | *New in gsvk.* The L2 size the adjoint's residency rule compares the working set with; unknown leaves the natural grid. See §1.4 |
 | `GS_VK_TUNED_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |

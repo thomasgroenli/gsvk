@@ -128,6 +128,20 @@ class Knobs(unittest.TestCase):
         self.assertEqual((f(0, True, 1, 4, 32), f(1, False, 1, 4, 32), f(1, True, 2, 4, 32)),
                          (0, 0, 0))
 
+    def test_max_workgroups_policy(self):
+        """The device's limit, or GS_VK_TUNED_MAX_WGS below it."""
+        f = knobs.max_workgroups    # (device_max)
+        with mock.patch.dict(os.environ):
+            os.environ.pop('GS_VK_TUNED_MAX_WGS', None)
+            reset_knobs()
+            try:
+                self.assertEqual(f(2 ** 31 - 1), 2 ** 31 - 1)
+                self.assertEqual(f(65535), 65535)
+            finally:
+                reset_knobs()
+        with self.knob_env({'GS_VK_TUNED_MAX_WGS': '3'}):
+            self.assertEqual((f(2 ** 31 - 1), f(2)), (3, 2))
+
     def test_adjoint_residency_policy(self):
         f = knobs.adjoint_residency   # (working_set {k: bytes}, stencil, l2, per_lane)
         mib = 1 << 20

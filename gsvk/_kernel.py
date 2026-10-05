@@ -596,7 +596,7 @@ class Kernel:
                                       max_cached_ch)
         chunk = wg_size // (cs0 * cs1) * tile_k   # samples per workgroup per grid step
         n_chunks = -(-n_samples // chunk)
-        group_x = min(n_chunks, knobs.max_workgroups(), self.max_group_x)
+        group_x = min(n_chunks, knobs.max_workgroups(self.max_group_x))
         # The adjoint runs as many workgroups per SM as keep the primal cells
         # in flight within L2, from the samples' measured working set, x times
         # y (§1.4, docs/ORDER.md §4.2).
@@ -614,8 +614,9 @@ class Kernel:
         if cap:
             group_x = max(1, min(group_x, cap // group_y))
         # A capped grid takes its chunks from the queue, in launch order,
-        # instead of a grid apart (docs/ORDER.md §4.2). The natural grid
-        # keeps the grid stride: on short dispatches the queue's atomic and
+        # instead of a grid apart (docs/ORDER.md §4.2). The natural grid runs
+        # one chunk per workgroup up to the device's limit, and the grid
+        # stride beyond it: on short dispatches the queue's atomic and
         # barriers per chunk cost 3-13%.
         queue = int(bool(cap) and group_x < n_chunks)
 

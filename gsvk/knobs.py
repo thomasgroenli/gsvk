@@ -144,10 +144,21 @@ def tile_k_value(ndim: int, grouped_scatter: bool = False, n_channels: int = 0,
 
 
 @cache
-def max_workgroups() -> int:
-    """Cap on dispatched apply WGs (grid-stride handles the rest). §1.4."""
+def _max_wgs_env() -> int | None:
     v = _int_env('GS_VK_TUNED_MAX_WGS')
-    return 65535 if v is None else max(1, v)
+    return None if v is None else max(1, v)
+
+
+def max_workgroups(device_max: int) -> int:
+    """Most apply / fit workgroups along x: the device's
+    maxComputeWorkGroupCount[0], or GS_VK_TUNED_MAX_WGS below it. Callers
+    dispatch the natural count (one chunk per workgroup) up to this, and the
+    grid-stride loop covers the rest. Striding hands a workgroup chunks a
+    grid apart, so the resident workgroups split across distant samples: a
+    sorted adjoint past 6.3M samples ran 1.37x the single-pass time at the
+    former cap of 65535 (§1.4)."""
+    env = _max_wgs_env()
+    return device_max if env is None else min(device_max, env)
 
 
 @cache
