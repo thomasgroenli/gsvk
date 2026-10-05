@@ -28,6 +28,7 @@ from ._abi import (
     ADJ_SPEC_FIELDS,
     ADJ_SPEC_IDS,
     APPLY_META_INTS,
+    APPLY_QUEUE_ROWS,
     ENCODE_META_INTS,
     FWD_SPEC_FIELDS,
     FWD_SPEC_IDS,
@@ -53,6 +54,7 @@ from ._pipeline import (
 )
 from ._ring import (
     _COMPUTE,
+    _MB_C2TC,
     _MB_T2C_RW,
     _MB_TC2T,
     _SIMULTANEOUS,
@@ -83,6 +85,7 @@ from ._vk import check, device_command, handle_value, void_ptr
 from .basis import bucket_count
 from .device import _READBACK_FLAGS, Device, Tensor
 from .errors import InvalidError, UnsupportedError
+from .order import window_starts
 
 log = logging.getLogger('gsvk')
 
@@ -105,6 +108,8 @@ class _ApplyPrep:
 
 #: Validated-call cache size per kernel (cleared when full).
 PREP_CACHE_MAX = 256
+ORDER_CACHE_MAX = 64   # order statistics kept for prepare (_order_stats)
+ORDER_STARTS = 4       # window starts per measurement
 
 
 class _Concat:
@@ -220,7 +225,7 @@ class Kernel:
         if not use_push:
             sets = APPLY_RECORDINGS + ORDER_SETS
             sizes = (vk.VkDescriptorPoolSize * 2)()
-            sizes[0].type, sizes[0].descriptorCount = _SSBO, APPLY_RECORDINGS * 5 + 4 + ORDER_SETS * 4
+            sizes[0].type, sizes[0].descriptorCount = _SSBO, APPLY_RECORDINGS * 6 + 4 + ORDER_SETS * 4
             sizes[1].type, sizes[1].descriptorCount = _UBO, sets
             dpci = vk.VkDescriptorPoolCreateInfo(
                 sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=sets,
@@ -259,7 +264,7 @@ class Kernel:
                 dev, f'kernel_order_{name}_tuned', _ENCODE_BINDINGS, use_push,
                 self.pipeline_cache, stats_fns, layout_of=first)
 
-        self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 6, i)
+        self.apply_ring = [RingSlot(dev, self.cmd_pool, APPLY_META_INTS, 7, i)
                            for i in range(APPLY_RECORDINGS)]
         self._apply_index: dict = {}   # recording key -> slot
         self.preps: dict = {}          # call identity -> _ApplyPrep (validated-call cache)
@@ -278,6 +283,10 @@ class Kernel:
         self.hist_cursors = _Scratch(dev)    # per-bucket cursors (indices, atomic mode)
         self.hist_rank = _Scratch(dev)       # per-sample rank (rank mode)
         self.hist_partials = _Scratch(dev)   # per-tile sums of the 3-pass scan
+        # Apply's chunk-queue counters (QUEUE), one per grid row, zeroed by
+        # each recording that uses them.
+        self.apply_queue = _Scratch(dev)
+        self.apply_queue.ensure(4 * APPLY_QUEUE_ROWS)
         # Order statistics: the marked key map and the stencil image's ping-pong
         # pair, the packed tables, the counts and their host-mapped copy, the
         # recording slot and (no push descriptors) its sets; made on first use.
@@ -287,6 +296,8 @@ class Kernel:
         self._order_result = None
         self._order_readback = None
         self._order_sets: list = []
+        self._order_cache: collections.OrderedDict = collections.OrderedDict()
+        self.l2_bytes = knobs.l2_bytes(dev.name)   # residency; 0 = unknown
 
         # One recording cache per encode-family op: a sort iteration runs 5
         # ops, so a shared ring of 4 would evict on every call.
@@ -545,11 +556,13 @@ class Kernel:
                                                             self.dev.type == 'cpu')
         wg_size = knobs.wg_size_value(ndim, adjoint, max_register_ch >= max_cached_ch)
         cluster_add = knobs.cluster_add_env_decision(n_channels)
-        if cluster_add is None:
-            cluster_add = (knobs.cluster_add_default(n_channels, n_samples, primal.shape[:ndim],
-                                                     self.group_reduce, self.subgroup_size,
-                                                     primal.nbytes, x_encoded.cell_sorted)
-                           if adjoint else 0)
+        if cluster_add is None and adjoint:
+            # From the samples' measured order (docs/ORDER.md §4.1).
+            pairs, changes, _, _ = self._order_stats(tpb, x_encoded, primal, ())
+            change_rate = changes / pairs if pairs else 1.0
+            cluster_add = knobs.cluster_add_default(n_channels, change_rate, self.group_reduce,
+                                                    self.subgroup_size)
+        cluster_add = cluster_add or 0
         if not (adjoint and self.cluster_add_ok):
             cluster_add = 0
         # Average samples per primal cell: TILE_K 2 for the grouped scatter
@@ -581,11 +594,36 @@ class Kernel:
                                      self.dev.type == 'cpu')
         dim0_cache = knobs.dim0_cache(ndim, ptpb[0].coefficients.shape[1], cs0, tile_k, adjoint,
                                       max_cached_ch)
+        chunk = wg_size // (cs0 * cs1) * tile_k   # samples per workgroup per grid step
+        n_chunks = -(-n_samples // chunk)
+        group_x = min(n_chunks, knobs.max_workgroups(), self.max_group_x)
+        # The adjoint runs as many workgroups per SM as keep the primal cells
+        # in flight within L2, from the samples' measured working set, x times
+        # y (§1.4, docs/ORDER.md §4.2).
+        if adjoint:
+            cap = self._adjoint_cap(tpb, x_encoded, primal, wg_size, chunk, num_combos,
+                                    n_channels, bool(cluster_add))
+        else:
+            cap = (knobs.residency_override() or 0) * max(0, self.dev.sm_count)
+        if cap:
+            group_x = min(group_x, cap)
+        # Channel chunks across gl_WorkGroupID.y when the samples alone leave
+        # the GPU underfilled (small n, many channels).
+        group_y = min(knobs.chunk_split(n_channels, max_cached_ch, group_x, self.dev.type == 'cpu'),
+                      self.max_group_y, APPLY_QUEUE_ROWS)
+        if cap:
+            group_x = max(1, min(group_x, cap // group_y))
+        # A capped grid takes its chunks from the queue, in launch order,
+        # instead of a grid apart (docs/ORDER.md §4.2). The natural grid
+        # keeps the grid stride: on short dispatches the queue's atomic and
+        # barriers per chunk cost 3-13%.
+        queue = int(bool(cap) and group_x < n_chunks)
+
         v = dict(ndim=ndim, max_cached_ch=max_cached_ch, tile_k=tile_k, wg_size=wg_size,
                  smem_floats=smem_floats, max_register_ch=max_register_ch,
                  table_period=spec_table_period, stride=spec_stride,
                  identity_mask=identity_mask, dim0_cache=dim0_cache, nact=nact,
-                 **degp1_words, **x_col_words)
+                 queue=queue, **degp1_words, **x_col_words)
         if adjoint:
             slot, v['cluster_add'] = self.adj_slot, cluster_add
             v['sg_full'] = knobs.full_subgroups(wg_size, self.subgroup_size, cluster_add,
@@ -601,23 +639,10 @@ class Kernel:
         if spec not in slot.variants:
             self._check_apply_resources(v)
         pipe = slot.get(spec)
-        chunk = wg_size // (cs0 * cs1) * tile_k   # samples per workgroup per grid step
 
         prep = _ApplyPrep()
         prep.meta, prep.lay, prep.pipe = meta, lay, pipe
         prep.variant = dict(v, adjoint=int(bool(adjoint)))
-        group_x = min(-(-n_samples // chunk), knobs.max_workgroups(), self.max_group_x)
-        # A per-lane-atomic adjoint on a large primal runs one workgroup per
-        # SM, x times y (§1.4).
-        cap = knobs.residency_cap(adjoint, cluster_add, primal.nbytes, self.dev.sm_count)
-        if cap:
-            group_x = min(group_x, cap)
-        # Channel chunks across gl_WorkGroupID.y when the samples alone leave
-        # the GPU underfilled (small n, many channels).
-        group_y = min(knobs.chunk_split(n_channels, max_cached_ch, group_x, self.dev.type == 'cpu'),
-                      self.max_group_y)
-        if cap:
-            group_x = max(1, min(group_x, cap // group_y))
         prep.groups = (group_x, group_y)
         prep.ndim, prep.n_samples, prep.adjoint = ndim, n_samples, bool(adjoint)
         prep.overwrite = not accumulate
@@ -677,7 +702,7 @@ class Kernel:
             slot.write_meta(prep.meta)
             self._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
             if self.push_descriptor is None:
-                _vkUpdateDescriptorSets(dev.device, 6, slot.writes, 0, None)
+                _vkUpdateDescriptorSets(dev.device, 7, slot.writes, 0, None)
             cmd = slot.cmd
             flags = _record_flags()
             _begin(cmd, op, flags)  # re-submittable on cache hits
@@ -685,7 +710,8 @@ class Kernel:
             if do_ts:
                 _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
                 _vkCmdWriteTimestamp(cmd, _ST_TOP, self.query_pool, ts_lo)
-            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.groups, lay, fill)
+            self._record_apply_body(cmd, slot, tpb, prep.pipe, prep.groups, lay, fill,
+                                    bool(prep.variant['queue']))
             if do_ts:
                 _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
             _end(cmd, op, self.dev.uma)
@@ -698,8 +724,10 @@ class Kernel:
             slot.ts_pending = (adjoint, prep.ndim, prep.n_samples)
 
     def _fill_apply_writes(self, slot, tpb, x_encoded, primal, dual, lay) -> None:
-        """Bindings 0..4 (types and the meta binding 5 are preset)."""
-        d0, d1, d2, d3, d4, _ = slot.dbi_items
+        """Bindings 0..4 and the queue at 6 (types and the meta binding 5 are
+        preset)."""
+        d0, d1, d2, d3, d4, _, d6 = slot.dbi_items
+        d6.buffer = self.apply_queue.buf
         d0.buffer = x_encoded.buffer
         d1.buffer = primal.buffer
         d2.buffer = dual.buffer
@@ -711,14 +739,20 @@ class Kernel:
             d3.buffer, d3.offset, d3.range = cb, 0, max(lay.coefs_bytes, 4)
             d4.buffer, d4.offset, d4.range = cb, lay.table_base, lay.table_bytes
 
-    def _record_apply_body(self, cmd, slot, tpb, pipe, groups, lay, fill=None) -> None:
-        """Output fill (``fill`` = (buffer, bytes): accumulate=False), bind,
-        descriptors, dispatch. A concat fill is its own submission."""
+    def _record_apply_body(self, cmd, slot, tpb, pipe, groups, lay, fill=None,
+                           queue: bool = False) -> None:
+        """Output fill (``fill`` = (buffer, bytes): accumulate=False), the
+        chunk queue's counters (``queue``), bind, descriptors, dispatch. A
+        concat fill is its own submission."""
+        if queue:
+            _barrier(cmd, _ST_COMPUTE, _ST_TRANSFER, _MB_C2TC)
+            _vkCmdFillBuffer(cmd, self.apply_queue.buf, 0, 4 * groups[1], 0)
         if fill is not None:
             _vkCmdFillBuffer(cmd, fill[0], 0, fill[1], 0)
+        if fill is not None or queue:
             _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
         _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
-        self._bind_descriptors(cmd, slot, self.apply_pll, 6)
+        self._bind_descriptors(cmd, slot, self.apply_pll, 7)
         _vkCmdDispatch(cmd, groups[0], groups[1], 1)
 
     # ---- encode family -----------------------------------------------------------
@@ -902,6 +936,53 @@ class Kernel:
         _vkCmdDispatch(cmd, groups, 1, 1)
         self._finish(slot, 'histogram', key, flags, op)
         slot.submit(op, wait=not knobs.async_dispatch())
+
+    def _order_stats(self, tpb, x_encoded: Tensor, primal: Tensor, windows) -> tuple:
+        """order_stats for prepare, cached per x contents (uid, version), basis
+        addressing, primal shape and windows; ``windows`` () for the change
+        counts alone."""
+        ndim = len(tpb)
+        key = (x_encoded.uid, x_encoded.version, tuple(primal.shape[:ndim]),
+               tuple([(b.stride, b.table.uid, b.table.version) for b in tpb]), tuple(windows))
+        cache = self._order_cache
+        got = cache.get(key)
+        if got is not None:
+            cache.move_to_end(key)
+            return got
+        n = x_encoded.shape[0]
+        starts = window_starts(n, windows[-1], ORDER_STARTS) if windows else ()
+        got = self.order_stats(tpb, x_encoded, primal.shape, tuple(windows), starts)
+        cache[key] = got
+        if len(cache) > ORDER_CACHE_MAX:
+            cache.popitem(last=False)
+        return got
+
+    def _adjoint_cap(self, tpb, x_encoded, primal, wg_size, chunk, combos, n_channels,
+                     cluster_add) -> int:
+        """Most adjoint workgroups (x times y), 0 for the natural grid: the
+        residency knobs.adjoint_residency picks from the working set of
+        k x SMs chunks per candidate k. Needs the SM count, the L2 size and
+        a key space of at most ORDER_MAX_KEYS (the order maps)."""
+        sm, l2 = self.dev.sm_count, self.l2_bytes
+        env = knobs.residency_override()
+        if env is not None:
+            return env * max(0, sm)
+        if sm <= 0 or l2 <= 0:
+            return 0
+        # The working set is at most the whole primal: when that fits, the
+        # natural grid needs no measurement.
+        cells = math.prod(int(e) for e in primal.shape[:len(tpb)])
+        if cells * 4 * n_channels <= knobs.residency_limit(l2, combos):
+            return 0
+        keys = math.prod(b.table.shape[0] * int(e) for b, e in zip(tpb, primal.shape))
+        if keys > ORDER_MAX_KEYS:
+            return 0
+        steps = knobs.residency_steps(wg_size)
+        _, _, _, ws = self._order_stats(tpb, x_encoded, primal, [k * sm * chunk for k in steps])
+        touched = ws.mean(axis=0)
+        k = knobs.adjoint_residency({s: c * 4 * n_channels for s, c in zip(steps, touched)},
+                                    combos, l2, per_lane=not cluster_add)
+        return k * sm
 
     def order_stats(self, tpb, x_encoded: Tensor, primal_shape, windows, starts):
         """Device side of gsvk.order_stats (validated inputs): ``(pairs,
@@ -1114,7 +1195,7 @@ class Kernel:
             self.dev.destroy_buffer(c.buf, c.mem)
         self._concat.clear()
         for sc in (self.hist_cursors, self.hist_rank, self.hist_partials, *self.order_maps,
-                   self.order_tables):
+                   self.order_tables, self.apply_queue):
             sc.destroy()
         if self._order_slot is not None:
             self._order_slot.destroy()

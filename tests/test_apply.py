@@ -270,26 +270,56 @@ class Randomized(unittest.TestCase):
                     want = expected(coefs, strides, tables, x, primal, dual, True)
                     self.assertLess(rel_err(P.numpy(), want + primal if accumulate else want), TOL)
 
-    def test_residency_cap(self):
-        """A per-lane-atomic adjoint on a large primal runs one workgroup per
-        SM, grid x times y, and stays exact. The size threshold is lowered and
-        an SM count stood in, so a small problem takes the path on any
-        device; 40 channels give three channel chunks over y."""
+    def test_residency(self):
+        """The adjoint's residency from the measured working set: a one-byte
+        L2 leaves one workgroup per SM (x times y), which take every chunk
+        from the queue, and the result stays exact with CLUSTER_ADD on or
+        off and with the samples sorted or not. An SM count is stood in so
+        any device takes the path; 40 channels give three channel chunks over
+        y."""
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [9, 7], 3, 3001, 40)
         x['frac'][::53, 0] = np.nan
-        tpb, X = upload_tpb(self.dev, coefs, strides, tables), self.dev.tensor(x)
+        tpb = upload_tpb(self.dev, coefs, strides, tables)
+        order = np.lexsort((x['interval'][:, 1], x['interval'][:, 0]))
         want = expected(coefs, strides, tables, x, primal, dual, True)
-        for sms in (5, 1):
-            with self.subTest(sms=sms), knob_env(self.dev, {'GS_VK_TUNED_CA_MAX_NCH': '0'}), \
-                    mock.patch.object(gsvk.knobs, 'RESIDENCY_CAP_MIN_PRIMAL_BYTES', 0), \
+        want_sorted = expected(coefs, strides, tables, x[order], primal, dual[order], True)
+        for ca, sms, srt in itertools.product(('0', '1'), (5, 1), (False, True)):
+            env = {'GS_VK_TUNED_L2_BYTES': '1', 'GS_VK_TUNED_CA_MAX_NCH': '0' if ca == '0' else '100'}
+            xs, ds = (x[order], dual[order]) if srt else (x, dual)
+            with self.subTest(cluster_add=ca, sms=sms, sorted=srt), knob_env(self.dev, env), \
                     mock.patch.object(self.dev, 'sm_count', sms):
                 P = self.dev.tensor(primal)
-                gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True, accumulate=False)
-                preps = [p for p in gsvk._kernel.kernel_for(self.dev).preps.values() if p.adjoint]
+                gsvk.apply(tpb, self.dev.tensor(xs), P, self.dev.tensor(ds), adjoint=True,
+                           accumulate=False)
+                k = gsvk._kernel.kernel_for(self.dev)
+                preps = [p for p in k.preps.values() if p.adjoint]
                 self.assertEqual(len(preps), 1)
                 gx, gy = preps[0].groups
                 self.assertLessEqual(gx * gy, max(sms, gy))
-                self.assertLess(rel_err(P.numpy(), want), TOL)
+                self.assertEqual(k.last_apply_variant['queue'], 1)
+                self.assertLess(rel_err(P.numpy(), want_sorted if srt else want), TOL)
+
+    def test_queue(self):
+        """The chunk queue in both directions: grids capped below the chunks
+        (GS_VK_TUNED_RESIDENCY over a stand-in SM count) take every chunk
+        from it, one counter per grid row; exact with channel chunks over y
+        and NaN rows."""
+        for extents, order, nch in (([40], 4, 4), ([9, 7], 3, 40), ([6, 5, 4], 4, 5)):
+            coefs, strides, tables, x, primal, dual = random_problem(self.rng, extents, order, 5001, nch)
+            x['frac'][::31, 0] = np.nan
+            tpb, X = upload_tpb(self.dev, coefs, strides, tables), self.dev.tensor(x)
+            for adjoint, sms in itertools.product((False, True), (1, 7)):
+                with self.subTest(extents=extents, adjoint=adjoint, sms=sms), \
+                        knob_env(self.dev, {'GS_VK_TUNED_RESIDENCY': '1'}), \
+                        mock.patch.object(self.dev, 'sm_count', sms):
+                    want = expected(coefs, strides, tables, x, primal, dual, adjoint)
+                    out = self.dev.tensor(primal if adjoint else dual)
+                    if adjoint:
+                        gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True, accumulate=False)
+                    else:
+                        gsvk.apply(tpb, X, self.dev.tensor(primal), out, accumulate=False)
+                    self.assertEqual(gsvk._kernel.kernel_for(self.dev).last_apply_variant['queue'], 1)
+                    self.assertLess(rel_err(out.numpy(), want), TOL)
 
     def test_combo_split(self):
         """Forward with CS = 1..16 invocations per sample (dims 0 and 1 split):

@@ -56,7 +56,7 @@ CASES = (
     (2, 30, 3, 4, 'sparse'),
     (1, 30, 4, 7, 'wrap'),
 )
-FORCE_CA = {'GS_VK_TUNED_CA_MIN_SPC': '0', 'GS_VK_TUNED_GROUP_REDUCE': '1'}
+FORCE_CA = {'GS_VK_TUNED_CA_MAX_CHANGE': '1', 'GS_VK_TUNED_GROUP_REDUCE': '1'}
 # Knob shapes beyond the defaults: TILE_K 2 at WG 128 (the largest tile
 # CLUSTER_ADD is trusted with) and past it (TILE_K 3-5, WG 256), where NVIDIA
 # miscompiles the scatter and the host turns CLUSTER_ADD off; register tiers

@@ -81,9 +81,9 @@ void main() {
     const int  st1         = split_slot / COMBO_SPLIT0;
     stage_coefs(tid);
 
-  for (uint chunk_base = gl_WorkGroupID.x * chunk_size;
+  for (uint chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : gl_WorkGroupID.x * chunk_size;
        chunk_base < uint(meta.n_samples);
-       chunk_base += grid_stride) {
+       chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : chunk_base + grid_stride) {
 
 /* A lane's TILE_K samples are a workgroup row apart: the staged write-back
  * and the combo split index the tile that way. */

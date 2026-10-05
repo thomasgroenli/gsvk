@@ -1,10 +1,13 @@
 # Sample order — design
 
-**Status (2026-10-02):**
-- **Implemented:** the measurement of §5, as `gsvk.order_stats`.
-- **Not implemented:** §4 and §6. No default reads it yet.
-- **To be replaced:** branch `residency-ws` (uncommitted) holds a residency
-  cap built on the `cell_sorted` flag, which this note replaces.
+**Status (2026-10-05):**
+- **Implemented:**
+  - the measurement of §5, as `gsvk.order_stats`;
+  - CLUSTER_ADD from the change rate (§4.1);
+  - the adjoint's residency from the measured working set, with the chunk
+    queue (§4.2).
+- **Not implemented:** TILE_K and RUNS from the change rate (§4.1), and any
+  forward rule (§9).
 
 Undecided points are marked **Open** and collected in §9.
 
@@ -18,7 +21,7 @@ share cells, and how far a run of them reaches into the primal.
 Several of the adjoint's launch-time defaults turned out to depend on that
 property. The host never measured it, so each default took a stand-in:
 
-| Default | Depends on | Stand-in today |
+| Default | Depends on | Stand-in before 2026-10 |
 |---|---|---|
 | TILE_K 2 | consecutive samples in at most 2 cells | samples per cell > 2 × subgroup, calibrated on sorted input |
 | RUNS spec constant | groups of 3+ cells occurring | samples per cell ≤ subgroup size, sorted |
@@ -120,55 +123,73 @@ The two ends have closed forms, which serve as checks on the measurement:
 
 ### 4.1 Spec constants
 
-Each current threshold was calibrated on sorted input, where samples per cell
-`λ` stands for `p` through `p = (1 − e^{−λ}) / λ`. Rewritten in `p`, the
-thresholds stay the same on sorted input and become correct on any other:
+Each threshold was calibrated on sorted input, where samples per cell `λ`
+stands for `p` through `p = (1 − e^{−λ}) / λ`. Rewritten in `p`, a threshold
+gives the same choice on sorted input and the right one on any other:
 
-| Default | Today (sorted calibration) | Restated | Random order then |
+| Default | Sorted calibration | In `p` | Status |
 |---|---|---|---|
-| TILE_K 2, grouped scatter | `λ > 2S` | `p < 1 / (2S)`, i.e. `R(2S) < 2` | K = 1 |
-| RUNS compiled | `λ ≤ S` | `p ≥ 1 / S`, i.e. `R(S) ≥ 2` (≈ `λ ≤ S`) | compiled, but every group is mixed: **Open** |
-| CLUSTER_ADD | `λ ≥ 0.5` | `p ≤ 0.79`, i.e. `R(32) ≤ 25.4` | off |
+| CLUSTER_ADD | `λ ≥ 0.5` | `p ≤ 0.79`, i.e. `R(32) ≤ 25.4` | **implemented** (`knobs.CA_MAX_CHANGE_RATE`) |
+| TILE_K 2, grouped scatter | `λ > 2S` | `p < 1 / (2S)`, i.e. `R(2S) < 2` | still `λ` (**Open**) |
+| RUNS compiled | `λ ≤ S` | `p ≥ 1 / S`, i.e. `R(S) ≥ 2` | still `λ` (**Open**) |
 
 The channel and ndim terms in `tile_k_value` stay as they are; they don't
 depend on order.
 
-**Open:** on unsorted input, CLUSTER_ADD on measured 0.82–0.99× of off at 0.5
-samples per cell and 0.85–0.93× at 1 (TUNING §1.11), although every group is
-mixed. The restated rule would turn it off there. That needs explaining
-before the rule is adopted. A plausible cause is a different register
-allocation, not the scatter itself.
+**CLUSTER_ADD on unsorted input.** With `p` near 1 the rule turns it off.
+CLUSTER_ADD had measured 0.82–0.99× of off there at 0.5–1 samples per cell
+on the natural grid. Under the residency rule of §4.2 the two time alike:
+3D, 268 MiB, 350 ms each; 3D–4D, 16–64 MiB, within 2%. Every group was mixed
+anyway, so the difference had been occupancy.
 
-### 4.2 Residency cap
+### 4.2 Residency
 
 The adjoint's atomics are fire-and-forget. How fast they retire depends on
 whether their lines stay in L2. With `G` resident workgroups of `chunk`
-samples each, the in-flight window is `L = G × chunk`:
+samples each, the in-flight window is `L = G × chunk`.
 
-- No cap when `WS(R_full × chunk) ≤ L2`, where `R_full` is the resident
-  count at full occupancy.
-- Otherwise the grid is `k × SMs`, with `k` the largest whole number for which
-  `WS(k × SMs × chunk) ≤ L2`, and `k ≥ 1`.
-  - Whole workgroups per SM, because each takes an equal grid-stride share. 896 workgroups on 82 SMs
-    (11 or 10 per SM) ran 11–19% slower than 820.
-  - **Open, hysteresis:** with the branch's box estimate, caps that removed
-    less than half the residency measured 1.01–1.07×. Requiring
-    `k ≤ R_full / (2 · SMs)` would skip them. Recheck with the exact `WS`
-    before adding it: the box overstates `WS` most at those caps.
+**The chunk queue.** A grid capped below the chunk count used to take
+chunks a grid apart (`w`, `w + G`, …). Workgroups drift, and the resident
+ones end up spread over the samples, so the window is not the `G × chunk`
+consecutive samples that `WS` measures. `QUEUE` (spec id 30) instead
+gives every workgroup each chunk, its first too, from an atomic counter, one
+per grid row. The chunks in flight are then always the latest taken: a
+contiguous window, whatever the grid, with the work shared out
+dynamically.
+- A static first chunk split the window once the grid outgrew residency:
+  the 65535-workgroup natural grid ran 1.26× slower than 12 per SM with it.
+- The natural grid keeps the grid stride. On short dispatches the queue's
+  atomic and two barriers per chunk cost 3–13%, and where nothing is capped
+  the queue measured no gain.
 
-The rule applies with CLUSTER_ADD on or off. With the cap on both, CLUSTER_ADD
-on and off time alike on unsorted input (3D, 4 channels, 256 MiB: 350 ms each).
-So the large-primal CLUSTER_ADD threshold has no reason to exist.
+**The rule** (`knobs.adjoint_residency`), per call:
+- `WS(k)` is the working set of `k` workgroups per SM:
+  `WS(k × SMs × chunk)` cells × 4 bytes × channels, measured by §5.
+- **The natural grid** when the working set at full occupancy fits
+  `L2 × (stencil / 64)^0.25`, with stencil the combos per sample (64 for 3D
+  cubic).
+- **Otherwise** the most of 1, 2, 3, 4, 6, 8 workgroups per SM whose working
+  set fits, or 1, taking chunks from the queue.
+- **Per-lane atomics** (CLUSTER_ADD off) take at most 3 per SM. They flood the
+  memory system whatever the working set: unsorted input timed alike at 1–4
+  per SM, and coarse-sorted input was best at 2–3 although its working set
+  fitted at 8.
+- **The stencil scaling**: a bigger stencil tolerates a bigger working set.
+  The best caps in the sweep sat near 1, 2, 4–6 and 6–10 MiB in 1D–4D. A
+  plausible reason: each primal line fetched serves more atomics in 4D (256
+  combos per sample) than in 3D (64). The exponent 0.25 is fitted; 0, 0.4
+  and 0.5 scored worse.
 
 ### 4.3 Hardware inputs
 
-- **SM count:** `VK_NV_shader_sm_builtins`. Without it there is no cap.
-- **L2 size:** Vulkan reports none. A table of measured devices (RTX 3090 and
-  A6000: 6 MiB) plus `GS_VK_TUNED_L2_BYTES`; unknown means no cap.
-- **Resident workgroups per SM at full occupancy:** the branch assumes 1152
-  threads (12 of the adjoint's 96-lane workgroups at 48–56 registers).
-  **Open:** read it from the pipeline's register and shared-memory use
-  instead.
+- **SM count:** `VK_NV_shader_sm_builtins`. Without it, the natural grid.
+- **L2 size:** Vulkan reports none. `knobs.L2_BYTES_BY_NAME` lists the
+  measured devices (RTX 3090 and A6000: 6 MiB), and `GS_VK_TUNED_L2_BYTES`
+  gives it elsewhere. Unknown means the natural grid.
+- **Resident workgroups per SM at full occupancy:** 1152 threads assumed (12
+  of the adjoint's 96-lane workgroups at 48–56 registers). It sets the last
+  candidate. **Open:** read it from the pipeline's register and shared-memory
+  use instead.
 
 ## 5. Measuring the statistics
 
@@ -215,7 +236,14 @@ measures.
 **Cost.** RTX 3090, 4 starts × 12 window lengths (k × 82 × 96 samples,
 k = 1–12) plus the change count: 1.1–2.0 ms per call for 0.26–4.2M samples
 and 0.26–2.1M cells, waits included. The adjoints these defaults decide take
-0.6–960 ms in that range. Caching per version (below) is not built yet.
+0.6–960 ms in that range. `prepare` caches the results (below).
+
+**In `prepare`.** The adjoint's `prepare` asks for the change rate (one pass)
+and, where the SM count and L2 size are known, the working sets at `k × SMs
+× chunk` for the candidate `k`. The kernel keeps the last 64 results by `x`'s
+uid and version, the basis addressing and the primal shape. A prepared call
+is reused for the same tensors (the validated-call cache), so its launch
+config is the one measured on its first call.
 
 **Caching.** The statistics depend only on `x`'s contents. Every gsvk write
 bumps `Tensor.version` (upload, fill, encode, permute), so they are cached
@@ -231,100 +259,106 @@ per `(uid, version)`.
 version. For fits that re-sort every iteration, using the previous version's
 statistics avoids the wait; positions move little between iterations.
 
-## 6. What goes away
+## 6. What went away
 
-- `Tensor.cell_sorted` (`SortPlan` sets it today): the statistics replace it.
+- `Tensor.cell_sorted`, which `SortPlan` set: the change rate replaces it.
 - `RESIDENCY_CAP_MIN_PRIMAL_BYTES` (96 MiB) and
-  `CA_MIN_SAMPLES_PER_CELL_LARGE` (16).
-- Samples per cell as the input to TILE_K, RUNS and CLUSTER_ADD, replaced by
-  `p` (§4.1).
-- The branch's sorted/unsorted switch in `residency_cap`.
-
-`GS_VK_TUNED_RESIDENCY_CAP` stays as an override (0 off, N workgroups per SM),
-and so does the `GS_VK_TUNED_CA_*` pair.
+  `CA_MIN_SAMPLES_PER_CELL_LARGE` (16), with `knobs.residency_cap`.
+- Samples per cell as the input to CLUSTER_ADD (TILE_K and RUNS still use
+  it, §4.1).
+- `GS_VK_TUNED_RESIDENCY_CAP` and `GS_VK_TUNED_CA_MIN_SPC`, replaced by
+  `GS_VK_TUNED_RESIDENCY` (workgroups per SM, both directions; 0 the natural
+  grid) and `GS_VK_TUNED_CA_MAX_CHANGE` (the change-rate threshold).
 
 ## 7. Validation
 
-1. **Sorted input reproduces today.** On the TUNING §1.1 and §1.11 density
-   grids, the restated rules choose the same TILE_K, RUNS and CLUSTER_ADD.
-   They differ only where the old stand-ins were off-calibration.
-2. **The estimator against measurement.** For each order below, predict the
-   best cap from the measured `WS` and compare with a sweep of caps at 1–12 workgroups
-   per SM. Cover 3D and 4D, 4–32 channels, 0.5–8 samples per cell. Orders:
-   - sorted;
-   - random;
-   - block-shuffled (sorted, cut into blocks of 2^10–2^16 samples, blocks shuffled);
-   - k interleaved sorted streams;
-   - sorted by a coarser grid (clustered);
-   - Morton (the gsvk-52 exploration).
-3. **Acceptance.**
-   - No configuration slower than main by more than 3% at the median.
-   - The gains in §8 kept, within 10% of the best measured cap.
-   - Run on the RTX 3090 and on the A6000.
+1. **A sweep of grids.** 136 configurations: 1D–4D at about 1M cells, 4–32
+   channels, 0.5–16 samples per cell, in four sample orders:
+   - row-major sorted;
+   - block-shuffled (sorted, then blocks of 4096 samples shuffled);
+   - coarse-sorted (by a 2× coarser grid, random within);
+   - random.
 
-## 8. Measurements so far
+   Each was timed at 1, 2, 3, 4, 6, 8 and 12 workgroups per SM with the
+   queue, and on the natural grid, both directions, RTX 3090. Every grid
+   was warmed for 1 s first and the minimum of 4 calls kept: the memory clock
+   drops while the host reconfigures, and single warm-up calls had read up to
+   4× slow, making the curves look jagged. The scratchpad of session 0ad26565
+   has `ab/cap_sweep2.py`, `sr0.jsonl`, `sr2.jsonl` and `sr_rules.py`.
+2. **A/B against main**, both directions, through `prepare` with no
+   overrides: `ab/ab_dirs.py` and the `ab_final*.log` logs, on the RTX 3090
+   and the A6000.
+3. **Exactness:**
+   - the queue in both directions, with channel chunks over grid rows, NaN
+     rows, and CLUSTER_ADD on and off (`tests/test_apply.py`);
+   - the full suite on a 3090, the A6000 and llvmpipe, and with the dim-0
+     cache forced on (TUNING §1.11's fault).
 
-RTX 3090, 595.91, order 4, identity tables, uniform samples sorted by
-`sort_plan`. Branch `residency-ws` (flag-based window model, whole workgroups
-per SM) against main `a10a582`. Adjoint time ratio, interleaved in-process A/B
-(scratchpad of session 0ad26565: `ab/ab_res.py`, `ab_res1.log`,
-`ab_res2.log`).
+## 8. Measurements
 
-| Sorted, flagged | 1 per cell | 2 | 4 | 8 |
-|---|---:|---:|---:|---:|
-| 4D, 32 ch (128 MiB) | 0.25 | 0.32 | 0.59 | 1.06 |
-| 4D, 16 ch (64 MiB) | 0.51 | 0.80 | 1.07 | 1.00 |
-| 3D, 32 ch (32 MiB) | 0.26 | | 1.01 | |
-| 3D, 32 ch (256 MiB) | 0.28 | | 0.59 | |
-| 4 ch, 3D and 4D | 1.00 | | 1.00 | |
+**The rule against the sweep** (adjoint, 136 configurations): its grid's
+time over the best grid's.
+- Median 1.002, 75th percentile 1.024, 90th 1.10, 95th 1.14, worst 1.47.
+- The natural grid scored a geometric mean of 1.73 against the best, with
+  62 configurations more than 5% off.
+- The worst cases are block-shuffled input at 32 channels (1.47): its best
+  grid matches the sorted input's, but the window's union of blocks
+  overstates the reuse at stake.
 
-The rows are also in the scratchpad (`res_a.log`–`res_d.log`):
-- **Unsorted, 1 per cell:** 0.33–0.54 from 16 MiB primals up, any channel
-  count; 1.00 at 4 MiB and at 256 MiB (main already capped there).
-- **Sorted but unflagged, under the branch's unsorted assumption:** 2.2–5.2×
-  slower than main. This failure is what §3–§5 remove.
+**A/B against main** (RTX 3090, interleaved in-process, adjoint time new /
+old):
+
+| Input | Ratio |
+|---|---|
+| sorted, 32 channels, 1 sample per cell, 1D / 2D / 3D / 4D | 0.15 / 0.18 / 0.26 / 0.25 |
+| sorted, 4D 32 channels, 2 / 4 / 8 per cell | 0.27 / 0.53 / 0.97 |
+| sorted, 3D 32 channels at 4 per cell; 16 channels at 1 | 0.71; 0.65 |
+| unsorted, 3D–4D, 4–16 channels, 1–4 per cell | 0.32–0.60 |
+| dense, bench-sized, 4 channels, or the full working set fits | 0.98–1.01 |
+| forward, every configuration | 1.00 |
+
+Unsorted 3D 32 channels at 1 per cell was 0.98: main already capped it, under
+the 96 MiB rule.
+
+The RTX A6000 (84 SMs, also GA102, 6 MiB L2) agrees:
+- sorted, 16–32 channels at 1–4 per cell: 0.16–0.67;
+- unsorted: 0.31–0.56;
+- dense, bench-sized and 4-channel: 1.00–1.01;
+- forwards: 0.99–1.00.
+
+**Earlier evidence** (2026-10-02, the residency-ws branch's box estimate,
+same machine):
 - **Mechanism:** the cap wins come from L2 residency of the working set, not
-  from the subgroup class. A host replay at 1 sample per cell gives 20.6 runs
-  per 32-lane group, and 4% of groups exceed `RUNS_MAX`. The ratios hold at
-  extents 60/64/68 and 30/32/34, so they are not power-of-two effects.
-
-**The measured `WS` against the best measured caps** (scratchpad
-`ab/order_check.py`, `order_check.log`). The rule of §4.2 at 6 MiB with the
-measured `WS` (no hysteresis), compared per configuration with the best of
-the grids timed this week:
-
-- **Unsorted, 7 configs:** the best measured cap, or one within 1%, in all.
-- **Sorted, 4D, 4–32 channels, 1–8 per cell:** within 7% of the best in
-  every case. It caps at 82, 164, 328, 410 and 656, and leaves 4 channels,
-  and 16 channels at 8 per cell, uncapped.
-- **Sorted, 3D, 16–32 channels: three misses, 1.28×, 1.41× and 1.32× the
-  best.** The best cap's measured `WS` is 2.7–3.5 MiB, against 5.5–9.5 MiB at
-  the best caps in 4D.
-
-Now that `WS` is exact, that gap is not estimation error: fitting L2 is not
-the whole criterion (§9, item 9).
+  from the subgroup class. A host replay at 1 sample per cell gives 20.6
+  runs per 32-lane group, and 4% of groups exceed `RUNS_MAX`.
+- **Not power-of-two effects:** the ratios hold at extents 60/64/68 and
+  30/32/34.
 
 ## 9. Open
 
-1. Unsorted input with CLUSTER_ADD on is faster than off (§4.1): explain
-   before restating the rule.
-2. RUNS spec constant on random order: compiled but unused; it costs
-   registers (TUNING §1.11).
-3. Resident workgroups per SM from pipeline statistics instead of a constant
-   (§4.3).
-4. Readback timing for re-sorted fits (§5).
-5. **The forward.** Sparse sorted forwards gained up to 30% at 4–8 workgroups
-   per SM (TUNING §1.4). Its primal reads have the same working set, so
-   `WS` may decide its grid too.
-6. L2 sizes beyond the measured devices (§4.3).
-7. How many window starts the measurement needs (§5), and whether `WS` varies
-   along the samples enough to matter. Fit data may be denser in some
-   regions than others.
-8. The cap's hysteresis, rechecked with the exact `WS` (§4.2).
-9. **The cap's criterion.** At their best caps, 3D adjoints run with
-   2.7–3.5 MiB working sets and 4D ones with 5.5–9.5 MiB (§8).
-   - A plausible reason is atomics per line: a 4D sample makes 256 combos
-     against 3D's 64, so each line fetched into L2 serves more of them.
-   - A rule could weigh the miss traffic `WS` causes against the occupancy a
-     cap gives up, instead of a fixed share of L2.
-   - It needs a model fit on the timed grids, then a check on new ones.
+1. **TILE_K and RUNS from the change rate** (§4.1). RUNS on random order is
+   compiled but unused, and costs registers (TUNING §1.11).
+2. **The forward.** It keeps the natural grid. Over the sweep, 2–4 workgroups
+   per SM ran unsorted forwards up to 2.9× faster, and 3–8 per SM sparse
+   sorted ones up to 2.3×. But no working-set rule predicted them: the best
+   scored a geometric mean of 1.10 with 45 misses over 5%, against the natural
+   grid's 1.23. Limiting only input with a change rate above 0.95 to 2–4 per
+   SM scored 1.04 on those 32 configurations, never worse than natural by
+   more than 2%. It splits by channel count without a model, so it is not
+   adopted.
+3. **Block-shuffled input** (§8): a working set per contiguous run of the
+   window, instead of its union, may fit it.
+4. **Resident workgroups per SM** from pipeline statistics instead of a
+   constant (§4.3).
+5. **L2 sizes** beyond the measured devices (§4.3). The rule was fitted on
+   GA102 only.
+6. **Stale launch configs.** A prepared call keeps the grid measured on its
+   first call. A `SortPlan.update` changes `x`'s contents but not the call, so
+   its grid follows the first sort. Positions in a fit move little between
+   iterations; re-measuring on each new version costs a pass and a sync.
+7. **How many window starts** the measurement needs (§5), and whether `WS`
+   varies along the samples enough to matter. Fit data may be denser in
+   some regions than others.
+8. **The natural grid past 6.3M samples** (65535 workgroups) still takes
+   chunks a grid apart. The queue would keep its window contiguous, but
+   measured no gain on the configurations timed.

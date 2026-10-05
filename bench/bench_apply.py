@@ -25,7 +25,8 @@ as time-slicing.
 The default extents (EXTENT) give 244+ samples per cell. --spc sets the
 average samples per cell instead, extent round((n / spc) ** (1 / ndim)):
 the adjoint's TILE_K, CLUSTER_ADD and residency defaults all turn on density
-(TUNING §1.1, §1.4, §1.11), so sweep it, e.g. --spc 1 16 32 64 256.
+and the samples' order (TUNING §1.1, §1.4, §1.11; docs/ORDER.md), so sweep
+it, e.g. --spc 1 16 32 64 256.
 
     python bench/bench_apply.py --device 1 --ndim 1 2 3 4 --channels 4 32 \\
         --mode sync async --json out.json

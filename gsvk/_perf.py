@@ -154,7 +154,7 @@ class _PerfQuery:
                 slot.write_meta(meta)
                 kernel._fill_apply_writes(slot, tpb, x_encoded, primal, dual, lay)
                 if kernel.push_descriptor is None:
-                    _vkUpdateDescriptorSets(d, 6, slot.writes, 0, None)
+                    _vkUpdateDescriptorSets(d, 7, slot.writes, 0, None)
                 # A performance query must not be reset in the command buffer
                 # that begins it (VUID-vkCmdBeginQuery-None-02863).
                 _begin(cmd, 'perf: reset', _ONE_TIME)
@@ -163,7 +163,8 @@ class _PerfQuery:
                 dev.submit(cmd, 'perf: reset', wait=True)
                 _begin(cmd, 'perf', _ONE_TIME)
                 vk.vkCmdBeginQuery(cmd, pool, 0, 0)
-                kernel._record_apply_body(cmd, slot, tpb, pipe, groups, lay, fill)
+                kernel._record_apply_body(cmd, slot, tpb, pipe, groups, lay, fill,
+                                          bool(kernel.last_apply_variant.get('queue')))
                 vk.vkCmdEndQuery(cmd, pool, 0)
                 _end(cmd, 'perf', dev.uma)
                 dev.submit(cmd, 'perf: submit/wait', wait=True)

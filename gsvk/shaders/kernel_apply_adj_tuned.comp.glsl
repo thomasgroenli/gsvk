@@ -384,9 +384,9 @@ void main() {
 #endif
     stage_coefs(tid);
 
-  for (uint chunk_base = gl_WorkGroupID.x * chunk_size;
+  for (uint chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : gl_WorkGroupID.x * chunk_size;
        chunk_base < uint(meta.n_samples);
-       chunk_base += grid_stride) {
+       chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : chunk_base + grid_stride) {
 
 #ifdef SG_GROUP
 /* With CLUSTER_ADD a lane's TILE_K samples are adjacent, so a subgroup holds

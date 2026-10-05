@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import math
 import os
 import tempfile
 import unittest
@@ -50,10 +51,11 @@ class Knobs(unittest.TestCase):
                     {'GS_VK_TUNED_MAX_CACHED_CH': '2', 'GS_VK_TUNED_MAX_REGISTER_CH': '1'},
                     {'GS_VK_TUNED_MAX_REGISTER_CH': '0'}, {'GS_VK_TUNED_MAX_WGS': '3'},
                     {'GS_VK_TUNED_SMEM_CAP': '4096'}, {'GS_VK_TUNED_CA_MAX_NCH': '100000'},
-                    {'GS_VK_TUNED_CA_MAX_NCH': '0'}, {'GS_VK_TUNED_CA_MIN_SPC': '0'},
-                    {'GS_VK_TUNED_GROUP_REDUCE': '0', 'GS_VK_TUNED_CA_MIN_SPC': '0'},
+                    {'GS_VK_TUNED_CA_MAX_NCH': '0'}, {'GS_VK_TUNED_CA_MAX_CHANGE': '1'},
+                    {'GS_VK_TUNED_GROUP_REDUCE': '0', 'GS_VK_TUNED_CA_MAX_CHANGE': '1'},
                     {'GS_VK_TUNED_COALESCE_DUAL': '1'}, {'GS_VK_TUNED_COALESCE_DUAL': '0'},
-                    {'GS_VK_TUNED_RESIDENCY_CAP': '1', 'GS_VK_TUNED_CA_MAX_NCH': '0'}):
+                    {'GS_VK_TUNED_RESIDENCY': '1', 'GS_VK_TUNED_CA_MAX_NCH': '0'},
+                    {'GS_VK_TUNED_RESIDENCY': '2', 'GS_VK_TUNED_L2_BYTES': '1'}):
             with self.subTest(env=env), self.knob_env(env):
                 self.probe()
 
@@ -99,32 +101,25 @@ class Knobs(unittest.TestCase):
             self.assertEqual(f(4, True, 4, 1.0), 3)
 
     def test_cluster_add_policy(self):
-        f = knobs.cluster_add_default   # (n_channels, n_samples, extents, grouped, subgroup)
-        thr = knobs.CA_MIN_SAMPLES_PER_CELL
+        f = knobs.cluster_add_default   # (n_channels, change_rate, grouped, subgroup)
+        thr = knobs.CA_MAX_CHANGE_RATE
         with mock.patch.dict(os.environ):
-            os.environ.pop('GS_VK_TUNED_CA_MIN_SPC', None)
+            os.environ.pop('GS_VK_TUNED_CA_MAX_CHANGE', None)
             reset_knobs()
             try:
-                for extents in ((64,), (8, 8), (4, 4, 4)):   # the same threshold in every ndim
-                    n = int(64 * thr)                       # fewer samples than cells
-                    self.assertEqual((f(4, n, extents, True), f(4, n - 1, extents, True)), (1, 0))
-                self.assertEqual(f(4, 64 * 32, (64,), True, 64), 0)   # a subgroup's worth
-                self.assertEqual(f(4, 64 * 64, (64,), True, 64), 1)
-                # A large primal not known to be in cell order keeps the higher
-                # threshold, and residency_cap below it.
-                big, large = knobs.RESIDENCY_CAP_MIN_PRIMAL_BYTES, knobs.CA_MIN_SAMPLES_PER_CELL_LARGE
-                self.assertEqual((f(4, 64 * large, (64,), True, 32, big),
-                                  f(4, 64 * large - 1, (64,), True, 32, big)), (1, 0))
-                self.assertEqual(f(4, 64 * thr, (64,), True, 32, big, True), 1)
-                p = knobs.CA_MIN_SAMPLES_PER_CELL_PLAIN
-                self.assertEqual((f(4, 64 * p, (64,)), f(4, 64 * p - 1, (64,))), (1, 0))
-                self.assertEqual(f(257, 10**6, (8,), True), 0)
+                self.assertEqual((f(4, thr, True), f(4, thr + 0.01, True)), (1, 0))
+                self.assertEqual((f(4, 0.0, True), f(4, 1.0, True)), (1, 0))   # sorted dense; random
+                # Sorted uniform input at 0.5 samples per cell sits at the threshold.
+                self.assertAlmostEqual(thr, (1 - math.exp(-0.5)) / 0.5, places=2)
+                self.assertEqual((f(4, 1 / 64, True, 64), f(4, 1 / 32, True, 64)), (1, 0))
+                p = knobs.CA_MAX_CHANGE_RATE_PLAIN
+                self.assertEqual((f(4, p), f(4, p * 1.01)), (1, 0))
+                self.assertEqual(f(257, 0.0, True), 0)
             finally:
                 reset_knobs()
-        # The env threshold is a float; 0 turns CLUSTER_ADD on everywhere.
-        for env, want in (('0.25', (1, 0)), ('2', (0, 0)), ('0', (1, 1))):
-            with self.subTest(env=env), self.knob_env({'GS_VK_TUNED_CA_MIN_SPC': env}):
-                self.assertEqual((f(4, 16, (64,), True), f(4, 15, (64,), True)), want)
+        for env, want in (('1', (1, 1)), ('0.5', (1, 0)), ('0', (0, 0))):
+            with self.subTest(env=env), self.knob_env({'GS_VK_TUNED_CA_MAX_CHANGE': env}):
+                self.assertEqual((f(4, 0.4, True), f(4, 0.6, True)), want)
 
     def test_runs_policy(self):
         f = knobs.runs_scatter   # (cluster_add, grouped, tile_k, samples_per_cell, subgroup)
@@ -133,24 +128,35 @@ class Knobs(unittest.TestCase):
         self.assertEqual((f(0, True, 1, 4, 32), f(1, False, 1, 4, 32), f(1, True, 2, 4, 32)),
                          (0, 0, 0))
 
-    def test_residency_cap_policy(self):
-        f = knobs.residency_cap     # (adjoint, cluster_add, primal_bytes, sm_count)
-        big = knobs.RESIDENCY_CAP_MIN_PRIMAL_BYTES
+    def test_adjoint_residency_policy(self):
+        f = knobs.adjoint_residency   # (working_set {k: bytes}, stencil, l2, per_lane)
+        mib = 1 << 20
+        steps = knobs.residency_steps(96)
+        self.assertEqual(steps, (1, 2, 3, 4, 6, 8, 12))
+        self.assertEqual(knobs.residency_steps(64)[-1], 16)
+        ws = {k: k * mib for k in steps}                  # 1 MiB per workgroup per SM
         with mock.patch.dict(os.environ):
-            os.environ.pop('GS_VK_TUNED_RESIDENCY_CAP', None)
+            os.environ.pop('GS_VK_TUNED_RESIDENCY', None)
             reset_knobs()
             try:
-                self.assertEqual(f(True, 0, big, 82), 82)
-                self.assertEqual(f(True, 0, big - 1, 82), 0)
-                self.assertEqual(f(True, 1, big, 82), 0)    # CLUSTER_ADD on: needs occupancy
-                self.assertEqual(f(False, 0, big, 82), 0)   # the forward
-                self.assertEqual(f(True, 0, big, 0), 0)     # no SM count
+                self.assertEqual(f(ws, 64, 6 * mib, False), 6)     # the most that fits L2
+                self.assertEqual(f(ws, 64, 100 * mib, False), 0)   # all fit: the natural grid
+                self.assertEqual(f(ws, 64, mib // 2, False), 1)    # none fit: the fewest
+                # A bigger stencil tolerates more: 256 combos, L2 x 4 ** 0.25.
+                self.assertEqual(f(ws, 256, 6 * mib, False), 8)
+                # Per-lane atomics take at most PER_LANE_MAX_WGS_PER_SM once capped.
+                self.assertEqual(f(ws, 64, 11 * mib, True), knobs.PER_LANE_MAX_WGS_PER_SM)
+                self.assertEqual(f(ws, 64, 100 * mib, True), 0)
+                self.assertEqual(knobs.l2_bytes('NVIDIA GeForce RTX 3090'), 6 * mib)
+                self.assertEqual(knobs.l2_bytes('llvmpipe (LLVM 21.1.8, 256 bits)'), 0)
             finally:
                 reset_knobs()
-        with self.knob_env({'GS_VK_TUNED_RESIDENCY_CAP': '1'}):
-            self.assertEqual(f(True, 0, 4, 82), 82)
-        with self.knob_env({'GS_VK_TUNED_RESIDENCY_CAP': '0'}):
-            self.assertEqual(f(True, 0, big, 82), 0)
+        with self.knob_env({'GS_VK_TUNED_RESIDENCY': '2'}):
+            self.assertEqual(f(ws, 64, 6 * mib, False), 2)
+        with self.knob_env({'GS_VK_TUNED_RESIDENCY': '0'}):
+            self.assertEqual(f(ws, 64, 6 * mib, False), 0)       # the natural grid
+        with self.knob_env({'GS_VK_TUNED_L2_BYTES': str(64 * mib)}):
+            self.assertEqual(knobs.l2_bytes('llvmpipe'), 64 * mib)
 
     def test_full_subgroups_policy(self):
         f = knobs.full_subgroups   # (wg_size, subgroup_size, cluster_add, grouped)

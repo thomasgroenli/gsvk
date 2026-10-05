@@ -404,60 +404,44 @@ def cluster_add_env_decision(n_channels: int) -> int | None:
     return 1 if n_channels <= thr else 0
 
 
-# Samples per primal cell from which CLUSTER_ADD pays for the grouped
-# (_grp) adjoint. At TILE_K 1 (which tile_k_value picks up to a K=2
-# subgroup's span) a group spanning three or more cells scatters one atomic
-# per run of equal cells (GRP_RUNS), so sorted input pays from half a
-# sample per cell. RTX 3090, 4 channels, 32-lane subgroups, CLUSTER_ADD on
-# against off, sorted: 0.69-0.94x at 0.5 per cell in 1D-4D, 0.56-0.61x at 1,
-# 0.26-0.27x at 4, 0.18-0.19x at 16; at 0.2-0.3, 3D loses 10%, and at 0.1
-# every ndim 1.8-2.7x. Unsorted 0.82-0.99x at 0.5, 0.85-0.93x at 1,
-# 0.98-1.08x at 4-16. A large primal in cell order takes it too; there 4D
-# loses up to 13% between 0.5 and about 0.6 per cell. §1.11.
-CA_MIN_SAMPLES_PER_CELL = 0.5
-# The same for a primal of RESIDENCY_CAP_MIN_PRIMAL_BYTES or more whose
-# samples are not known to be in cell order (Tensor.cell_sorted). Below it
-# CLUSTER_ADD stays off and residency_cap applies: unsorted runs are one
-# lane, and without the cap their atomics flood the memory system (3D, 268
-# MiB, 1 per cell: 1163 ms with CLUSTER_ADD, 350 capped without; sorted,
-# 54 with, 76 capped without).
-CA_MIN_SAMPLES_PER_CELL_LARGE = 16
-CA_MIN_SAMPLES_PER_CELL_PLAIN = 32
+# Change rate (docs/ORDER.md §3: the share of consecutive samples in different
+# cells, gsvk.order_stats) up to which CLUSTER_ADD pays for the grouped
+# (_grp) adjoint. Its runs class scatters one atomic per run of equal cells,
+# so it pays once runs are longer than one sample. 0.79 is sorted uniform
+# input at 0.5 samples per cell, (1 - e^-0.5) / 0.5, where it was calibrated:
+# RTX 3090, 4 channels, CLUSTER_ADD on against off, sorted: 0.69-0.94x at 0.5
+# per cell in 1D-4D, 0.56-0.61x at 1, 0.26-0.27x at 4, 0.18-0.19x at 16; at
+# 0.2-0.3 per cell (change rate 0.86-0.91), 3D loses 10%, and at 0.1 (0.95)
+# every ndim 1.8-2.7x. Unsorted input (change rate ~1) takes per-lane atomics
+# either way, and with residency_wgs they time alike (3D, 268 MiB: 350 ms
+# each). §1.11.
+CA_MAX_CHANGE_RATE = 0.79
+# The plain module's probe pays from 32 samples per cell, sorted.
+CA_MAX_CHANGE_RATE_PLAIN = 1 / 32
 
 
 @cache
-def _ca_min_spc_env() -> float | None:
-    v = _float_env('GS_VK_TUNED_CA_MIN_SPC')
+def _ca_max_change_env() -> float | None:
+    v = _float_env('GS_VK_TUNED_CA_MAX_CHANGE')
     return None if v is None else max(0.0, v)
 
 
-def cluster_add_default(n_channels: int, n_samples: int, primal_extent,
-                        grouped: bool = False, subgroup_size: int = 32,
-                        primal_bytes: int = 0, cell_sorted: bool = False) -> int:
-    """Occupancy-aware CLUSTER_ADD default: on when average samples per
-    primal cell reach CA_MIN_SAMPLES_PER_CELL (grouped module;
-    CA_MIN_SAMPLES_PER_CELL_LARGE for a large primal not known to be in cell
-    order; subgroups wider than 32 need at least one subgroup's worth) or 32
-    (plain module), n_channels <= 256. GS_VK_TUNED_CA_MIN_SPC overrides.
-    §1.11."""
+def cluster_add_default(n_channels: int, change_rate: float, grouped: bool = False,
+                        subgroup_size: int = 32) -> int:
+    """CLUSTER_ADD default from the samples' measured change rate
+    (gsvk.order_stats): on up to CA_MAX_CHANGE_RATE with the grouped module
+    (subgroups wider than 32 lanes need a subgroup's worth of samples per
+    run, 1 / subgroup_size) or CA_MAX_CHANGE_RATE_PLAIN with the plain one,
+    n_channels <= 256. GS_VK_TUNED_CA_MAX_CHANGE overrides the threshold (1:
+    always on). §1.11."""
     if n_channels > 256:
         return 0
-    thr = _ca_min_spc_env()
-    if thr is None and grouped:
-        large = primal_bytes >= RESIDENCY_CAP_MIN_PRIMAL_BYTES and not cell_sorted
-        thr = CA_MIN_SAMPLES_PER_CELL_LARGE if large else CA_MIN_SAMPLES_PER_CELL
-        if subgroup_size > 32:
-            thr = max(thr, subgroup_size)
-    elif thr is None:
-        thr = CA_MIN_SAMPLES_PER_CELL_PLAIN
-    if thr == 0:
-        return 1
-    cells = 1
-    for e in primal_extent:
-        cells *= int(e)
-        if thr * cells > n_samples:
-            return 0
-    return 1
+    thr = _ca_max_change_env()
+    if thr is None:
+        thr = CA_MAX_CHANGE_RATE if grouped else CA_MAX_CHANGE_RATE_PLAIN
+        if grouped and subgroup_size > 32:
+            thr = min(thr, 1 / subgroup_size)
+    return int(change_rate <= thr)
 
 
 def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int, grouped: bool) -> int:
@@ -471,30 +455,92 @@ def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int, grouped: 
                and wg_size % subgroup_size == 0)
 
 
-#: Primal size from which a per-lane-atomic adjoint runs one workgroup per
-#: SM (residency_cap). §1.4.
-RESIDENCY_CAP_MIN_PRIMAL_BYTES = 96 << 20
+#: L2 cache sizes by device name (substring), for adjoint_residency: Vulkan
+#: reports none. Only devices the rule was measured on; GS_VK_TUNED_L2_BYTES
+#: gives the size elsewhere, and without one the adjoint keeps the natural
+#: grid. §1.4.
+L2_BYTES_BY_NAME = (('GeForce RTX 3090', 6 << 20), ('RTX A6000', 6 << 20))
+#: Resident threads per SM the residency rule assumes at full occupancy: 12
+#: of the adjoint's 96-lane workgroups at its 48-56 registers (GA102).
+RESIDENT_THREADS_PER_SM = 1152
+#: Workgroups per SM the adjoint's residency rule chooses among.
+RESIDENCY_STEPS = (1, 2, 3, 4, 6, 8, 12, 16)
+#: Most workgroups per SM for per-lane atomics (CLUSTER_ADD off): they flood
+#: the memory system whatever the working set (unsorted input timed alike at
+#: 1-4 per SM; coarse-sorted 2-3 best, 1.28-1.34x at 8). §1.4.
+PER_LANE_MAX_WGS_PER_SM = 3
 
 
 @cache
-def _residency_cap_env() -> int | None:
-    return _int_env('GS_VK_TUNED_RESIDENCY_CAP')
+def _l2_bytes_env() -> int | None:
+    v = _int_env('GS_VK_TUNED_L2_BYTES')
+    return None if v is None else max(0, v)
 
 
-def residency_cap(adjoint: bool, cluster_add: int, primal_bytes: int, sm_count: int) -> int:
-    """Most apply workgroups (grid x times y), 0 for no cap. A per-lane-atomic
-    adjoint (CLUSTER_ADD off) on a primal of RESIDENCY_CAP_MIN_PRIMAL_BYTES or
-    more runs one workgroup per SM. Its atomics are fire-and-forget, and at
-    full occupancy they flood the memory system: RTX 3090, 3D, 4 / 16
-    channels, 2.8-7x faster capped at 128 MiB and up, neutral at 64 MiB, 5-12%
-    slower at 32 MiB and below; sorted or not. It needs the SM count
-    (VK_NV_shader_sm_builtins), so it is off elsewhere.
-    GS_VK_TUNED_RESIDENCY_CAP: 0 disables it, 1 applies it at any primal
-    size. §1.4."""
-    env = _residency_cap_env()
-    if not adjoint or cluster_add or sm_count <= 0 or env == 0:
+def l2_bytes(device_name: str) -> int:
+    """The device's L2 size in bytes, 0 if unknown. §1.4."""
+    env = _l2_bytes_env()
+    if env is not None:
+        return env
+    for name, size in L2_BYTES_BY_NAME:
+        if name in device_name:
+            return size
+    return 0
+
+
+@cache
+def _residency_env() -> int | None:
+    return _int_env('GS_VK_TUNED_RESIDENCY')
+
+
+def residency_steps(wg_size: int) -> tuple:
+    """Workgroups per SM the residency rule may choose, up to full occupancy
+    for `wg_size`-lane workgroups (RESIDENT_THREADS_PER_SM, at most 16)."""
+    full = max(1, min(16, RESIDENT_THREADS_PER_SM // max(1, wg_size)))
+    return tuple(sorted({min(k, full) for k in RESIDENCY_STEPS}))
+
+
+def residency_override() -> int | None:
+    """GS_VK_TUNED_RESIDENCY: workgroups per SM for both directions (0: the
+    natural grid), or None for the defaults."""
+    env = _residency_env()
+    return None if env is None else max(0, env)
+
+
+def residency_limit(l2: int, stencil: int) -> float:
+    """Bytes of working set the adjoint keeps within: L2 x (stencil / 64) **
+    0.25 (adjoint_residency)."""
+    return l2 * (stencil / 64) ** 0.25
+
+
+def adjoint_residency(working_set, stencil: int, l2: int, per_lane: bool) -> int:
+    """Workgroups per SM for the adjoint, 0 for the natural grid
+    (docs/ORDER.md §4.2). The natural grid when the working set at full
+    occupancy (the last candidate) fits L2 x (stencil / 64) ** 0.25; else the
+    most workgroups per SM whose working set fits, or the fewest.
+    `working_set` maps each candidate (residency_steps) to the bytes of
+    primal cells k workgroups per SM touch (gsvk.order_stats on k x SMs
+    chunks); `stencil` is the combos per sample. A primal line serves more
+    atomics per fetch the bigger the stencil, so larger stencils tolerate a
+    larger working set (best caps on the RTX 3090 sat near 1, 2, 4-6 and
+    6-10 MiB in 1D-4D). Per-lane atomics take at most PER_LANE_MAX_WGS_PER_SM.
+
+    RTX 3090, 136 configurations (1D-4D, 4-32 channels, 0.5-16 samples per
+    cell, sorted, block-shuffled, coarse-sorted and random orders), against
+    the best of 1-12 per SM and the natural grid: median 1.00, 90th
+    percentile 1.10, worst 1.47 (block-shuffled input, where the window's
+    union of blocks overstates the reuse at stake). GS_VK_TUNED_RESIDENCY
+    overrides: N workgroups per SM, 0 the natural grid (returned as 0)."""
+    env = residency_override()
+    if env is not None:
+        return env
+    steps = tuple(working_set)
+    limit = residency_limit(l2, stencil)
+    if working_set[steps[-1]] <= limit:
         return 0
-    return sm_count if env == 1 or primal_bytes >= RESIDENCY_CAP_MIN_PRIMAL_BYTES else 0
+    fits = [k for k in steps if working_set[k] <= limit]
+    k = max(fits) if fits else steps[0]
+    return min(k, PER_LANE_MAX_WGS_PER_SM) if per_lane else k
 
 
 def runs_scatter(cluster_add: int, grouped: bool, tile_k: int, samples_per_cell: float,

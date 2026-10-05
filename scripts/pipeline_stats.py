@@ -36,11 +36,12 @@ COLUMNS = ('Register Count', 'Shared Memory Size', 'Local Memory Size', 'Binary 
 
 def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
                  degp1: int = 4, subgroup_size: int = 32, grouped: bool = True,
-                 samples_per_cell: float = 256.0) -> tuple:
+                 samples_per_cell: float = 256.0, queue: int = 0) -> tuple:
     """The spec tuple Kernel.prepare would pick, for the shared identity tables,
     stride 1 and a shared polynomial degree (the bench's cubic bases: degp1 4),
     with CLUSTER_ADD on in the adjoint, at the bench's density (256 samples
-    per cell, which decides the grouped adjoint's TILE_K)."""
+    per cell, which decides the grouped adjoint's TILE_K). ``queue``: the
+    chunk queue (a grid short of the chunks)."""
     mcc, reg = knobs.channel_tier(n_channels, ndim)
     wg_size = wg or knobs.wg_size_value(ndim, adjoint, reg >= mcc)
     tk = knobs.tile_k_value(ndim, adjoint and n_channels <= 256 and grouped, n_channels,
@@ -51,7 +52,7 @@ def default_spec(ndim: int, n_channels: int, adjoint: bool, wg: int | None,
              dim0_cache=knobs.dim0_cache(ndim, 4, 1, tk, adjoint, mcc),
              cluster_add=1 if adjoint and n_channels <= 256 else 0, overwrite=0,
              coalesce_dual=knobs.coalesce_dual(n_channels, ndim, adjoint, mcc, reg),
-             combo_split0=1, combo_split1=1, nact=ndim,
+             combo_split0=1, combo_split1=1, nact=ndim, queue=queue,
              **_abi.pack_degp1([degp1] * ndim), **_abi.pack_x_col(range(ndim)))
     v['sg_full'] = knobs.full_subgroups(v['wg_size'], subgroup_size, v['cluster_add'], grouped)
     v['runs'] = knobs.runs_scatter(v['cluster_add'], grouped, tk, samples_per_cell, subgroup_size)

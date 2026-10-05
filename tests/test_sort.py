@@ -402,7 +402,6 @@ class SortPlanTests(unittest.TestCase):
             coefs, strides, tables, primal, dual, axes, xw, x_enc = self.problem(extents, 5000, 3)
             tpb = upload_tpb(dev, coefs, strides, tables)
             plan = gsvk.sort_plan(axes, dev.tensor(xw))
-            self.assertTrue(plan.x_sorted.cell_sorted)
             P = dev.tensor(primal)
             want_f = expected(coefs, strides, tables, x_enc, primal, dual, False)
             want_a = expected(coefs, strides, tables, x_enc, primal, dual, True)

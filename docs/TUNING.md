@@ -228,43 +228,57 @@ repeats fully ramped). `nvidia-smi -lgc/-lmc` clock-locking is not
 permitted for the current user, so ramp-controlled `--repeat` + matched
 within-session A/B is the only reliable protocol here.
 
-**gsvk: residency cap for per-lane-atomic adjoints.** An adjoint with
-CLUSTER_ADD off scatters with per-lane atomics, which are fire-and-forget.
-On a large primal, full occupancy floods the memory system with them, and
-fewer resident workgroups finish sooner. `knobs.residency_cap` runs such an
-adjoint at one workgroup per SM (grid x × y) once the primal reaches
-`RESIDENCY_CAP_MIN_PRIMAL_BYTES` = 96 MiB. The SM count comes from
-`VK_NV_shader_sm_builtins` (82 on the RTX 3090, 84 on the A6000); where it
-is not reported, there is no cap. `GS_VK_TUNED_RESIDENCY_CAP` overrides.
+**gsvk: adjoint residency from the working set** (docs/ORDER.md §4.2).
+The adjoint's atomics are fire-and-forget, and how fast they retire depends
+on whether the primal lines they hit stay in L2. The resident workgroups
+sweep a window of consecutive samples; when the primal cells that window
+touches (its working set) outgrow L2, every atomic goes to DRAM. So the
+adjoint runs fewer workgroups per SM:
+- **Measured, not assumed:** `gsvk.order_stats` measures the working set
+  WS(k) of the window of k workgroups per SM, from the samples as stored
+  and the basis's addressing, once per `x` contents.
+- **The rule** (`knobs.adjoint_residency`): the natural grid while the
+  working set at full occupancy fits L2 × (stencil / 64)^0.25; otherwise the
+  most of 1, 2, 3, 4, 6, 8 per SM whose working set fits, or 1. A bigger
+  stencil makes each line fetched serve more atomics, so it tolerates more.
+  With per-lane atomics (CLUSTER_ADD off) at most 3 per SM: they flood the
+  memory system whatever the working set.
+- **The chunk queue** (`QUEUE`, spec id 30): a capped grid takes every chunk
+  from an atomic counter, in launch order, instead of a grid-stride step.
+  The chunks in flight then stay one contiguous window, which is what WS(k)
+  measures. A grid-stride step hands each workgroup chunks a grid apart,
+  workgroups drift apart, and the window spreads. The natural grid keeps the
+  grid stride: on short dispatches the queue cost 3–13%.
+- It needs the SM count (`VK_NV_shader_sm_builtins`, 82 on the RTX 3090, 84
+  on the A6000) and the L2 size, which Vulkan does not report:
+  `knobs.L2_BYTES_BY_NAME` holds the measured devices (6 MiB on GA102), and
+  `GS_VK_TUNED_L2_BYTES` gives it elsewhere. Without either, the natural
+  grid. `GS_VK_TUNED_RESIDENCY` sets workgroups per SM for both directions.
 
-What decides it is the primal's size, not channels or sort order. RTX 3090,
-3D, order 4, 1e6 sorted samples, CLUSTER_ADD off, one workgroup per SM
-against uncapped:
+RTX 3090, against main a10a582 + 9533376 (96 MiB rule), adjoint time,
+interleaved in-process A/B: sorted 16–32 channels at 1–4 samples per cell
+0.15–0.71 (4D 32 channels 0.25 / 0.27 / 0.53 at 1 / 2 / 4; 1D–3D 32
+channels at 1: 0.15–0.26); unsorted 0.32–0.60; dense, bench-sized and
+few-channel calls 0.98–1.01; forwards unchanged. The RTX A6000 agrees
+(sorted sparse 0.16–0.67, unsorted 0.31–0.56, dense 1.00–1.01). Over a sweep of 136
+configurations (1D–4D, 4–32 channels, 0.5–16 samples per cell, sorted,
+block-shuffled, coarse-sorted and random orders) the rule's grid ran within
+0.2% of the best of 1–12 per SM and the natural grid at the median, within
+10% at the 90th percentile, 1.47× at worst (block-shuffled input).
 
-| primal | 4 ch | 16 ch |
-|---|---:|---:|
-| 16–32 MiB | 1.06–1.12 | |
-| 64 MiB | 0.95 | 1.04 |
-| 128 MiB | 0.36 | 0.37 |
-| 255–511 MiB | | 0.14–0.18 |
+Until 2026-10 the rule was "one workgroup per SM for per-lane atomics from a
+96 MiB primal". The primal's size stood in for the working set: at 4
+channels and 1e6 samples the two grew together, which is where it was
+measured. At 32 channels a 32 MiB sorted primal wanted the cap (0.24×), and
+at 4 channels a 16 MiB unsorted one did too (0.53×); with CLUSTER_ADD on
+the cap never applied (4D, 32 channels, 128 MiB: 617 ms against 150).
 
-- **Sorted or not, 2D–16D:** at a 268 MiB primal, two workgroups per SM ran
-  0.24–0.58× uncapped (4D unsorted 0.29×, 32 channels 0.24×). Gains kept
-  growing to one workgroup per SM and, in some configs, to half, with half
-  the SMs idle: the memory system is the bottleneck, not the SMs.
-- **Not L2 capacity alone:** a 17 MiB primal, three times the 6 MB L2,
-  does not gain. The switch between 64 and 128 MiB suggests translation
-  (TLB) reach; the driver exposes no counters to confirm it.
 - **Not same-address contention:** dense primals with CLUSTER_ADD forced
   off (64 KiB, every lane of a cell on one address) moved 0.8–1.1× under
   any cap.
-- **CLUSTER_ADD on keeps full occupancy,** so a large primal whose samples
-  are not known to be in cell order keeps CLUSTER_ADD off, and the cap, below
-  16 samples per cell (§1.11).
-- **Everything else wants occupancy:** CLUSTER_ADD-on adjoints ran up to
-  2.7× slower at two workgroups per SM, and dense forwards up to 5×.
-  Sparse sorted forwards gained up to 30% at four to eight workgroups per SM;
-  they keep the natural count for now (§7).
+- **The forward keeps the natural grid.** Unsorted forwards ran 2–4 workgroups
+  per SM up to 2.9× faster than the natural grid, and sparse sorted ones up to
+  2.3×, but no working-set rule predicts them (docs/ORDER.md §9).
 
 ### 1.5 `TIMELINE_SPIN_BUDGET_NS = 64 µs`
 
@@ -868,13 +882,16 @@ The fault came back with the combo-loop work of §2.5, at a tile inside the guar
 - **Response:** the adjoint keeps its two-level combo loop, and `test_subgroups.py::test_knob_grid_dim0_cache` runs that tile with the cache forced on.
 - **Recurrence:** declaring the adjoint's dual `readonly` (2026-09-27) brought the fault back at the same tile, with no change in registers or spills (§2.4). It ships `readonly` since the classification rewrite.
 
-**CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on from
-`CA_MIN_SAMPLES_PER_CELL` = 0.5 average samples per primal cell
-(`knobs.py`), with `n_channels ≤ 256`; subgroups wider than 32 lanes need
-at least one subgroup's worth. The plain module keeps 32. Below half a
-sample per cell runs are too short for the runs class. At 0.2–0.3 per cell
-CLUSTER_ADD on costs 10% in 3D (1D, 2D and 4D still gain 11–29%). At 0.1
-it costs 1.8–2.7× in every ndim.
+**CLUSTER_ADD threshold (grouped modules).** CLUSTER_ADD turns on while
+the samples' change rate, the share of consecutive samples in different
+cells (`gsvk.order_stats`, docs/ORDER.md §3), is at most
+`CA_MAX_CHANGE_RATE` = 0.79 (`knobs.py`), with `n_channels ≤ 256`.
+Subgroups wider than 32 lanes need 1 / subgroup size. The plain module keeps
+1/32. 0.79 is sorted uniform input at 0.5 samples per cell,
+(1 − e^−0.5) / 0.5, where the threshold was calibrated; below that density
+runs are too short for the runs class. At 0.2–0.3 per cell (change rate
+0.86–0.91) CLUSTER_ADD on costs 10% in 3D, while 1D, 2D and 4D still gain
+11–29%. At 0.1 (0.95) it costs 1.8–2.7× in every ndim.
 
 RTX 3090, 4 channels, 1e6 samples, CLUSTER_ADD on against off. The 0.5 and
 0.75 rows are 1D–4D (unsorted at 0.75: 2D–3D), from an interleaved
@@ -888,37 +905,16 @@ in-process A/B in both orders; the others are 2D–4D:
 | 4 | 0.26–0.27 | 0.99–1.00 |
 | 16 | 0.18–0.19 | 0.98–1.08 |
 
-The threshold was 1 until 2026-10. The density harness's 3D "1 per cell"
-config (extent 102, so 0.99 per cell) then took per-lane atomics, at 1.8×
-the time.
+Unsorted input has a change rate near 1 and takes per-lane atomics either
+way. The unsorted column's small gains were occupancy, and under the
+residency rule (§1.4) CLUSTER_ADD on and off time alike: 3D, 268 MiB,
+350 ms each; 3D–4D, 16–64 MiB, within 2%. So the measured change rate turns
+it off there.
 
-**Large primals.** CLUSTER_ADD on turns the residency cap off (§1.4), and
-unsorted runs are one lane long, so a large unsorted primal falls back to
-per-lane atomics at full occupancy. 3D, 268 MiB primal, 1 sample per
-cell, adjoint ms:
-
-| | CLUSTER_ADD off, capped | on | on, 2 workgroups per SM |
-|---|---:|---:|---:|
-| sorted | 76 | 54 | 47 |
-| unsorted | 350 | 1163 | 354 |
-
-A cap with CLUSTER_ADD on is no fix: at 8 samples per cell (134 MiB,
-sorted) it costs 2.9× (175 against 60 ms). So a primal of
-`RESIDENCY_CAP_MIN_PRIMAL_BYTES` or more keeps
-`CA_MIN_SAMPLES_PER_CELL_LARGE` = 16, and the cap below it, unless its
-samples are known to be in cell order: `Tensor.cell_sorted`, which
-`SortPlan` sets on `x_sorted`.
-
-A large primal in cell order takes the 0.5 threshold too. With 8.4e6
-samples marked `cell_sorted` and 130–256 MiB primals, CLUSTER_ADD on
-against off with the cap gives:
-- 2D: 0.83 at 0.5 per cell;
-- 3D: 0.97 at 0.5, 0.69 at 0.75, 0.50 at 0.99;
-- 4D: 0.87 at 0.75.
-
-4D loses between 0.5 and about 0.6 per cell: 1.13 at 0.5, 1.06 at 0.57,
-1.02 at 0.61, 0.97 at 0.65. A separate threshold for large primals would
-give up the 2D and 3D gains at 0.5.
+Until 2026-10 the threshold was a density, 0.5 samples per cell (1 before
+a10a582), with 16 for primals of 96 MiB or more unless `SortPlan` flagged the
+samples as sorted (`Tensor.cell_sorted`, now gone). Density stood in for the
+change rate and the flag for the order; both are now measured.
 
 **Runs gate.** A mixed group takes the runs class with at most 24 runs per
 32 lanes (`RUNS_MAX`). From one sample per cell up, gates of 24 and 32 time
@@ -1343,7 +1339,7 @@ Adjoint, best of TILE_K 1 / 2 against the same before, RTX 3090, 1e6 sorted samp
 
 Default knobs, interleaved in-process A/B, both orders: 1D–8D within ±1.5% (one 1D adjoint run read +2.8%, its reverse −0.3%); 12D (3 active dims) forward −14%, adjoint −3%.
 
-One regression: 16D with 8 active order-2 dims (256 combos), CLUSTER_ADD off, 4 ch, adjoint +7%. SASS is shorter (2698 against 3586 instructions, spill stores 4 against 21) and needs 64 registers instead of 80. More workgroups are then resident, and the per-lane atomics contend. At equal residency (`GS_VK_TUNED_MAX_WGS` = 82 SMs × 8) it is 4% faster. See §7 for the residency cap this points to.
+One regression: 16D with 8 active order-2 dims (256 combos), CLUSTER_ADD off, 4 ch, adjoint +7%. SASS is shorter (2698 against 3586 instructions, spill stores 4 against 21) and needs 64 registers instead of 80. More workgroups are then resident, and the per-lane atomics contend. At equal residency (`GS_VK_TUNED_MAX_WGS` = 82 SMs × 8) it is 4% faster. See §1.4 for the residency rule this points to.
 
 ### 2.7 Encoded coordinates as (frac, interval) pairs — gsvk
 
@@ -1593,7 +1589,8 @@ code changes.
 | `GS_VK_TUNED_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
 | `GS_VK_TUNED_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
 | `GS_VK_TUNED_MAX_WGS` | 65535 | ≥ 1 | Cap on dispatched WG count (grid-stride loop handles overflow) |
-| `GS_VK_TUNED_RESIDENCY_CAP` | on for per-lane-atomic adjoints from a 96 MiB primal, where the SM count is known | `0`, `1` | *New in gsvk.* One workgroup per SM (grid x × y); `0` disables, `1` applies it at any primal size. See §1.4 |
+| `GS_VK_TUNED_RESIDENCY` | the adjoint's working-set rule where the SM count and L2 size are known; the natural grid otherwise and for the forward | ≥ 0 | *New in gsvk.* Workgroups per SM, grid x × y, both directions; `0` the natural grid. A capped grid takes its chunks from the queue. See §1.4 |
+| `GS_VK_TUNED_L2_BYTES` | `knobs.L2_BYTES_BY_NAME` (6 MiB on GA102), else unknown | bytes | *New in gsvk.* The L2 size the adjoint's residency rule compares the working set with; unknown leaves the natural grid. See §1.4 |
 | `GS_VK_TUNED_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |
 | `GS_VK_TUNED_PERF` | unset | any value enables | Print HW counters for every (ndim, direction) on its first apply call. Requires the driver to support `VK_KHR_performance_query` |
 | `GS_VK_TUNED_CACHE_DIR` | unset | directory path | Persist the per-device `VkPipelineCache` blob across runs. File name `gs_vk_pipeline_cache_v<vendor>_d<device>_dv<driver>.bin` under the given dir. Saves ~5 ms × first-call-per-variant of cold-start SPIR-V → SASS compile after the first run. Driver validates and silently rejects stale blobs on load |
@@ -1612,7 +1609,7 @@ code changes.
 | `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
-| `GS_VK_TUNED_CA_MIN_SPC` | 0.5 with the grouped module (16 for a primal of 96 MiB or more not known to be in cell order), 32 with the plain one | ≥ 0, a float | *New in gsvk.* Samples per primal cell from which the occupancy default turns CLUSTER_ADD on; 0 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
+| `GS_VK_TUNED_CA_MAX_CHANGE` | 0.79 with the grouped module (1 / subgroup size past 32 lanes), 1/32 with the plain one | ≥ 0, a float | *New in gsvk.* Change rate (`gsvk.order_stats`) up to which the default turns CLUSTER_ADD on; 1 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
 | `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Take the allocated-descriptor-set apply path even when `VK_KHR_push_descriptor` is present. Like a device without the extension, this also makes encode / histogram / permute unavailable. |
@@ -1687,10 +1684,10 @@ code changes.
         4–16 per cell.
   - **Runs below half a sample per cell** lose to per-lane atomics; runs at
     TILE_K above 1, and subgroups wider than 32 lanes, take per-lane atomics.
-  - **Large unsorted primals** outside a SortPlan keep CLUSTER_ADD off below
-    16 samples per cell; a sortedness check on the device could lift that.
-  - The residency cap was measured on the RTX 3090 only, and sparse sorted
-    forwards gained up to 30% at four to eight workgroups per SM.
+  - **Residency** (§1.4, docs/ORDER.md §9): the rule was fitted on the RTX
+    3090 and checked on the A6000, both GA102. Open there: the forward, which
+    gains up to 2.9× from fewer workgroups per SM but follows no working-set
+    rule yet; block-shuffled input; TILE_K and RUNS from the change rate.
   - The WG and channel-tier defaults were measured at 1–4 dims only.
 - **Multi-pass perf-query support**: would require save/restore of
   primal across passes (adj is non-idempotent under multi-submit).

@@ -123,6 +123,7 @@ SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K
              'overwrite': 'OVERWRITE', 'coalesce_dual': 'COALESCE_DUAL',
              'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
              'dim0_cache': 'DIM0_CACHE', 'nact': 'SPEC_NACT', 'sg_full': 'SG_FULL', 'runs': 'RUNS',
+             'queue': 'QUEUE',
              **{f: f'SPEC_{f.upper()}' for f in A.DEGP1_FIELDS + A.X_COL_FIELDS}}
 _OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
 

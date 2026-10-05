@@ -24,13 +24,13 @@ X_COL_FIELDS = tuple(f for f, _ in _X_COL_SPEC)
 
 # Apply spec constants as (field, constant_id), in the order of the spec
 # tuple the host builds for each module. The ids are shared by the forward
-# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-20, 22-27;
+# and adjoint modules (kernel_apply_common.glsl declares 0-5, 7-10, 16-20, 22-27, 30;
 # the forward adds 12-15, the adjoint 6, 21 and 28); 11 was IS_ADJOINT,
 # retired when the directions became separate modules.
 _APPLY_COMMON_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
                       ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
                       ('stride', 8), ('identity_mask', 10), ('dim0_cache', 17), ('nact', 20),
-                      *_DEGP1_SPEC, *_X_COL_SPEC)
+                      *_DEGP1_SPEC, *_X_COL_SPEC, ('queue', 30))
 FWD_SPEC = _APPLY_COMMON_SPEC + (('overwrite', 12), ('coalesce_dual', 13),
                                  ('combo_split0', 14), ('combo_split1', 15))
 ADJ_SPEC = _APPLY_COMMON_SPEC + (('cluster_add', 6), ('sg_full', 21), ('runs', 28))
@@ -102,7 +102,10 @@ ORDER_MAX_KEYS = 1 << 26
 _SSBO = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 _UBO = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 
-# Apply DSL: x, primal, dual, coefs, table (SSBO) + meta (UBO).
-_APPLY_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO)
+# Apply DSL: x, primal, dual, coefs, table (SSBO) + meta (UBO) + the chunk
+# queue's counters (SSBO, QUEUE).
+_APPLY_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
+#: Chunk-queue counters: one per grid row y (gl_WorkGroupID.y).
+APPLY_QUEUE_ROWS = 16384
 # Encode-family DSL: 4 SSBO, meta UBO at 4, SSBO at 5 (unused slots dummy-bound).
 _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)

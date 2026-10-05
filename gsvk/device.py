@@ -165,7 +165,7 @@ def _extension_names(phys) -> set[str]:
 
 def _sm_count(phys, exts: set[str]) -> int:
     """Streaming multiprocessors, from VK_NV_shader_sm_builtins; 0 where the
-    device does not report them (knobs.residency_cap is then off)."""
+    device does not report them (the adjoint then keeps the natural grid)."""
     if 'VK_NV_shader_sm_builtins' not in exts:
         return 0
     sm = vk.VkPhysicalDeviceShaderSMBuiltinsPropertiesNV(
@@ -1190,7 +1190,6 @@ class Tensor:
         #: derived contents (the concat buffers) key on (uid, version).
         self.version = 0
         self.identity = False   # the shared identity table (basis.identity_table)
-        self.cell_sorted = False   # rows in primal-cell order (SortPlan.x_sorted): a hint
         self.read_only = False
         if device.closed:
             raise InvalidError(f'device {device.index} is closed')

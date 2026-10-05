@@ -24,7 +24,7 @@
  *      demand, the forward declares no subgroup or atomic capability (so
  *      one build serves every device), and editing one direction leaves
  *      the other's SPIR-V unchanged. Spec constant ids are shared: 0-5,
- *      7-10, 16-20 and 22-27 below; 12-15 in the forward, 6, 21 and 28
+ *      7-10, 16-20, 22-27 and 30 below; 12-15 in the forward, 6, 21 and 28
  *      in the adjoint; 11 (the former IS_ADJOINT) is retired.
  *   4. NDIM, MAX_CACHED_CH, TILE_K, WG_SIZE, SMEM_FLOATS,
  *      MAX_REGISTER_CH and the rest are specialization constants. The
@@ -177,6 +177,28 @@ const int ACC_SMEM_SIZE = (MAX_SMEM_CH > 0)
     : 1;
 shared float acc_smem[ACC_SMEM_SIZE];
 #define ACC_SM(K, SI) acc_smem[(K) * MAX_SMEM_CH * int(WG_SIZE) + (SI) * int(WG_SIZE) + int(tid)]
+
+/* QUEUE (both modules): a workgroup takes every chunk, its first too, from a
+ * counter instead of a grid-stride step. The chunks in flight are then always
+ * the latest taken: a contiguous window of about as many chunks as there are
+ * resident workgroups, whatever the grid, and the workgroups share the work
+ * out among themselves (docs/ORDER.md §4.2). A static first chunk would split
+ * the window once the grid outgrows residency: workgroups launched late would
+ * start on chunks far behind the queue. One counter per grid row y, zeroed
+ * before each dispatch. 0: the grid-stride loop. */
+layout(constant_id = 30) const int QUEUE = 0;
+layout(set = 0, binding = 6, std430) buffer QueueBuffer { uint queue[]; };
+shared uint s_queue_next;
+
+/* The workgroup's next chunk_base. Every invocation calls it, in uniform
+ * control flow (the chunk loop's start and increment). */
+uint queue_next(uint chunk_size) {
+    barrier();
+    if (gl_LocalInvocationIndex == 0u)
+        s_queue_next = atomicAdd(queue[gl_WorkGroupID.y], 1u) * chunk_size;
+    barrier();
+    return s_queue_next;
+}
 /* Meta block ships as a std430 uniform buffer at set=0, binding=5.
  * v9 Phase 4: dropped `_unused_ndim` (NDIM was always a spec const)
  * and `intervals`; added v5 addressing arrays (`coef_period`, `stride`,
