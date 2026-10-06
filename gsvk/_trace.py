@@ -1,4 +1,4 @@
-"""Fit programs: trace, differentiate, and compile to spec-constant tapes.
+"""Programs: trace, differentiate (fit), and compile to tapes.
 
 A fit term's program is a Python function ``fn(E, p, k) -> [r_0, ...]`` of
 
@@ -33,6 +33,10 @@ From the trace:
              instruction lists that gsvk/_spirv.py writes into the fit
              shaders as straight-line SPIR-V
     host_*   float64 evaluators of the same graphs: the reference path.
+
+gsvk.Map's programs (gsvk/map.py) use the same Graph, Sym and Tape, with no
+derivatives: leaves ldp (input j) and ldk (scalar j), outputs sts (output m)
+and stg (the value the call reduces).
 """
 
 from __future__ import annotations
@@ -140,7 +144,8 @@ class Graph:
     tapes) also folds the chain rule's zeros: a derivative that is 0 for
     every input stays 0 whatever it multiplies, and x - x is 0."""
 
-    def __init__(self, exact: bool = True):
+    def __init__(self, what: str = 'fit program', exact: bool = True):
+        self.what = what                   # the program's kind, for error messages
         self.nodes: list[tuple] = []
         self.memo: dict[tuple, int] = {}
         self.exact = exact
@@ -224,10 +229,10 @@ class Sym:
     def _of(self, o) -> int:
         if isinstance(o, Sym):
             if o._g is not self._g:
-                raise InvalidError('fit program: values from different traces mixed')
+                raise InvalidError(f'{self._g.what}: values from different traces mixed')
             return o._i
         if isinstance(o, (bool, np.bool_)) or not isinstance(o, (int, float, np.integer, np.floating)):
-            raise InvalidError(f'fit program: cannot combine a traced value with '
+            raise InvalidError(f'{self._g.what}: cannot combine a traced value with '
                                f'{type(o).__name__}')
         return self._g.lit(float(o))
 
@@ -248,7 +253,7 @@ class Sym:
             return self._mk(self._g.op('div', self._i, self._of(o)))
         self._of(o)                                  # type check: a Python number
         if float(o) == 0.0:
-            raise InvalidError('fit program: division by zero')
+            raise InvalidError(f'{self._g.what}: division by zero')
         return self * (1.0 / float(o))
 
     def __rtruediv__(self, o):
@@ -288,11 +293,11 @@ class Sym:
 
     def __round__(self, ndigits=None):
         if ndigits is not None:
-            raise InvalidError('fit program: round(x) takes no ndigits')
+            raise InvalidError(f'{self._g.what}: round(x) takes no ndigits')
         return self._mk(self._g.op('round', self._i))
 
     def __bool__(self):
-        raise InvalidError('fit program: a traced value has no truth value; Python '
+        raise InvalidError(f'{self._g.what}: a traced value has no truth value; Python '
                            'control flow runs at trace time. For a data-dependent '
                            'choice use gsvk.ops.where')
 
@@ -304,7 +309,7 @@ class Sym:
     def __le__(self, o): return Cond(self._g, ('ge', self._of(o), self._i))
 
     def __eq__(self, o):
-        raise InvalidError('fit program: == and != of traced values are not in the '
+        raise InvalidError(f'{self._g.what}: == and != of traced values are not in the '
                            'instruction set; use <, <=, >, >=')
 
     __ne__ = __eq__
@@ -312,12 +317,12 @@ class Sym:
     __hash__ = None
 
     def __float__(self):
-        raise InvalidError('fit program: a traced value is not a number at trace time')
+        raise InvalidError(f'{self._g.what}: a traced value is not a number at trace time')
 
     __int__ = __index__ = __float__
 
     def __array__(self, *a, **kw):
-        raise InvalidError('fit program: traced values do not convert to numpy arrays')
+        raise InvalidError(f'{self._g.what}: traced values do not convert to numpy arrays')
 
     def __repr__(self):
         return f'<traced value #{self._i}>'
@@ -334,9 +339,9 @@ class Cond:
 
     def _other(self, o) -> 'Cond':
         if not isinstance(o, Cond):
-            raise InvalidError('fit program: & and | combine two traced comparisons')
+            raise InvalidError(f'{self._g.what}: & and | combine two traced comparisons')
         if o._g is not self._g:
-            raise InvalidError('fit program: values from different traces mixed')
+            raise InvalidError(f'{self._g.what}: values from different traces mixed')
         return o
 
     def __and__(self, o): return Cond(self._g, ('and', self._t, self._other(o)._t))
@@ -344,7 +349,7 @@ class Cond:
     def __invert__(self): return Cond(self._g, ('not', self._t))
 
     def __bool__(self):
-        raise InvalidError('fit program: a traced comparison has no truth value: use '
+        raise InvalidError(f'{self._g.what}: a traced comparison has no truth value: use '
                            'gsvk.ops.where(cond, a, b); for the smaller or larger of two '
                            'values, gsvk.ops.min / gsvk.ops.max')
 
@@ -946,12 +951,12 @@ class Tape:
                 instrs.append((OP_STS if kind == 'sts' else OP_STG, o[3] if kind == 'stj' else 0,
                                idx, reg[i]))
         if len(instrs) > MAX_TAPE:
-            raise InvalidError(f'fit program: the {name} tape has {len(instrs)} instructions, '
+            raise InvalidError(f'{g.what}: the {name} tape has {len(instrs)} instructions, '
                                f'more than {MAX_TAPE}')
         if len(lits) > MAX_LIT:
-            raise InvalidError(f'fit program: {len(lits)} distinct literals, more than {MAX_LIT}')
+            raise InvalidError(f'{g.what}: {len(lits)} distinct literals, more than {MAX_LIT}')
         if n_reg > MAX_REG:
-            raise InvalidError(f'fit program: the {name} tape needs {n_reg} registers, '
+            raise InvalidError(f'{g.what}: the {name} tape needs {n_reg} registers, '
                                f'more than {MAX_REG}')
         self.instrs = instrs
         self.words = encode(instrs)

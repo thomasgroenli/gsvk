@@ -272,6 +272,20 @@ class ShaderAbi(unittest.TestCase):
             with self.subTest(spv=spv):
                 self.assertEqual(sorted(reflect(spv)['spec']), list(range(ENCODE_SPEC.get(spv, 0))))
 
+    def test_map_abi(self):
+        """kernel_map: bindings, the meta UBO, MAP_RED's id and the workgroup
+        size the host dispatches by (gsvk/_abi.py MAP_*)."""
+        r = reflect('kernel_map')
+        self.assertEqual(r['bindings'], _kinds(A._MAP_BINDINGS))
+        binding, fields = r['meta']
+        self.assertEqual(binding, A._MAP_BINDINGS.index(A._UBO))
+        self.assertEqual([(n, o, c) for n, o, c, _ in fields],
+                         [('n', 0, 1), ('nk', 4, 1), ('red_slot', 8, 1), ('pad', 12, 1),
+                          ('kmap', 16, A.MAP_MAX_K)])
+        self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.MAP_META_INTS)
+        self.assertEqual(r['spec'], {i: 'MAP_RED' for i in A.MAP_SPEC_IDS})
+        self.assertEqual(r['local_size'], A.MAP_WG)
+
     def test_local_size(self):
         for spv in LOCAL_SIZE_SPVS:
             with self.subTest(spv=spv):

@@ -1,4 +1,4 @@
-"""The functions of gsvk programs (gsvk.Term, and later Map).
+"""The functions of gsvk programs (gsvk.Term and gsvk.Map).
 
 Python's operators work on traced values directly: ``+ - * /``, ``**``,
 unary minus, ``abs``, ``round`` (half to even) and the comparisons, which
@@ -137,16 +137,16 @@ def where(cond, x, y):
         for v in (x, y):
             if isinstance(v, Sym):
                 if v._g is not g:
-                    raise InvalidError('fit program: values from different traces mixed')
+                    raise InvalidError(f'{g.what}: values from different traces mixed')
                 nodes.append(v._i)
             elif isinstance(v, (int, float, np.integer, np.floating)) \
                     and not isinstance(v, (bool, np.bool_)):
                 nodes.append(g.lit(float(v)))
             else:
-                raise InvalidError(f'fit program: where() of a {type(v).__name__}')
+                raise InvalidError(f'{g.what}: where() of a {type(v).__name__}')
         return Sym(g, cond.select(*nodes))
     if isinstance(cond, Sym):
-        raise InvalidError('fit program: where() takes a comparison of traced values '
+        raise InvalidError(f'{cond._g.what}: where() takes a comparison of traced values '
                            '(a < b, ..., isnan(a)), not a value')
     if isinstance(cond, (bool, np.bool_)):
         return x if cond else y                  # decided at trace time

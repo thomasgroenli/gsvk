@@ -30,6 +30,9 @@ fit adjoint also includes the apply adjoint's scatter
 kernel_apply_classify.glsl) and builds in the same six variants, chosen the
 same way. kernel_fit_update is the elementwise Jacobi step, kernel_fit_loss
 the loss reduction (no subgroup or atomic capability, one build).
+
+kernel_map (gsvk.Map) has one build; its program stub is replaced at
+pipeline creation, as the fit's.
 """
 
 from __future__ import annotations
@@ -63,6 +66,7 @@ VARIANTS = [
     ('kernel_fit_adj',           'kernel_fit_adj_af_grp',    ['-DUSE_ATOMIC_FLOAT', '-DSG_GROUP']),
     ('kernel_fit_update',        'kernel_fit_update',        []),
     ('kernel_fit_loss',          'kernel_fit_loss',          []),
+    ('kernel_map',               'kernel_map',               []),
     ('kernel_encode_tuned',      'kernel_encode_tuned',      []),
     ('kernel_count_tuned',       'kernel_count_tuned',       []),
     ('kernel_scan_tuned',        'kernel_scan_tuned',        []),

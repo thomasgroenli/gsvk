@@ -341,6 +341,8 @@ class Kernel:
         # Reusable scratch for apply metas and recorded copy regions.
         #: gsvk.fit's pipelines, made on first use (_fitkernel.fit_kernel_for).
         self.fit = None
+        #: gsvk.Map's pipelines and recordings, made on first use (_mapkernel.map_kernel_for).
+        self.map = None
         self._meta = np.zeros(APPLY_META_INTS, np.int32)
         self._region = vk.VkBufferCopy()
         self._emeta = np.zeros(ENCODE_META_INTS, np.int32)
@@ -1206,6 +1208,8 @@ class Kernel:
             self.dev.destroy_buffer(*self._order_readback[:2])
         if self.fit is not None:
             self.fit.release()
+        if self.map is not None:
+            self.map.release()
         self.adj_slot.destroy()     # shares fwd_slot's layouts: destroy it first
         self.fwd_slot.destroy()
         for p in self.encode_slots.values():

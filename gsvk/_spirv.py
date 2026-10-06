@@ -1,10 +1,11 @@
-"""Fit programs as straight-line SPIR-V, spliced into the prebuilt modules.
+"""Programs as straight-line SPIR-V, spliced into the prebuilt modules.
 
-The fit shaders call stub functions where a program runs (kernel_fit_fwd's
-``fit_prog``, kernel_fit_adj's ``fit_prog_adj`` and ``fit_prog_tap``). At
-pipeline creation this module replaces each stub's body with the tape's
-instructions, one SPIR-V instruction (or a short sequence) per tape
-instruction, in SSA form: the tape's registers become SPIR-V ids. The
+The fit and map shaders call stub functions where a program runs
+(kernel_fit_fwd's ``fit_prog``, kernel_fit_adj's ``fit_prog_adj`` and
+``fit_prog_tap``, kernel_map's ``map_prog``). At pipeline creation this
+module replaces each stub's body with the tape's instructions, one SPIR-V
+instruction (or a short sequence) per tape instruction, in SSA form: the
+tape's registers become SPIR-V ids. The
 driver then sees straight-line code whatever the program, so no unrolling
 decision stands between a program and its compiled form (on NVIDIA 595 a
 tape interpreter stops unrolling once its dispatch chain times the tape
@@ -36,7 +37,7 @@ _StorageBuffer, _Function = 12, 7
 _RoundEven, _FAbs, _FSign, _Sin, _Cos, _Atan2, _Pow, _Exp, _Log = 2, 4, 6, 13, 14, 25, 26, 27, 28
 _Sqrt, _InverseSqrt, _FMin, _FMax = 31, 32, 37, 40
 
-_STUBS = {'fwd': 'fit_prog(', 'adj': 'fit_prog_adj(', 'tap': 'fit_prog_tap('}
+_STUBS = {'fwd': 'fit_prog(', 'adj': 'fit_prog_adj(', 'tap': 'fit_prog_tap(', 'map': 'map_prog('}
 _BUFFERS = {'saved': 'SavedBuffer', 'pay': 'PayBuffer', 'kc': 'ConstBuffer', 'aux': 'AuxBuffer'}
 
 
@@ -77,14 +78,14 @@ class _Module:
             elif x[0] == _OpConstant and x[1] in (ty.get('float'), ty.get('uint'), ty.get('int')):
                 self.consts.setdefault((x[1], x[3]), x[2])
         self.ty = ty
-        # Buffers: block struct (OpName) -> StorageBuffer pointer -> variable.
-        structs = {i: n for i, n in self.names.items() if n in _BUFFERS.values()}
+        # Buffers: block struct (OpName) -> StorageBuffer pointer -> variable;
+        # the fit's by their names in the tapes.
         ptr = {x[1]: x[3] for x in self.ins if x[0] == _OpTypePointer and x[2] == _StorageBuffer}
-        by_block = {v: k for k, v in _BUFFERS.items()}
-        self.buffers = {}
+        self.blocks = {}
         for x in self.ins:
-            if x[0] == _OpVariable and x[1] in ptr and ptr[x[1]] in structs:
-                self.buffers[by_block[structs[ptr[x[1]]]]] = x[2]
+            if x[0] == _OpVariable and x[1] in ptr and ptr[x[1]] in self.names:
+                self.blocks[self.names[ptr[x[1]]]] = x[2]
+        self.buffers = {k: self.blocks[b] for k, b in _BUFFERS.items() if b in self.blocks}
 
     def new_id(self) -> int:
         i = self.header[3]
@@ -320,6 +321,45 @@ def _tap_body(m: _Module, instrs, params) -> list:
         else:
             reg[dst] = b.arith(op, val(a), val(bb), reg.get(dst, zero))
     return b.out
+
+
+def _map_body(m: _Module, instrs, literals, slots_in, slots_out, params) -> list:
+    """A map program (kernel_map's map_prog: i, K, red): LDP j loads input j
+    at element i from its tensor's binding (slots_in[j]), LDK j the scalar
+    K[j]; STS m stores output m (binding slots_out[m]), STG the value the
+    call reduces."""
+    b = _Body(m)
+    i_p, K, red = params
+    i = b.emit(_OpLoad, m.ty['uint'], i_p)
+    member = m.const('int', 0)
+    t = lambda s: m.blocks[f'T{s}Buffer']
+    reg = {}
+    zero = m.fconst(0.0)
+    for op, dst, a, bb in instrs:
+        if op == T.OP_STS:
+            b.store('sb_float', t(slots_out[a]), member, i, value=reg[bb])
+        elif op == T.OP_STG:
+            b.out.append([_OpStore, red, reg[bb]])
+        elif op == T.OP_LDP:
+            reg[dst] = b.load('sb_float', t(slots_in[a]), member, i)
+        elif op == T.OP_LDK:
+            reg[dst] = b.load('fn_float', K, m.const('int', a))
+        elif op == T.OP_LIT:
+            reg[dst] = m.const('float', literals[a] & 0xFFFFFFFF)
+        elif op == T.OP_MOV:
+            reg[dst] = reg[a]
+        else:
+            reg[dst] = b.arith(op, reg.get(a, zero), reg.get(bb, zero), reg.get(dst, zero))
+    return b.out
+
+
+def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
+    """kernel_map with map_prog replaced by a map program's tape (gsvk/map.py):
+    input j and output m read and write the bindings slots_in[j] and
+    slots_out[m]."""
+    m = _Module(spv)
+    m.replace_body(_STUBS['map'], lambda p: _map_body(m, instrs, literals, slots_in, slots_out, p))
+    return m.bytes()
 
 
 def splice(spv: bytes, fwd=None, adj=None, tap=None) -> bytes:

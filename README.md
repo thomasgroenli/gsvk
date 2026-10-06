@@ -143,6 +143,21 @@ A term's N tpbs share one walk over the combos per pass: 0.32–0.33× the cost 
 N separate forward and adjoint applies at N = 4, and 0.23–0.25× for 3D
 Navier–Stokes (TUNING §9).
 
+### Vector programs
+
+`gsvk.Map` runs a program in the same language element by element over
+float32 tensors of one length, with an optional sum, max or min in the same
+pass. Scalars are read from a GPU tensor when the call runs, so a solver's
+step lengths never visit the host (docs/MAP.md):
+
+```python
+S = dev.zeros((8,))
+axpy = gsvk.Map(lambda x, y, k: [y + k.alpha * x], k=('alpha',))
+axpy([y], [x, y], k=S, at={'alpha': 2})               # y += S[2] x
+dot = gsvk.Map(lambda a, b, k: ([], a * b), k=('out',), sum='out')
+dot([], [p, ap], k=S, at={'out': 3})                  # S[3] = sum p ap (double-float)
+```
+
 | C ABI (`gs_kernel_vtable`)         | gsvk                                                  |
 |------------------------------------|-------------------------------------------------------|
 | `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
@@ -237,8 +252,12 @@ gsvk/_abi.py       meta layouts, bindings, spec-constant order (checked by tests
 gsvk/_pool.py      caching tensor allocator
 gsvk/sortplan.py   sort_plan / SortPlan
 gsvk/fit.py        Fit / Term: least squares with programmable residuals (docs/FIT.md)
-gsvk/_trace.py     fit programs: tracer, tapes, float64 evaluators
+gsvk/_trace.py     programs: tracer, tapes, float64 evaluators
 gsvk/_fitkernel.py fit pipelines per device
+gsvk/map.py        Map: traced programs over aligned tensors, with reductions (docs/MAP.md)
+gsvk/_mapkernel.py map pipelines, partials and recordings per device
+gsvk/_spirv.py     programs written into the fit and map modules as straight-line SPIR-V
+gsvk/ops.py        the program language's functions
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
 gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
@@ -252,6 +271,7 @@ scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compil
 bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)
 bench/bench_host.py        per-call host cost with the GPU stubbed out
 bench/bench_fit.py         gsvk.Fit against N separate applies (TUNING §9.1)
+bench/bench_map.py         gsvk.Map against vkCmdCopyBuffer (docs/MAP.md §4)
 tests/                     unittest suite; GSVK_TEST_DEVICE picks the device
 ```
 
