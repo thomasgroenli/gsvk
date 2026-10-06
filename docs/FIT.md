@@ -82,19 +82,59 @@ a plan, pass `plan.x_sorted` as `x` and the payload in the same order:
 ## 2. The program language
 
 ```python
+from gsvk import ops
+
 def program(E, p, k):          # returns a list of residuals; loss = 1/2 sum r^2
     E[j][c]    # tpb j of the term applied to primal channel c at the sample
     p[i]       # payload column i
     k.name     # a constant from the term's consts
 ```
 
-- **Instructions:** `+ - *`, unary minus, integer powers (`x**3`), and
-  division by a Python number.
+- **Operators:** `+ - * /`, unary minus, `**`, `abs()` and `round()` (half
+  to even, as Python's).
+  - Integer powers multiply out, and negative ones take the reciprocal.
+  - `** 0.5` is `sqrt` and `** -0.5` is `rsqrt`; any other exponent is
+    `pow`.
+- **Functions (`gsvk.ops`):**
+
+  | Function | Value |
+  |---|---|
+  | `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh` | as named |
+  | `log1p`, `expm1` | accurate near 0 |
+  | `pow(x, y)` | x > 0 |
+  | `atan2(y, x)` | y first, as `math.atan2` |
+  | `min`, `max`, `sign` | |
+  | `wrap(x, m)` | x − m·round(x/m), into [−m/2, m/2]: a phase or an aliased velocity |
+  | `where(cond, a, b)` | a where cond holds, else b |
+
+  On numbers and numpy arrays they evaluate with numpy and the same
+  semantics, so a program also runs on the host.
+- **Conditions:** comparisons of traced values (`< <= > >=`, combined with
+  `& | ~`) are usable only in `ops.where`. `if`, `==` and the builtin
+  `min` / `max` raise `InvalidError` with a pointer to `ops.where`,
+  `ops.min` and `ops.max`.
+  - Only the chosen value of `where` reaches the result and its
+    derivatives.
+  - A NaN or inf in the dropped branch does not leak into the gradient,
+    hvp or diagonal, for example `sqrt` of a negative in a Huber
+    residual's other branch. The chain rule's products through
+    non-polynomial operations are 0 × anything = 0.
+- **IEEE semantics:**
+  - NaN propagates through `min`, `max` and `sign` as through arithmetic,
+    and a comparison with NaN is false.
+  - The fit modules run with the SignedZeroInfNanPreserve float-controls
+    mode, so the compiler keeps this. Without it NVIDIA folds the
+    comparisons into its min instruction, which drops the NaN.
+  - On a device without the mode, gsvk strips it and NaN operands are
+    implementation-defined.
+- **Accuracy:** `sin`, `cos` and `log` are the GPU's.
+  - Their error is absolute, not relative: on an RTX 3090, 4e-7 for `sin`
+    and `cos` on [−π, π], 2e-5 at |x| ≈ 200, and 2e-6 for `log` near 1.
+  - The rest stay within 1e-6 relative (TUNING §9.6).
 - **Python numbers are compiled in.** Changing one builds a new pipeline;
   `k.` values change for free.
 - **Python control flow runs at trace time.** Loops and helper functions
-  unroll. `if`, comparisons, division by a traced value or numpy functions
-  on traced values raise `InvalidError`.
+  unroll.
 - **Weighting:** weight a term by scaling its residuals.
 - **Coupling:** residuals may mix channels and tpbs freely (div u, u·∇u).
 - **Only what the program reads is evaluated.** Unread tpbs, and entries
@@ -103,10 +143,8 @@ def program(E, p, k):          # returns a list of residuals; loss = 1/2 sum r^2
 The language knows only tpbs: what a tpb means (a derivative, an integral, a
 custom table) belongs to whoever built its pieces.
 
-Left out of the first version, each a later instruction plus a derivative
-rule: division by traced values, sqrt, exp, log, abs, min/max, select;
-constants per channel; several primals per term; tpbs with different
-addressing in one term; world coordinates in the program.
+Not in this version: constants per channel; several primals per term; tpbs
+with different addressing in one term; world coordinates in the program.
 
 ## 3. How a term runs
 
@@ -129,16 +167,16 @@ adds two:
 `diagonal` adds a third, jacobian: the sample's nonzero ∂r_m/∂E_e,
 grouped by residual and channel.
 
-Every adjoint tape also has a **per-tap phase**: words that run once per
-tap and turn G and the tap's weight in each tpb into the values scattered
-per channel. The tracer writes it (`_trace.tap_phase`):
+Every adjoint tape also has a **per-tap phase**: instructions that run once
+per tap and turn G and the tap's weight in each tpb into the values
+scattered per channel. The tracer writes it (`_trace.tap_phase`):
 - the gradient and `hvp`: `Σ_e G[e]·w_op(e)` per channel;
 - `scaling`: the same with |w|;
 - `diagonal`: each jacobian group's `(Σ J_me·w_e)²`, into the group's
   channel.
 
-The kernel has no modes of its own. It walks the per-sample words once,
-then the per-tap words at every tap.
+The kernel has no modes of its own. It runs the per-sample program once,
+then the per-tap program at every tap.
 
 Per call, every term's forward runs before any adjoint:
 
@@ -173,23 +211,26 @@ Per call, every term's forward runs before any adjoint:
     merging. `scaling` takes |w| and does not merge either: D only has to
     be an upper bound, and |w_a| + |w_b| ≥ |w_a + w_b|.
 
-**The tape as specialisation constants.** The kernels walk the tape in a
-fully unrolled loop over a local copy of the words. Once the pipeline is
-specialised, every index is constant, so the program compiles to
-straight-line register code: no interpreter, no local memory. That is how
-a Python program ends up in a prebuilt SPIR-V module with no runtime
-compiler. The tables (per dim, which variant each tpb uses; each variant's
-degp1; the jet's operators and channels) are specialisation words too.
+**Programs as straight-line SPIR-V.** The fit kernels call stub
+functions where the program runs:
+- `fit_prog` in the forward;
+- `fit_prog_adj` and `fit_prog_tap` in the adjoint.
 
-- **Instruction words:** op (6 bits) | dst (8) | a (10) | b (8, always a
-  register).
-- **Per-tap words:** a range of their own (`FIT_TAP_i`, 256 words), so they
-  don't use up the per-sample tape's budget. Their operands name the
-  per-tap registers U[0, 64), then G (64 to 191), then the tap's weights
-  (192 on).
-- **Fused per-tap ops:** ACC (`dvw[c] += a·b`) and MAD (`U += a·b`). One
-  word per jet entry, one per jacobian nonzero and one per group: as dense
-  as the hard-coded modes they replaced (TUNING §9.2).
+At pipeline creation, `gsvk/_spirv.py` replaces each stub's body with the
+tape's instructions, in SSA form: the tape's registers become SPIR-V ids.
+- **Operations:** the exact ones become core SPIR-V instructions; exp, sin,
+  pow and the like become GLSL.std.450 instructions; tanh, log1p and expm1
+  become short series.
+- **What the driver compiles:** straight-line code for any program, one
+  shader module per distinct program. No GLSL compiler runs, and there is
+  no interpreter.
+- **Tables:** per dim, which variant each tpb uses; each variant's degp1;
+  the jet's operators and channels. They stay specialisation constants.
+
+An interpreter loop over the tape was the first design. It compiled to
+straight-line code only while the driver chose to unroll it, and on NVIDIA
+that stopped past ~150-200 instructions, or past ~50 with the full
+instruction set (TUNING §9.2).
 
 ## 4. The step and the scaling D
 
@@ -246,7 +287,7 @@ smoother.
 | Per term | ≤ 16 tpbs, ≤ 4 distinct pieces per dim, degp1 ≤ 15 |
 | Jet | ≤ 64 (tpb, channel) pairs |
 | Order | the highest-order dim ≤ 16 |
-| Tapes | ≤ 512 instructions each, plus ≤ 256 per-tap; ≤ 32 distinct literals, ≤ 256 registers |
+| Tapes | ≤ 512 instructions each, ≤ 32 distinct literals, ≤ 256 registers |
 | `diagonal` | ≤ 128 nonzero ∂r_m/∂E_e per sample |
 | Device | needs `VK_KHR_push_descriptor` |
 
@@ -293,8 +334,12 @@ are in TUNING §9.
   It saves 5–15% of a step's traffic over saving G. For linear programs only
   the residuals are saved.
 - **Programs are compiled in, not interpreted.** A tape read from a buffer at
-  runtime spilled every register to local memory; in specialisation
-  constants it compiles to the same code as hand-written GLSL.
+  runtime spilled every register to local memory. A tape in specialisation
+  constants walked by an unrolled loop compiled to the same code as
+  hand-written GLSL, but only while the driver unrolled the loop. With the
+  full instruction set it stopped doing so, and a program using `sin` ran
+  4x slower interpreted. gsvk now writes each program into the module as
+  straight-line SPIR-V (§3, TUNING §9.2).
 - **The adjoint's per-tap step is tape, not kernel modes.** The gradient,
   scaling and diagonal were three hard-coded combine steps. As per-tap
   phases they compile to the same code (TUNING §9.2), and the kernel knows
@@ -312,7 +357,8 @@ are in TUNING §9.
 | `gsvk/_trace.py` | tracer, tapes, float64 evaluators |
 | `gsvk/_fitkernel.py` | per-device pipelines and recycled slots |
 | `gsvk/shaders/kernel_fit_common.glsl` | fit spec constants, tables, the per-tpb stack |
-| `gsvk/shaders/kernel_fit_tape.glsl` | the tape's spec constants |
+| `gsvk/_spirv.py` | the programs written into the fit modules as straight-line SPIR-V |
+| `gsvk/ops.py` | the program language's functions (`ops.exp`, `ops.where`, ...) |
 | `gsvk/shaders/kernel_fit_fwd.comp.glsl` | forward |
 | `gsvk/shaders/kernel_fit_adj.comp.glsl` | adjoint, six builds as apply's |
 | `gsvk/shaders/kernel_fit_update.comp.glsl` | Jacobi step |

@@ -11,10 +11,13 @@
  *
  * The jet is the (op, channel) pairs the term's program reads: the forward
  * accumulates E[e] = (A_op(e) c_ch(e))(x) for e < FIT_JET, then runs the
- * program tape, which stores the per-sample saved state. The adjoint runs
- * the backward tape on the saved state (G = J_R^T R), then per tap the
- * tape's per-tap phase (kernel_fit_tape.glsl), which turns G and the tap's
- * weights into the values scattered per channel: sum_e G[e] w_op(e).
+ * program, which stores the per-sample saved state. The adjoint runs the
+ * backward program on the saved state (G = J_R^T R), then per tap its
+ * per-tap phase, which turns G and the tap's weights into the values
+ * scattered per channel: sum_e G[e] w_op(e). The programs are the stubs
+ * fit_prog / fit_prog_adj / fit_prog_tap in the kernels, whose bodies
+ * gsvk/_spirv.py replaces at pipeline creation with the tapes as
+ * straight-line code.
  *
  * The Gauss-Newton product J^T J v runs the same two kernels with other
  * tapes: the forward walks v and its tangent tape writes y = J_R v from v's
@@ -25,27 +28,33 @@
  * per-tap phase adds each group's (sum J w_e)^2, that residual's
  * (dr_m/dc_i)^2. The scaling's per-tap phase scatters with |w|.
  *
- * Everything structural is a spec constant, so the tape and the tables fold
- * at pipeline creation: the per-sample program compiles to straight-line
- * code (TUNING §9). The host (gsvk/_trace.py, gsvk/_fitkernel.py) packs
- * them; the layouts here and in gsvk/_abi.py must agree. */
+ * Everything structural is a spec constant (the tables: per dim, which
+ * variant each tpb uses; each variant's degp1; the jet's operators and
+ * channels). The programs themselves are spliced in as SPIR-V, so the
+ * driver compiles straight-line code with no interpreter and no unrolling
+ * decision (TUNING §9.2). The host (gsvk/_trace.py, gsvk/_spirv.py,
+ * gsvk/_fitkernel.py) packs them; the layouts here and in gsvk/_abi.py
+ * must agree. */
+
+/* IEEE-exact floats (SPIR-V SignedZeroInfNanPreserve, capability 4466, mode
+ * 4461, width 32): the compiler keeps NaN and inf through comparisons and
+ * min / max, so programs behave as on the host (gsvk/_trace.py _EVAL). On a
+ * device without shaderSignedZeroInfNanPreserveFloat32 the host strips both
+ * instructions at load (gsvk/_pipeline.py strip_nan_preserve), and NaN
+ * operands are then implementation-defined. */
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(capabilities = [4466], 4461, 32);
 
 const int FIT_MAX_NDIM = 8;
 const int FIT_MAX_OPS  = 16;
 const int FIT_MAX_VAR  = 4;
 const int FIT_MAX_JET  = 64;
-const int FIT_MAX_TAPE = 512;
-const int FIT_MAX_LIT  = 32;
-const int FIT_MAX_TAP  = 256;  /* the adjoint's per-tap words */
-const int FIT_TAP_U = 64, FIT_TAP_G = 192;   /* tap-phase operand spaces */
 
 layout(constant_id = 64) const int FIT_NOPS     = 1;
 layout(constant_id = 65) const int FIT_JET      = 1;
 layout(constant_id = 66) const int FIT_NSAVE    = 1;   /* saved row width */
 layout(constant_id = 67) const int FIT_NPAY     = 1;   /* payload row width (>= 1) */
-layout(constant_id = 68) const int FIT_TAPE_LEN = 0;
-layout(constant_id = 69) const int FIT_NREG     = 1;   /* tape register file */
-layout(constant_id = 70) const int FIT_NEEDX    = 0;   /* adjoint: the tape reads X (LDX) */
+layout(constant_id = 70) const int FIT_NEEDX    = 0;   /* adjoint: the program reads X (LDX) */
 layout(constant_id = 71) const int FIT_ORDER0   = 1;   /* order of shader dim 0 */
 /* nvar(d) - 1 in 2 bits per dim. */
 layout(constant_id = 72) const int FIT_NVAR     = 0;
@@ -85,14 +94,11 @@ layout(constant_id = 100) const int FIT_JETW_15 = 0;
 layout(constant_id = 133) const int FIT_NAUX = 1;
 /* The adjoint's per-sample G width: FIT_JET, or the jacobian's nonzeros. */
 layout(constant_id = 134) const int FIT_NG = 1;
-/* The adjoint's per-tap words (kernel_fit_tape.glsl). */
-layout(constant_id = 135) const int FIT_TAP_LEN = 0;
 /* Per shader dim, bit d: two taps of one sample can address the same
  * coefficient (an extent below the order, or a table row with entries equal
  * mod the extent). A tap phase that is nonlinear in the weights (the
  * diagonal's) needs them merged (fit_wm). */
 layout(constant_id = 136) const int FIT_MERGE = 0;
-#include "kernel_fit_tape.glsl"
 
 /* Primal channels: one register chunk (MAX_REGISTER_CH, >= 1 from the host). */
 const int NCH = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;
@@ -106,7 +112,7 @@ layout(set = 0, binding = 8, std430) uniform FitMeta {
     int var_off[FIT_MAX_NDIM * FIT_MAX_VAR];
     int total_coef_floats;
 } fmeta;
-/* The tapes' second input (FIT_OP_LDA), FIT_NAUX floats a sample. */
+/* The programs' second input (LDA), FIT_NAUX floats a sample. */
 layout(set = 0, binding = 9, std430) readonly buffer AuxBuffer { float aux[]; };
 
 /* stage_coefs for every variant (the apply meta describes variant 0 only). */

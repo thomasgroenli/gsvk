@@ -176,6 +176,21 @@ def _sm_count(phys, exts: set[str]) -> int:
     return int(sm.shaderSMCount)
 
 
+def _nan_preserve32(phys) -> bool:
+    """shaderSignedZeroInfNanPreserveFloat32 (float controls, core in 1.2): the
+    fit modules' IEEE-exact mode (kernel_fit_common.glsl) is allowed."""
+    props = vk.VkPhysicalDeviceProperties()
+    vk.vkGetPhysicalDeviceProperties(phys, props.ref)
+    if int(props.apiVersion) < vk.VK_API_VERSION_1_2:
+        return False
+    fc = vk.VkPhysicalDeviceFloatControlsProperties(
+        sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES)
+    p2 = vk.VkPhysicalDeviceProperties2(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                        pNext=void_ptr(fc))
+    vk.vkGetPhysicalDeviceProperties2(phys, p2.ref)
+    return bool(fc.shaderSignedZeroInfNanPreserveFloat32)
+
+
 def _pick_queue_family(phys) -> int:
     """First compute-or-transfer family, preferring compute+graphics (ntm's rule)."""
     n = vk.uint32()
@@ -268,6 +283,7 @@ class Device:
             sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR)
         self.has_pipeline_stats = self._probe_feature(
             'VK_KHR_pipeline_executable_properties' in exts, pe, 'pipelineExecutableInfo')
+        self.nan_preserve32 = _nan_preserve32(phys)
 
         # Feature chain: timeline → std430 UBO → (atomic float) → (perf query)
         # → (pipeline executable properties).

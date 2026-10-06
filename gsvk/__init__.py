@@ -15,7 +15,7 @@ from .basis import Axis, Basis1D, bucket_count, identity_table, upload_axis, upl
 from .device import Device, Tensor, device, devices, shutdown
 from .encoded import ENCODED, pack_encoded, unpack_encoded
 from .knot_vector import KnotVector
-from . import reference
+from . import ops, reference
 from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, ShapeError,
                      UnsupportedError, VulkanError)
 from .kernel import apply, encode, flush, histogram, permute, release, wait_idle
@@ -33,5 +33,5 @@ __all__ = [
     'shutdown', 'SortPlan',
     'sort_plan', 'unpack_encoded', 'upload_axis', 'upload_basis', 'wait_idle',
     'DeviceMismatchError', 'GsError', 'InvalidError', 'NdimError', 'ShapeError',
-    'UnsupportedError', 'VulkanError', 'MAX_NDIM', 'reference',
+    'UnsupportedError', 'VulkanError', 'MAX_NDIM', 'ops', 'reference',
 ]

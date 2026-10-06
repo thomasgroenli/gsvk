@@ -1840,53 +1840,70 @@ baseline.
   is a 0.07–0.10 ms round trip; the host sum it replaced took 13.7–28.5
   ms.
 
-### 9.2 The program tape folds
+### 9.2 Programs as straight-line SPIR-V
 
-With the tape as specialisation constants (`kernel_fit_tape.glsl`), every
-fit pipeline compiles to 0 bytes of local memory. The tape's 512-step
-unrolled walk folds to the program's instructions:
+A fit program is compiled into its pipelines, never interpreted. The design
+went through three forms, measured on an RTX 3090 (595.91) unless noted.
 
-| Pipeline | Tape | TILE_K | Registers |
-|---|---|---|---|
-| NS forward | 79 | 1 | 72 |
-| NS adjoint, gradient | 74 | 1 | 56 |
-| NS adjoint, scaling | 161 | 1 | 56 |
-| Σ_j p_j E_j − y adjoint, gradient | 40 | 1 | 56 |
-| data fit forward / adjoint | 16 / 8 | 1 | 38 / 38 |
+**A tape read from a buffer at runtime:** 256 B of local memory per
+thread, a 233 KB binary and 9.7 KB of shared-memory spill. Rejected.
 
-- **Against straight-line GLSL:** a standalone probe of the same NS program
-  compiled to 63 registers and 4992 bytes from the tape, and to 62 registers
-  and 5120 bytes from straight-line GLSL.
-- **Against a tape read from a buffer at runtime:** 256 B of local memory per
-  thread, a 233 KB binary and 9.7 KB of shared-memory spill.
-- **Build time:** 0.05–0.15 s a pipeline (tapes up to 173 instructions).
-- **llvmpipe** runs the fit suite in 76 s.
+**The tape as specialisation constants, walked by an unrolled loop**
+(through 7c668ea). After specialisation each index is constant, so the
+walk folds to the program's instructions: 0 bytes of local memory, and the
+NS program at 63 registers against 62 for straight-line GLSL. It held
+only while the driver unrolled the loop, though:
+- **Why it can fail.** The opcode comes from the tape word at the loop
+  index, so nothing folds before unrolling. The driver costs the unroll
+  as the whole dispatch chain times the tape length.
+- **Five operations** (+ − × neg abs): forward tapes compiled straight-line
+  up to 151 instructions (an 11 KB binary). At 215 the binary jumped to
+  47 KB, an interpreter loop.
+- **The full instruction set** (40 opcodes) in one chain: no unrolling
+  from about 55 instructions. linear4 and NS forwards grew 2.7x, with
+  local-memory spills. A program using sin interpreted its 55-instruction
+  forward in 0.712 ms, against 0.181 ms for a polynomial program of the
+  same length.
+- **Nothing inside the shader fixed it:**
+  - opcode guards, computed in a function or as global
+    specialisation-constant expressions (OpSpecConstantOp);
+  - a switch;
+  - 512 straight-line call sites, which hit the inliner's budget (ns4
+    forward 166 KB);
+  - DontInline on the dispatch function: 112-426 KB binaries.
+- **Two loops chosen by a specialisation constant** kept polynomial
+  programs identical, but left programs with new operations interpreted.
 
-**The per-tap phase folds as well.** The adjoint's combine step at each tap
-was three hard-coded modes: Σ G·w for the gradient and hvp, the same with
-|w| for the scaling, and the jacobian groups' (Σ J·w)² for the diagonal.
-They are now per-tap tape words (FIT.md §3). They were checked against the
-hard-coded kernel (RTX A6000, 595.91; nine terms: data and linear4 in 2D
-and 3D, Navier–Stokes in 3D at 16³, 24³ and 64³, a 3D data fit at 96³ and
-a 4D five-channel term), in one process with both builds:
+**The program spliced in as SPIR-V** (gsvk/_spirv.py, FIT.md §3). Each
+tape becomes straight-line SSA code in place of a stub function, so the
+driver never decides about unrolling. Against the interpreter of 7c668ea,
+nine terms, all six pipelines each:
 
-- **Compiled code:**
-  - registers, shared memory and local memory are identical in all 54
-    pipelines (forward, tangent, gradient, scaling, hvp, diagonal);
-  - 27 of 44 distinct binaries are byte-identical, and the rest are
-    register renames or 8–24 instructions shorter;
-  - no REDUX guard fault (§1.11) in either build.
-- **Adjoint-only time:** 0.975–1.03 of the hard-coded kernel. An A/A
-  control, two copies of the same package, spread to 1.038 on one term.
-- **Pipeline creation:** +0–4% on NVIDIA. On llvmpipe, within 20% either
-  way, all under 1.2 s for a term's six pipelines.
+- **Compiled code.** Registers, shared and local memory are the same, and
+  binaries are within 2%, except the scaling pipelines. Their tapes, the
+  longest at 161+ instructions, had partly fallen off the cliff:
+  - linear4 3D: 96 → 64 registers, 192 B of local memory → 0;
+  - ns4: 400 B of local memory → 0, binary 95 KB → 71 KB.
+- **Time** (in-process A/B):
+  - gradient, hvp, diagonal and forward: 0.981-1.013;
+  - scaling: 0.587 (linear4 3D), 0.89-0.90 (NS 3D), 0.97 (ns4).
+  - The sin program's forward: 0.182 ms, the same as the polynomial
+    program.
+- **Code size** grows linearly with the tape: 10.0-11.9 KB for forward
+  tapes of 55-215 instructions, 31 registers, no spills.
+- **Pipeline creation:** 9-39% faster on NVIDIA (1.5-2.3 s for a term's
+  six pipelines) and 45-60% faster on llvmpipe (0.22-0.44 s). The driver
+  no longer unrolls a 512-step loop.
 
-At three words per jet entry (load G, multiply, accumulate), a large
-scaling tape came to 651 words, over the 512-word budget. The fix keeps
-the cost at one word per jet entry, as dense as the modes were:
-- per-tap operands address G and the tap's weights directly;
-- two fused ops, ACC and MAD;
-- the per-tap phase has its own 256-word range.
+**The per-tap phase** was checked the same way when it replaced the
+adjoint's hard-coded modes (Σ G·w, |w|, the jacobian groups' (Σ J·w)²),
+then as interpreted words (RTX A6000):
+- registers, shared and local memory are identical in all 54 pipelines;
+- 27 of 44 distinct binaries are byte-identical;
+- adjoint time 0.975-1.03, within the spread of an A/A control;
+- no REDUX guard fault (§1.11).
+
+It is now emitted with the rest of the adjoint program.
 
 ### 9.3 Knob choices
 
@@ -1970,3 +1987,31 @@ NaN rows, negative intervals, explicit tables and strides.
   oracle everywhere.
 - The only results over its 1e-4 tolerance were D in four cases of 46,875 to
   100,000 additions a coefficient (at most 1.6e-4).
+
+### 9.6 Accuracy and NaN of the instruction set
+
+Each function on exact float32 inputs, the payload carrying the argument
+so the GPU and float64 see the same value. RTX 3090, 2e5 inputs each:
+
+| Function | max rel | p99 rel | max abs | Where |
+|---|---|---|---|---|
+| exp (−10..10), pow (x^0.7) | 5e-7, 9e-7 | ≤ 7e-7 | | GPU |
+| sqrt, rsqrt, 1/x, a/b, atan2 | ≤ 1.8e-7 | | | GPU |
+| tanh, log1p, expm1 | ≤ 3.2e-7 | | | series near 0 (gsvk/_spirv.py) |
+| log (e^-20..e^20) | 1.6e-3 near 1 | 2.3e-7 | 2.3e-6 | GPU |
+| sin, cos (−π..π) | 6e-3, 6e-2 near their zeros | 6e-6 | 4e-7 | GPU |
+| sin (−200..200) | 1.0 near zeros | 5e-4 | 2e-5 | GPU |
+
+The GPU's sin, cos and log have absolute error, and sin and cos lose
+accuracy as |x| grows: reduce a phase before taking its sine. The owner
+chose them over software versions (2026-10-06).
+
+**NaN.** min, max and sign propagate NaN (as np.minimum, np.maximum and
+np.sign), and comparisons with NaN are false, as on the host.
+- The fit modules declare SignedZeroInfNanPreserve (float controls,
+  capability 4466, mode 4461). Without it, NVIDIA turned
+  `a < b ? a : b` into its min instruction, which returns the non-NaN
+  operand: `min(x, NaN)` gave x on 60 of 300 rows.
+- The mode cost nothing measurable here. The 3090, A6000 and llvmpipe all
+  support it.
+

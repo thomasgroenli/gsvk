@@ -5,7 +5,7 @@
  * trees for one- and two-cell subgroups, one atomic per run of equal cells
  * (GRP_RUNS), per-lane atomics otherwise.
  *
- * The tape's per-tap phase (kernel_fit_tape.glsl) turns G and the tap's
+ * The program's per-tap phase (fit_prog_tap) turns G and the tap's
  * weights into its scatter values: sum_e G[e] w_op(e) per channel for the
  * gradient and hvp, the same with |w| for the scaling, the jacobian groups'
  * (sum J_me w_e)^2 for the diagonal. The kernel knows none of them.
@@ -34,6 +34,21 @@
 #include "kernel_fit_common.glsl"
 #include "kernel_apply_scatter_head.glsl"
 layout(set = 0, binding = 2, std430) readonly buffer SavedBuffer { float saved[]; };
+
+/* The program's per-sample adjoint tape (backward, scaling, hvp or
+ * jacobian) and its per-tap phase. gsvk/_spirv.py replaces both bodies at
+ * pipeline creation with straight-line code: fit_prog_adj turns the saved
+ * state (row), payload (prow), aux (arow), constants and X into G;
+ * fit_prog_tap turns G and the tap's weight per op (W) into the tap's
+ * scatter values per channel (D, added to). These bodies only fix the
+ * interfaces. */
+void fit_prog_adj(float X[FIT_JET], uint row, uint prow, uint arow, inout float G[FIT_NG]) {
+    G[0] = X[0] + saved[row] + pay[prow] + kc[0] + aux[arow];
+}
+
+void fit_prog_tap(float G[FIT_NG], float W[FIT_NOPS], inout float D[DV_N]) {
+    D[0] += G[0] * W[0];
+}
 #include "kernel_apply_scatter.glsl"
 
 void main() {
@@ -44,9 +59,6 @@ void main() {
     bool sg_full = CLUSTER_ADD != 0
                 && subgroupBallotBitCount(subgroupBallot(true)) == gl_SubgroupSize;
 #endif
-    int tw[FIT_MAX_TAPE] = FIT_TAPE_WORDS;
-    int lw[FIT_MAX_LIT]  = FIT_LIT_WORDS;
-    int pw[FIT_MAX_TAP]  = FIT_TAP_WORDS;
     fit_stage_coefs(tid);
 
   for (uint chunk_base = gl_WorkGroupID.x * chunk_size;
@@ -103,27 +115,7 @@ void main() {
         uint row  = sn_k[k] * uint(FIT_NSAVE);
         uint prow = sn_k[k] * uint(FIT_NPAY);
         uint arow = sn_k[k] * uint(FIT_NAUX);
-        float T[FIT_NREG];
-        [[unroll]] for (int t = 0; t < FIT_MAX_TAPE; t++) {
-            if (t >= FIT_TAPE_LEN) break;
-            int w = tw[t];
-            int op = w & 63, dst = (w >> 6) & 255, a = (w >> 14) & 1023, b = (w >> 24) & 255;
-            if (op == FIT_OP_STG) { G[k][a] = T[b]; continue; }
-            if (op == FIT_OP_STQ) continue;
-            float r = 0.0;
-            if      (op == FIT_OP_LDS) r = saved[row + uint(a)];
-            else if (op == FIT_OP_LDP) r = pay[prow + uint(a)];
-            else if (op == FIT_OP_LDK) r = kc[a];
-            else if (op == FIT_OP_LDA) r = aux[arow + uint(a)];
-            else if (op == FIT_OP_LIT) r = intBitsToFloat(lw[a]);
-            else if (op == FIT_OP_LDX) r = X[a];
-            else if (op == FIT_OP_ADD) r = T[a] + T[b];
-            else if (op == FIT_OP_SUB) r = T[a] - T[b];
-            else if (op == FIT_OP_MUL) r = T[a] * T[b];
-            else if (op == FIT_OP_NEG) r = -T[a];
-            else if (op == FIT_OP_ABS) r = abs(T[a]);
-            T[dst] = r;
-        }
+        fit_prog_adj(X, row, prow, arow, G[k]);
     }
 
     /* Combo loop, as the forward's; every lane steps the same combos, so the
@@ -154,29 +146,7 @@ void main() {
                 float wop[FIT_NOPS];
                 [[unroll]] for (int j = 0; j < FIT_NOPS; j++)
                     wop[j] = w0c[k][fit_opvar(j, 0)][i0] * ((NACT > 1) ? wp[j][min(1, NACT - 1)][k] : 1.0);
-                /* The per-tap phase: this tap's scatter values. */
-                float U[FIT_TAP_U];
-                [[unroll]] for (int t = 0; t < FIT_MAX_TAP; t++) {
-                    if (t >= FIT_TAP_LEN) break;
-                    int w = pw[t];
-                    int op = w & 63, dst = (w >> 6) & 255, a = (w >> 14) & 1023, b = (w >> 24) & 255;
-                    float ra = (a < FIT_TAP_U) ? U[min(a, FIT_TAP_U - 1)]
-                             : (a < FIT_TAP_G) ? G[k][clamp(a - FIT_TAP_U, 0, FIT_NG - 1)]
-                             : wop[clamp(a - FIT_TAP_G, 0, FIT_NOPS - 1)];
-                    float rb = (b < FIT_TAP_U) ? U[min(b, FIT_TAP_U - 1)]
-                             : (b < FIT_TAP_G) ? G[k][clamp(b - FIT_TAP_U, 0, FIT_NG - 1)]
-                             : wop[clamp(b - FIT_TAP_G, 0, FIT_NOPS - 1)];
-                    if (op == FIT_OP_ACC) { dvw[k][min(dst, DV_N - 1)] += ra * rb; continue; }
-                    float r = 0.0;
-                    if      (op == FIT_OP_MAD) r = U[min(dst, FIT_TAP_U - 1)] + ra * rb;
-                    else if (op == FIT_OP_LIT) r = intBitsToFloat(lw[a]);
-                    else if (op == FIT_OP_ADD) r = ra + rb;
-                    else if (op == FIT_OP_SUB) r = ra - rb;
-                    else if (op == FIT_OP_MUL) r = ra * rb;
-                    else if (op == FIT_OP_NEG) r = -ra;
-                    else if (op == FIT_OP_ABS) r = abs(ra);
-                    U[min(dst, FIT_TAP_U - 1)] = r;
-                }
+                fit_prog_tap(G[k], wop, dvw[k]);
             }
             /* No `continue` for invalid lanes: the scatter may run subgroup ops
              * and masks them itself (their G is zero). */

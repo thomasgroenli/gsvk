@@ -23,7 +23,8 @@ loads the first of _grp, plain, _nosg whose declared subgroup operations
 the device supports.
 
 Fit (gsvk.fit) is three modules. The fit forward shares the apply includes
-plus kernel_fit_common.glsl and kernel_fit_tape.glsl and has one build. The
+plus kernel_fit_common.glsl and has one build; its program stubs are
+replaced at pipeline creation (gsvk/_spirv.py). The
 fit adjoint also includes the apply adjoint's scatter
 (kernel_apply_scatter_head.glsl, kernel_apply_scatter.glsl,
 kernel_apply_classify.glsl) and builds in the same six variants, chosen the

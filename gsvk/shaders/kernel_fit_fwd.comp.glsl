@@ -13,6 +13,14 @@
 layout(set = 0, binding = 1, std430) readonly buffer PrimalBuffer { float primal[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer SavedBuffer { float saved[]; };
 
+/* The program's forward (or tangent) tape. gsvk/_spirv.py replaces this body
+ * at pipeline creation with the tape as straight-line code: E the sample's
+ * jet, row / prow / arow its rows in the saved state (written), the payload
+ * and the aux buffer. This body only fixes the interface. */
+void fit_prog(float E[FIT_JET], uint row, uint prow, uint arow) {
+    saved[row] = E[0] + pay[prow] + kc[0] + aux[arow];
+}
+
 /* One invocation per sample; a lane's TILE_K samples a workgroup apart. */
 const uint SPLIT_CS = 1u;
 const uint LANES_WG = WG_SIZE;
@@ -22,8 +30,6 @@ void main() {
     const uint chunk_size  = LANES_WG * uint(TILE_K);
     const uint grid_stride = gl_NumWorkGroups.x * chunk_size;
     const uint tid         = gl_LocalInvocationID.x;
-    int tw[FIT_MAX_TAPE] = FIT_TAPE_WORDS;
-    int lw[FIT_MAX_LIT]  = FIT_LIT_WORDS;
     fit_stage_coefs(tid);
 
   for (uint chunk_base = gl_WorkGroupID.x * chunk_size;
@@ -102,25 +108,7 @@ void main() {
         }
         uint prow = sn_k[k] * uint(FIT_NPAY);
         uint arow = sn_k[k] * uint(FIT_NAUX);
-        float T[FIT_NREG];
-        [[unroll]] for (int t = 0; t < FIT_MAX_TAPE; t++) {
-            if (t >= FIT_TAPE_LEN) break;
-            int w = tw[t];
-            int op = w & 63, dst = (w >> 6) & 255, a = (w >> 14) & 1023, b = (w >> 24) & 255;
-            if (op == FIT_OP_STS) { saved[row + uint(a)] = T[b]; continue; }
-            float r = 0.0;
-            if      (op == FIT_OP_LDE) r = acc[k][a];
-            else if (op == FIT_OP_LDP) r = pay[prow + uint(a)];
-            else if (op == FIT_OP_LDK) r = kc[a];
-            else if (op == FIT_OP_LDA) r = aux[arow + uint(a)];
-            else if (op == FIT_OP_LIT) r = intBitsToFloat(lw[a]);
-            else if (op == FIT_OP_ADD) r = T[a] + T[b];
-            else if (op == FIT_OP_SUB) r = T[a] - T[b];
-            else if (op == FIT_OP_MUL) r = T[a] * T[b];
-            else if (op == FIT_OP_NEG) r = -T[a];
-            else if (op == FIT_OP_ABS) r = abs(T[a]);
-            T[dst] = r;
-        }
+        fit_prog(acc[k], row, prow, arow);
     }
   } /* end grid-stride for */
 }

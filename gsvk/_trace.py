@@ -7,8 +7,12 @@ A fit term's program is a Python function ``fn(E, p, k) -> [r_0, ...]`` of
     k.name    a constant, changeable between calls without recompiling
 
 returning residuals; the loss is 1/2 sum_samples sum_m r_m^2. Tracing runs
-``fn`` once on symbols. The first instruction set is polynomial: ``+ - *``,
-unary minus, positive integer powers, and division by a Python number.
+``fn`` once on symbols. The instruction set: ``+ - * /``, unary minus,
+``**`` (integer powers multiply out; 0.5 and -0.5 are sqrt and rsqrt; any
+other exponent is pow), ``abs`` and ``round`` (half to even), and the
+functions of gsvk.ops (exp, log, sqrt, rsqrt, sin, cos, tanh, log1p, expm1,
+pow, atan2, min, max, sign, wrap, where). Comparisons of traced values
+(``< <= > >=``, combined with ``& | ~``) are conditions for ops.where only.
 Python numbers are baked into the tape (changing one recompiles); ``k.``
 values are not. Python control flow runs at trace time, so loops and helper
 functions unroll; a data-dependent branch on a traced value raises.
@@ -24,9 +28,9 @@ From the trace:
              Jacobi D), and the Gauss-Newton product's two halves: tangent
              (saved, jet of v -> y = J_R v) and hvp (saved, y -> G = J_R^T y);
              jacobian (saved -> the nonzero dr_m/dE_e, grouped by residual and
-             channel: the Gauss-Newton diagonal's); encoded for the fit
-             shaders' spec constants
-             (kernel_fit_tape.glsl), register-allocated
+             channel: the Gauss-Newton diagonal's); register-allocated
+             instruction lists that gsvk/_spirv.py writes into the fit
+             shaders as straight-line SPIR-V
     host_*   float64 evaluators of the same graphs: the reference path.
 """
 
@@ -38,16 +42,46 @@ import numpy as np
 
 from .errors import InvalidError
 
-# Tape opcodes: kernel_fit_tape.glsl.
+# Tape opcodes (gsvk/_spirv.py writes each as SPIR-V).
 OP_LDE, OP_LDS, OP_LDP, OP_LDK, OP_LIT, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_ABS, OP_LDX, \
     OP_STS, OP_STG, OP_LDA, OP_STQ, OP_ACC, OP_MAD = range(1, 18)
+OP_DIV, OP_RCP, OP_SQRT, OP_RSQRT, OP_EXP, OP_LOG, OP_SIN, OP_COS, OP_TANH, OP_LOG1P, \
+    OP_EXPM1, OP_POW, OP_ATAN2, OP_MIN, OP_MAX, OP_SIGN, OP_ROUND, OP_WRAP, OP_GT, OP_GE, \
+    OP_SEL, OP_MOV, OP_MULZ = range(18, 41)
 TAP_U, TAP_G = 64, 192   # tap-phase operands: U[0, 64), G[x - 64], then the tap's weights
 MAX_TAPE, MAX_LIT, MAX_REG = 512, 32, 256
 MAX_JAC = 128           # nonzero dr_m/dE_e a jacobian tape may store (registers)
 _LEAVES = {'lde': OP_LDE, 'lds': OP_LDS, 'ldp': OP_LDP, 'ldk': OP_LDK, 'lit': OP_LIT,
            'ldx': OP_LDX, 'lda': OP_LDA}
-_BINARY = {'add': OP_ADD, 'sub': OP_SUB, 'mul': OP_MUL}
-_UNARY = {'neg': OP_NEG, 'abs': OP_ABS}
+_BINARY = {'add': OP_ADD, 'sub': OP_SUB, 'mul': OP_MUL, 'div': OP_DIV, 'pow': OP_POW,
+           'atan2': OP_ATAN2, 'min': OP_MIN, 'max': OP_MAX, 'wrap': OP_WRAP, 'gt': OP_GT,
+           'ge': OP_GE, 'mulz': OP_MULZ}
+_UNARY = {'neg': OP_NEG, 'abs': OP_ABS, 'rcp': OP_RCP, 'sqrt': OP_SQRT, 'rsqrt': OP_RSQRT,
+          'exp': OP_EXP, 'log': OP_LOG, 'sin': OP_SIN, 'cos': OP_COS, 'tanh': OP_TANH,
+          'log1p': OP_LOG1P, 'expm1': OP_EXPM1, 'sign': OP_SIGN, 'round': OP_ROUND}
+_TERNARY = {'sel': OP_SEL}           # sel(c, x, y) = x where c > 0, else y (c: a gt / ge)
+_ARITH = {**_UNARY, **_BINARY, **_TERNARY}
+# Ops whose reverse rule reads no operand value: linear, or zero derivative.
+_READS_NOTHING = {'add', 'sub', 'neg', 'gt', 'ge', 'sign', 'round'}
+
+
+# Each op's value, on numpy scalars or arrays: the float64 reference and the
+# trace-time folding of literals (in float32). The semantics are the shaders'
+# (gsvk/_spirv.py writes them; the fit modules run IEEE-exact, SignedZeroInfNanPreserve):
+# a NaN operand propagates through min, max and sign as through arithmetic,
+# comparisons with NaN are false, round is half to even, and wrap is
+# a - b round(a / b), into [-b/2, b/2].
+_EVAL = {
+    'add': lambda a, b: a + b, 'sub': lambda a, b: a - b, 'mul': lambda a, b: a * b,
+    'neg': lambda a: -a, 'abs': np.abs, 'div': lambda a, b: a / b, 'rcp': lambda a: 1 / a,
+    'sqrt': np.sqrt, 'rsqrt': lambda a: 1 / np.sqrt(a), 'exp': np.exp, 'log': np.log,
+    'sin': np.sin, 'cos': np.cos, 'tanh': np.tanh, 'log1p': np.log1p, 'expm1': np.expm1,
+    'pow': np.power, 'atan2': np.arctan2,
+    'min': np.minimum, 'max': np.maximum, 'sign': np.sign, 'round': np.rint, 'wrap': lambda a, b: a - b * np.rint(a / b),
+    'gt': lambda a, b: np.where(a > b, 1.0, 0.0), 'ge': lambda a, b: np.where(a >= b, 1.0, 0.0),
+    'sel': lambda c, x, y: np.where(c > 0, x, y),
+    'mulz': lambda a, b: np.where(a == 0, 0.0, a * b),
+}
 
 
 def encode(instrs) -> list[int]:
@@ -63,7 +97,7 @@ def encode(instrs) -> list[int]:
 
 
 def tap_phase(tape: 'Tape', kind: str, jet, n_ops: int) -> list:
-    """The per-tap phase of an adjoint tape (kernel_fit_tape.glsl): per tap,
+    """The per-tap phase of an adjoint tape (kernel_fit_adj's fit_prog_tap): per tap,
     ``linear`` adds G[e] w_op(e) to e's channel, ``abs`` the same with |w|,
     ``square`` each jacobian group's (sum J[nz] w_op(e))^2 to the group's
     channel."""
@@ -111,18 +145,33 @@ class Graph:
         n = self.nodes[i]
         return n[1] if n[0] == 'lit' else None
 
-    def op(self, name: str, a: int, b: int | None = None) -> int:
-        la, lb = self.litval(a), (None if b is None else self.litval(b))
+    def op(self, name: str, *args: int) -> int:
+        lits = [self.litval(i) for i in args]
+        if all(v is not None for v in lits):
+            with np.errstate(all='ignore'):
+                v = _EVAL[name](*(np.float32(x) for x in lits))
+            return self.lit(float(np.float32(v)))
+        a = args[0]
+        b = args[1] if len(args) > 1 else None
+        la, lb = lits[0], (lits[1] if len(args) > 1 else None)
         if name in _UNARY:
-            if la is not None:
-                return self.lit(-la if name == 'neg' else abs(la))
             if name == 'neg' and self.nodes[a][0] == 'neg':
                 return self.nodes[a][1]
             return self.node((name, a))
-        if la is not None and lb is not None:
-            x, y = np.float32(la), np.float32(lb)
-            return self.lit({'add': x + y, 'sub': x - y, 'mul': x * y}[name])
-        if name == 'add':
+        if name == 'sel':
+            if la is not None:
+                return args[1] if la > 0 else args[2]
+            if args[1] == args[2]:
+                return args[1]
+            return self.node(('sel',) + tuple(args))
+        if name == 'mulz':
+            if la == 0.0 or lb == 0.0: return self.lit(0.0)
+            if lb == 1.0: return a
+        elif name == 'div':
+            if lb == 1.0: return a
+        elif name in ('min', 'max'):
+            if a == b: return a
+        elif name == 'add':
             if la == 0.0: return b
             if lb == 0.0: return a
             a, b = min(a, b), max(a, b)
@@ -173,47 +222,69 @@ class Sym:
 
     def __truediv__(self, o):
         if isinstance(o, Sym):
-            raise InvalidError('fit program: division by a traced value is not in the '
-                               'instruction set; pass the reciprocal as payload or k.')
+            return self._mk(self._g.op('div', self._i, self._of(o)))
         self._of(o)                                  # type check: a Python number
         if float(o) == 0.0:
             raise InvalidError('fit program: division by zero')
         return self * (1.0 / float(o))
 
     def __rtruediv__(self, o):
-        raise InvalidError('fit program: division by a traced value is not in the '
-                           'instruction set; pass the reciprocal as payload or k.')
+        num = self._of(o)
+        if self._g.litval(num) == 1.0:
+            return self._mk(self._g.op('rcp', self._i))
+        return self._mk(self._g.op('div', num, self._i))
 
     def __pow__(self, n):
-        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 0:
-            raise InvalidError('fit program: powers take a non-negative integer literal')
-        n = int(n)
-        if n == 0:
+        if isinstance(n, Sym):
+            return self._mk(self._g.op('pow', self._i, self._of(n)))
+        self._of(n)                                  # type check: a Python number
+        x = float(n)
+        if x == 0.5:
+            return self._mk(self._g.op('sqrt', self._i))
+        if x == -0.5:
+            return self._mk(self._g.op('rsqrt', self._i))
+        if not x.is_integer() or abs(x) > 64:
+            return self._mk(self._g.op('pow', self._i, self._g.lit(x)))
+        m = abs(int(x))
+        if m == 0:
             return self._mk(self._g.lit(1.0))
         r, base = None, self
-        while n:                                   # square and multiply
-            if n & 1:
+        while m:                                   # square and multiply
+            if m & 1:
                 r = base if r is None else r * base
-            n >>= 1
-            if n:
+            m >>= 1
+            if m:
                 base = base * base
-        return r
+        return r if x > 0 else self._mk(self._g.op('rcp', r._i))
+
+    def __rpow__(self, o):
+        return self._mk(self._g.op('pow', self._of(o), self._i))
+
+    def __abs__(self):
+        return self._mk(self._g.op('abs', self._i))
+
+    def __round__(self, ndigits=None):
+        if ndigits is not None:
+            raise InvalidError('fit program: round(x) takes no ndigits')
+        return self._mk(self._g.op('round', self._i))
 
     def __bool__(self):
         raise InvalidError('fit program: a traced value has no truth value; Python '
-                           'control flow runs at trace time, and data-dependent '
-                           'branching is not in the instruction set')
+                           'control flow runs at trace time. For a data-dependent '
+                           'choice use gsvk.ops.where')
 
-    def _cmp(self, o):
-        raise InvalidError('fit program: comparisons of traced values are not in the '
-                           'instruction set')
-    __lt__ = __le__ = __gt__ = __ge__ = _cmp
+    # Comparisons are conditions for gsvk.ops.where: a > b is gt(a, b), a < b
+    # is gt(b, a), a >= b is ge(a, b), a <= b is ge(b, a).
+    def __gt__(self, o): return Cond(self._g, ('gt', self._i, self._of(o)))
+    def __lt__(self, o): return Cond(self._g, ('gt', self._of(o), self._i))
+    def __ge__(self, o): return Cond(self._g, ('ge', self._i, self._of(o)))
+    def __le__(self, o): return Cond(self._g, ('ge', self._of(o), self._i))
 
     def __eq__(self, o):
-        return self._cmp(o)
+        raise InvalidError('fit program: == and != of traced values are not in the '
+                           'instruction set; use <, <=, >, >=')
 
-    def __ne__(self, o):
-        return self._cmp(o)
+    __ne__ = __eq__
 
     __hash__ = None
 
@@ -227,6 +298,47 @@ class Sym:
 
     def __repr__(self):
         return f'<traced value #{self._i}>'
+
+
+class Cond:
+    """A comparison of traced values, for gsvk.ops.where. ``&``, ``|`` and
+    ``~`` combine conditions; where(c, x, y) compiles to selects on gt / ge,
+    nested for the combinations, so every comparison is exact."""
+    __slots__ = ('_g', '_t')
+
+    def __init__(self, g: Graph, t: tuple):
+        self._g, self._t = g, t
+
+    def _other(self, o) -> 'Cond':
+        if not isinstance(o, Cond):
+            raise InvalidError('fit program: & and | combine two traced comparisons')
+        if o._g is not self._g:
+            raise InvalidError('fit program: values from different traces mixed')
+        return o
+
+    def __and__(self, o): return Cond(self._g, ('and', self._t, self._other(o)._t))
+    def __or__(self, o): return Cond(self._g, ('or', self._t, self._other(o)._t))
+    def __invert__(self): return Cond(self._g, ('not', self._t))
+
+    def __bool__(self):
+        raise InvalidError('fit program: a traced comparison has no truth value: use '
+                           'gsvk.ops.where(cond, a, b); for the smaller or larger of two '
+                           'values, gsvk.ops.min / gsvk.ops.max')
+
+    def select(self, x: int, y: int) -> int:
+        """The node of where(self, x, y)."""
+        g = self._g
+
+        def sel(t, x, y):
+            k = t[0]
+            if k in ('gt', 'ge'):
+                return g.op('sel', g.op(k, t[1], t[2]), x, y)
+            if k == 'not':
+                return sel(t[1], y, x)
+            if k == 'and':
+                return sel(t[1], sel(t[2], x, y), y)
+            return sel(t[1], x, sel(t[2], x, y))        # or
+        return sel(self._t, x, y)
 
 
 class _ERow:
@@ -296,6 +408,158 @@ class _K:
         raise InvalidError('fit program: constants are read-only')
 
 
+
+# ---- derivative rules -----------------------------------------------------------------------
+# Reverse mode: _reverse_rule gives (operand, contribution) for each operand on a
+# path to the jet, from the node's adjoint g. val(j) rebuilds program node j in
+# the tape graph from the saved state (Trace's `need` keeps what these read).
+# The products of the non-polynomial rules are MULZ (0 x anything = 0): where a
+# select drops a branch, that branch's adjoint is exactly 0, and its derivative
+# there may be NaN or inf (sqrt of a negative, log of 0), which a plain product
+# would carry into the gradient. Forward mode needs no MULZ: the select itself
+# drops the dropped branch's tangent.
+
+def _reverse_rule(t: Graph, n: tuple, g: int, val, i: int, dep) -> list:
+    op, args = n[0], n[1:]
+    a = args[0]
+    b = args[1] if len(args) > 1 else None
+    Z = lambda f: t.op('mulz', g, f)
+    y = lambda: val(i)
+    out = []
+
+    def put(j, v):
+        if dep[j]:
+            out.append((j, v))
+    if op == 'add':
+        put(a, g); put(b, g)
+    elif op == 'sub':
+        put(a, g); put(b, t.op('neg', g))
+    elif op == 'neg':
+        put(a, t.op('neg', g))
+    elif op == 'mul':
+        if a == b:
+            put(a, t.op('mul', t.lit(2.0), t.op('mul', g, val(a))))
+        else:
+            if dep[a]: put(a, t.op('mul', g, val(b)))
+            if dep[b]: put(b, t.op('mul', g, val(a)))
+    elif op == 'div':
+        if dep[a]: put(a, Z(t.op('rcp', val(b))))
+        if dep[b]: put(b, t.op('neg', Z(t.op('div', y(), val(b)))))
+    elif op == 'rcp':
+        put(a, t.op('neg', Z(t.op('mul', y(), y()))))
+    elif op == 'sqrt':
+        put(a, Z(t.op('mul', t.lit(0.5), t.op('rcp', y()))))
+    elif op == 'rsqrt':
+        yy = y()
+        put(a, Z(t.op('mul', t.lit(-0.5), t.op('mul', yy, t.op('mul', yy, yy)))))
+    elif op == 'exp':
+        put(a, Z(y()))
+    elif op == 'expm1':
+        put(a, Z(t.op('add', y(), t.lit(1.0))))
+    elif op == 'log':
+        put(a, Z(t.op('rcp', val(a))))
+    elif op == 'log1p':
+        put(a, Z(t.op('rcp', t.op('add', val(a), t.lit(1.0)))))
+    elif op == 'sin':
+        put(a, Z(t.op('cos', val(a))))
+    elif op == 'cos':
+        put(a, Z(t.op('neg', t.op('sin', val(a)))))
+    elif op == 'tanh':
+        yy = y()
+        put(a, Z(t.op('sub', t.lit(1.0), t.op('mul', yy, yy))))
+    elif op == 'abs':
+        put(a, Z(t.op('sign', val(a))))
+    elif op == 'pow':                                    # y = a^b
+        if dep[a]: put(a, Z(t.op('div', t.op('mul', val(b), y()), val(a))))
+        if dep[b]: put(b, Z(t.op('mul', y(), t.op('log', val(a)))))
+    elif op == 'atan2':                                  # atan2(a, b), a the ordinate
+        r2 = t.op('add', t.op('mul', val(a), val(a)), t.op('mul', val(b), val(b)))
+        if dep[a]: put(a, Z(t.op('div', val(b), r2)))
+        if dep[b]: put(b, t.op('neg', Z(t.op('div', val(a), r2))))
+    elif op == 'wrap':                                   # a - b round(a / b)
+        put(a, g)
+        if dep[b]: put(b, t.op('neg', Z(t.op('round', t.op('div', val(a), val(b))))))
+    elif op in ('min', 'max'):                           # a where a < b (min) / a > b (max), else b
+        c = t.op('gt', val(b), val(a)) if op == 'min' else t.op('gt', val(a), val(b))
+        zero = t.lit(0.0)
+        put(a, t.op('sel', c, g, zero)); put(b, t.op('sel', c, zero, g))
+    elif op == 'sel':
+        c, x, yv = args
+        zero = t.lit(0.0)
+        cv = val(c)
+        put(x, t.op('sel', cv, g, zero)); put(yv, t.op('sel', cv, zero, g))
+    elif op in ('gt', 'ge', 'sign', 'round'):
+        pass                                             # zero derivative
+    else:
+        raise AssertionError(f'no reverse rule for {op}')
+    return out
+
+
+def _tangent_rule(t: Graph, n: tuple, ta, val, i: int, dep) -> int:
+    """Forward mode: the tangent of node i from its operands' tangents ta(j)
+    (literal 0 off the jet's paths)."""
+    op, args = n[0], n[1:]
+    a = args[0]
+    b = args[1] if len(args) > 1 else None
+    y = lambda: val(i)
+    m = lambda u, v: t.op('mul', u, v)
+    if op == 'add':
+        return t.op('add', ta(a), ta(b))
+    if op == 'sub':
+        return t.op('sub', ta(a), ta(b))
+    if op == 'neg':
+        return t.op('neg', ta(a))
+    if op == 'mul':
+        parts = []
+        if dep[a]: parts.append(m(ta(a), val(b)))
+        if dep[b]: parts.append(m(val(a), ta(b)))
+        return parts[0] if len(parts) == 1 else t.op('add', *parts)
+    if op == 'div':
+        return t.op('div', t.op('sub', ta(a), m(y(), ta(b))), val(b))
+    if op == 'rcp':
+        return t.op('neg', m(m(y(), y()), ta(a)))
+    if op == 'sqrt':
+        return t.op('div', m(t.lit(0.5), ta(a)), y())
+    if op == 'rsqrt':
+        yy = y()
+        return m(m(t.lit(-0.5), m(yy, m(yy, yy))), ta(a))
+    if op == 'exp':
+        return m(y(), ta(a))
+    if op == 'expm1':
+        return m(t.op('add', y(), t.lit(1.0)), ta(a))
+    if op == 'log':
+        return t.op('div', ta(a), val(a))
+    if op == 'log1p':
+        return t.op('div', ta(a), t.op('add', val(a), t.lit(1.0)))
+    if op == 'sin':
+        return m(t.op('cos', val(a)), ta(a))
+    if op == 'cos':
+        return t.op('neg', m(t.op('sin', val(a)), ta(a)))
+    if op == 'tanh':
+        yy = y()
+        return m(t.op('sub', t.lit(1.0), m(yy, yy)), ta(a))
+    if op == 'abs':
+        return m(t.op('sign', val(a)), ta(a))
+    if op == 'pow':
+        parts = []
+        if dep[a]: parts.append(t.op('div', m(m(val(b), y()), ta(a)), val(a)))
+        if dep[b]: parts.append(m(m(y(), t.op('log', val(a))), ta(b)))
+        return parts[0] if len(parts) == 1 else t.op('add', *parts)
+    if op == 'atan2':
+        r2 = t.op('add', m(val(a), val(a)), m(val(b), val(b)))
+        return t.op('div', t.op('sub', m(val(b), ta(a)), m(val(a), ta(b))), r2)
+    if op == 'wrap':
+        return t.op('sub', ta(a), m(t.op('round', t.op('div', val(a), val(b))), ta(b)))
+    if op in ('min', 'max'):
+        c = t.op('gt', val(b), val(a)) if op == 'min' else t.op('gt', val(a), val(b))
+        return t.op('sel', c, ta(a), ta(b))
+    if op == 'sel':
+        return t.op('sel', val(args[0]), ta(args[1]), ta(args[2]))
+    if op in ('gt', 'ge', 'sign', 'round'):
+        return t.lit(0.0)
+    raise AssertionError(f'no tangent rule for {op}')
+
+
 class Trace:
     """One traced program: the graph, its residuals and everything derived."""
 
@@ -330,14 +594,13 @@ class Trace:
             i = stack.pop()
             if i not in live:
                 live.add(i)
-                if nodes[i][0] in _BINARY or nodes[i][0] in _UNARY:
+                if nodes[i][0] in _ARITH:
                     stack.extend(nodes[i][1:])
         self.live = sorted(live)
         dep = {}
         for i in self.live:
             n = nodes[i]
-            dep[i] = n[0] == 'E' or ((n[0] in _BINARY or n[0] in _UNARY)
-                                     and any(dep[a] for a in n[1:]))
+            dep[i] = n[0] == 'E' or (n[0] in _ARITH and any(dep[a] for a in n[1:]))
         self.dep = dep
         self.jet = sorted(nodes[i][1:] for i in self.live if nodes[i][0] == 'E')
         if not self.jet:
@@ -346,20 +609,27 @@ class Trace:
         self.J = len(self.jet)
         self.ops_used = sorted({j for j, _ in self.jet})
 
-        # Values the adjoint rules read (the other operand of each product on a
-        # path to the jet), and the jet entries they are recomputed from.
+        # Values the adjoint rules read, and the jet entries they are
+        # recomputed from: the other operand of a product on a path to the
+        # jet, a select's condition, every operand of another nonlinear op.
         need = set()
         for i in self.live:
             n = nodes[i]
+            if n[0] not in _ARITH or not dep[i] or n[0] in _READS_NOTHING:
+                continue
             if n[0] == 'mul':
                 if dep[n[1]]: need.add(n[2])
                 if dep[n[2]]: need.add(n[1])
+            elif n[0] == 'sel':
+                need.add(n[1])
+            else:
+                need.update(n[1:])
         closure, stack = set(), list(need)
         while stack:
             i = stack.pop()
             if i not in closure:
                 closure.add(i)
-                if nodes[i][0] in _BINARY or nodes[i][0] in _UNARY:
+                if nodes[i][0] in _ARITH:
                     stack.extend(nodes[i][1:])
         self.saved_E = sorted((i for i in closure if nodes[i][0] == 'E'),
                               key=lambda i: self.jet_index[i])
@@ -368,18 +638,25 @@ class Trace:
 
     # ---- the graphs --------------------------------------------------------------------------
     def _copy(self, t: Graph, i: int, leaf, memo) -> int:
-        """Rebuild program node i in tape graph t; leaf(i) maps E / p / k / lit."""
-        if i in memo:
-            return memo[i]
-        n = self.g.nodes[i]
-        if n[0] in _BINARY:
-            r = t.op(n[0], self._copy(t, n[1], leaf, memo), self._copy(t, n[2], leaf, memo))
-        elif n[0] in _UNARY:
-            r = t.op(n[0], self._copy(t, n[1], leaf, memo))
-        else:
-            r = leaf(i)
-        memo[i] = r
-        return r
+        """Rebuild program node i in tape graph t; leaf(i) maps E / p / k / lit.
+        Iterative: a long program is a deep graph."""
+        nodes, stack = self.g.nodes, [i]
+        while stack:
+            j = stack[-1]
+            if j in memo:
+                stack.pop()
+                continue
+            n = nodes[j]
+            if n[0] in _ARITH:
+                pending = [a for a in n[1:] if a not in memo]
+                if pending:
+                    stack.extend(pending)
+                    continue
+                memo[j] = t.op(n[0], *[memo[a] for a in n[1:]])
+            else:
+                memo[j] = leaf(j)
+            stack.pop()
+        return memo[i]
 
     def _leaf_common(self, t: Graph, i: int):
         n = self.g.nodes[i]
@@ -420,24 +697,10 @@ class Trace:
             if i not in adj:
                 continue
             n, g_ = nodes[i], adj[i]
-
-            def acc(a, v):
+            if n[0] not in _ARITH:
+                continue                                 # a leaf: E, p, k or a literal
+            for a, v in _reverse_rule(t, n, g_, val, i, dep):
                 adj[a] = v if a not in adj else t.op('add', adj[a], v)
-            if n[0] == 'add':
-                for a in n[1:]:
-                    if dep[a]: acc(a, g_)
-            elif n[0] == 'sub':
-                if dep[n[1]]: acc(n[1], g_)
-                if dep[n[2]]: acc(n[2], t.op('neg', g_))
-            elif n[0] == 'neg':
-                acc(n[1], t.op('neg', g_))
-            elif n[0] == 'mul':
-                a, b = n[1], n[2]
-                if a == b:
-                    if dep[a]: acc(a, t.op('mul', t.lit(2.0), t.op('mul', g_, val(a))))
-                    continue
-                if dep[a]: acc(a, t.op('mul', g_, val(b)))
-                if dep[b]: acc(b, t.op('mul', g_, val(a)))
         return {self.jet_index[i]: v for i, v in adj.items() if i in self.jet_index}
 
     def backward_graph(self, seed: str = 'lds'):
@@ -473,18 +736,8 @@ class Trace:
             ta = lambda a: tan[a] if dep[a] else zero
             if n[0] == 'E':
                 tan[i] = t.node(('lde', self.jet_index[i]))
-            elif n[0] == 'add':
-                tan[i] = t.op('add', ta(n[1]), ta(n[2]))
-            elif n[0] == 'sub':
-                tan[i] = t.op('sub', ta(n[1]), ta(n[2]))
-            elif n[0] == 'neg':
-                tan[i] = t.op('neg', ta(n[1]))
-            elif n[0] == 'mul':
-                a, b = n[1], n[2]
-                parts = []
-                if dep[a]: parts.append(t.op('mul', tan[a], val(b)))
-                if dep[b]: parts.append(t.op('mul', val(a), tan[b]))
-                tan[i] = parts[0] if len(parts) == 1 else t.op('add', *parts)
+            else:
+                tan[i] = _tangent_rule(t, n, ta, val, i, dep)
         return t, [('sts', m, tan[r] if dep[r] else zero) for m, r in enumerate(self.R)]
 
     def jacobian_graph(self):
@@ -603,13 +856,13 @@ class Tape:
             i = stack.pop()
             if i not in live:
                 live.add(i)
-                if nodes[i][0] in _BINARY or nodes[i][0] in _UNARY:
+                if nodes[i][0] in _ARITH:
                     stack.extend(nodes[i][1:])
         order = sorted(live)
         last = {}
         for pos, i in enumerate(order):
             n = nodes[i]
-            if n[0] in _BINARY or n[0] in _UNARY:
+            if n[0] in _ARITH:
                 for a in n[1:]:
                     last[a] = pos
         end = len(order)
@@ -619,14 +872,17 @@ class Tape:
         lits, reg, free, n_reg, instrs = {}, {}, [], 0, []
         for pos, i in enumerate(order):
             n = nodes[i]
-            if n[0] in _BINARY or n[0] in _UNARY:
+            if n[0] in _ARITH:
                 ops = [reg[a] for a in n[1:]]
                 for a in set(n[1:]):
                     if last[a] == pos:
                         free.append(reg[a])
-            if free:
-                free.sort()
-                r = free.pop(0)
+            # A select is MOV r <- c, then SEL r, x, y: r must not be x's or y's.
+            avoid = set(ops[1:]) if n[0] == 'sel' else ()
+            cand = sorted(x for x in free if x not in avoid)
+            if cand:
+                r = cand[0]
+                free.remove(r)
             else:
                 r, n_reg = n_reg, n_reg + 1
             reg[i] = r
@@ -636,6 +892,10 @@ class Tape:
                 instrs.append((OP_LIT, r, a, 0))
             elif n[0] in _LEAVES:
                 instrs.append((_LEAVES[n[0]], r, n[1], 0))
+            elif n[0] == 'sel':
+                if r != ops[0]:
+                    instrs.append((OP_MOV, r, ops[0], 0))
+                instrs.append((OP_SEL, r, ops[1], ops[2]))
             elif n[0] in _BINARY:
                 instrs.append((_BINARY[n[0]], r, ops[0], ops[1]))
             else:
@@ -676,11 +936,9 @@ class Tape:
                 val[i] = np.full(n, float(inputs['ldk'][t[1]]))
             elif t[0] in _LEAVES:
                 val[i] = np.asarray(inputs[t[0]], np.float64)[:, t[1]]
-            elif t[0] == 'add': val[i] = val[t[1]] + val[t[2]]
-            elif t[0] == 'sub': val[i] = val[t[1]] - val[t[2]]
-            elif t[0] == 'mul': val[i] = val[t[1]] * val[t[2]]
-            elif t[0] == 'neg': val[i] = -val[t[1]]
-            elif t[0] == 'abs': val[i] = np.abs(val[t[1]])
+            else:
+                with np.errstate(all='ignore'):
+                    val[i] = np.broadcast_to(_EVAL[t[0]](*(val[a] for a in t[1:])), (n,))
         out = {}
         for kind, idx, i in (o[:3] for o in self.outs if o[0] != 'stq'):
             out.setdefault('stg' if kind == 'stj' else kind, {})[idx] = val[i]
@@ -701,6 +959,6 @@ class Tape:
             i = stack.pop()
             if i not in live:
                 live.add(i)
-                if nodes[i][0] in _BINARY or nodes[i][0] in _UNARY:
+                if nodes[i][0] in _ARITH:
                     stack.extend(nodes[i][1:])
         return live

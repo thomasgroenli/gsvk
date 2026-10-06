@@ -9,8 +9,11 @@ alike. Fit pipelines use push descriptors only, like the encode family.
 
 from __future__ import annotations
 
+import hashlib
+
+from . import _spirv
 from ._abi import _FIT_BINDINGS, _FIT_UPDATE_BINDINGS, FIT_LOSS_SPEC_IDS, FIT_SPEC_IDS
-from ._pipeline import PipelineSlot, pipeline_stats_fns
+from ._pipeline import PipelineSlot, _load_spv, pipeline_stats_fns, strip_nan_preserve
 from ._ring import RingSlot
 from . import knobs
 from .errors import UnsupportedError
@@ -26,11 +29,17 @@ class FitKernel:
         self.adj_spv_name = 'kernel_fit_adj' + suffix
         self.group_reduce = k.group_reduce
         self.cluster_add_ok = k.cluster_add_ok
-        stats = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
+        self.stats = stats = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
+        # The fit modules run IEEE-exact where the device allows it
+        # (kernel_fit_common.glsl); elsewhere the mode is stripped. A module's
+        # program stubs are spliced per program (program()); this slot only
+        # owns the layouts every program's slot shares.
+        spv = lambda name: (_load_spv(name) if dev.nan_preserve32
+                            else strip_nan_preserve(_load_spv(name)))
+        self.base = {'fwd': spv('kernel_fit_fwd'), 'adj': spv(self.adj_spv_name)}
         self.fwd = PipelineSlot(dev, 'kernel_fit_fwd', _FIT_BINDINGS, True, k.pipeline_cache,
-                                stats, spec_ids=FIT_SPEC_IDS)
-        self.adj = PipelineSlot(dev, self.adj_spv_name, _FIT_BINDINGS, True, k.pipeline_cache,
-                                stats, spec_ids=FIT_SPEC_IDS, layout_of=self.fwd)
+                                stats, spv=self.base['fwd'], spec_ids=FIT_SPEC_IDS)
+        self.programs: dict[bytes, PipelineSlot] = {}
         self.upd = PipelineSlot(dev, 'kernel_fit_update', _FIT_UPDATE_BINDINGS, True,
                                 k.pipeline_cache, stats)
         self.loss = PipelineSlot(dev, 'kernel_fit_loss', _FIT_BINDINGS, True, k.pipeline_cache,
@@ -38,6 +47,20 @@ class FitKernel:
         # Slots returned by dropped fits, by (meta ints, writes); each carries
         # the timeline value after which the GPU no longer reads it.
         self._spare: dict[tuple, list] = {}
+
+    def program(self, kind: str, **tapes) -> PipelineSlot:
+        """The pipeline slot of a program: module ``kind`` ('fwd' or 'adj')
+        with its stubs replaced by the tapes (gsvk/_spirv.py splice), one
+        slot per distinct module, sharing the base slot's layouts."""
+        spv = _spirv.splice(self.base[kind], **tapes)
+        key = hashlib.sha1(spv).digest()
+        slot = self.programs.get(key)
+        if slot is None:
+            name = 'kernel_fit_fwd' if kind == 'fwd' else self.adj_spv_name
+            slot = self.programs[key] = PipelineSlot(
+                self.dev, name, _FIT_BINDINGS, True, self.k.pipeline_cache, self.stats,
+                spv=spv, spec_ids=FIT_SPEC_IDS, layout_of=self.fwd)
+        return slot
 
     def slot(self, meta_ints: int, n_writes: int, types, meta_binding: int) -> RingSlot:
         spare = self._spare.get((meta_ints, n_writes))
@@ -62,7 +85,9 @@ class FitKernel:
             for s in spare:
                 s.destroy()
         self._spare.clear()
-        self.adj.destroy()          # shares fwd's layouts: destroy them first
+        for slot in self.programs.values():
+            slot.destroy()          # share fwd's layouts: destroy them first
+        self.programs.clear()
         self.loss.destroy()
         self.fwd.destroy()
         self.upd.destroy()

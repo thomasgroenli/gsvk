@@ -11,6 +11,7 @@ import zlib
 import numpy as np
 
 import gsvk
+from gsvk import ops
 from gsvk import reference as ref
 from gsvk._trace import Trace
 from gsvk.errors import InvalidError, NdimError, ShapeError
@@ -30,6 +31,28 @@ def ns3(E, p, k):
 
 
 NS_VARIANTS = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [2, 0, 0], [0, 2, 0], [0, 0, 2]]
+
+
+def transcendental(E, p, k):
+    """Every smooth function of gsvk.ops, on arguments inside their domains."""
+    return [ops.exp(0.5 * E[0][0]) * ops.sin(E[1][1]) + ops.cos(E[2][0] * k.a) - p[0],
+            ops.log(E[0][1] * E[0][1] + 0.5) + ops.sqrt(E[1][0] ** 2 + 1.0)
+            - ops.tanh(E[2][1]) - p[1],
+            ops.atan2(E[0][0], E[0][1] + 3.0) + ops.pow(E[1][1] ** 2 + 0.5, 0.7 + 0.1 * E[0][0])
+            + ops.rsqrt(E[2][0] ** 2 + 2.0) + E[0][0] / (E[1][0] ** 2 + 1.5)
+            + ops.log1p(0.1 * E[2][1]) + ops.expm1(0.2 * E[0][1]) + 2.0 / (E[2][0] ** 2 + 1.0)
+            + (E[1][1] ** 2 + 1.0) ** 0.5 - p[2]]
+
+
+def piecewise(E, p, k):
+    """Selects and kinks. The Huber residual's other branch is a square root
+    of a negative wherever |r| < d / 2: NaN there, and dropped."""
+    r = E[0][0] - p[0]
+    a = abs(r)
+    return [ops.where(a <= k.d, r, ops.sign(r) * ops.sqrt(2 * k.d * a - k.d ** 2)),
+            ops.min(E[0][1], E[1][0]) * ops.max(E[1][1], -0.2) + ops.wrap(E[0][0] - p[1], 1.5)
+            + ops.where((E[0][1] > 0.1) | ~(E[1][0] >= 0.0), E[1][1] ** 2, -E[0][0]),
+            round(2 * E[0][0]) * 0.5 + 0.1 * E[1][0]]
 
 
 def make_term(dev, rng, extents, orders, C, n, variants, program, P=0, consts=None,
@@ -100,6 +123,14 @@ CASES = {
     # a table row with entries equal mod the extent (0 and 3, extent 3).
     '1d_wrap': dict(extents=(3,), orders=(4,), C=2, n=200, variants=[[0]],
                     program=lambda E, p, k: [E[0][c] - p[c] for c in range(2)], P=2),
+    # sin, cos and log are the GPU's: absolute error ~4e-7 on [-pi, pi] and
+    # ~2e-6 for log near 1 (TUNING §9.6), so 6e-6 here where exact
+    # arithmetic stays under 1e-6.
+    '2d_transcendental': dict(extents=(9, 8), orders=(4, 4), C=2, n=1200,
+                              variants=[[0, 0], [1, 0], [0, 1]], P=3, consts={'a': 0.8},
+                              program=transcendental, tol=2e-5),
+    '2d_piecewise': dict(extents=(10, 7), orders=(3, 4), C=2, n=1500, variants=[[0, 0], [1, 0]],
+                         P=2, consts={'d': 0.3}, program=piecewise),
     '2d_dup_table': dict(extents=(3, 7), orders=(3, 3), C=1, n=500, variants=[[0, 0], [1, 0]],
                          program=lambda E, p, k: [E[0][0] * E[1][0] - p[0]], P=1,
                          tables=[np.array([[0, 1, 3], [2, 2, 1]], np.int32),
@@ -152,6 +183,43 @@ class Tracer(unittest.TestCase):
         self.check_derivatives(lambda E, p, k: [sum((p[j] * E[j][c] for j in range(4)), 0.0)
                                                 - p[4 + c] for c in range(3)], 4, 3, 7)
 
+    def test_derivatives_instruction_set(self):
+        self.check_derivatives(transcendental, 3, 2, 3, ['a'])
+        self.check_derivatives(lambda E, p, k: [ops.where((E[0][0] > p[0]) & (E[0][0] < 2.0),
+                                                          E[0][0] ** 3, ops.exp(E[0][0])),
+                                                ops.min(E[0][0], p[0]) * ops.max(p[0], E[0][0]),
+                                                abs(E[0][0]) * ops.sign(E[0][0] - 3.0)
+                                                + ops.wrap(E[0][0], 0.75 + p[0] ** 2)],
+                               1, 1, 1)
+
+    def test_where_drops_the_other_branch(self):
+        """The Huber residual at |r| < d / 2, where its other branch is
+        sqrt(negative): the residual is r and every derivative is finite."""
+        tr = Trace(piecewise, 2, 2, 2, ['d'])
+        E = np.zeros((3, tr.J))
+        E[:, tr.jet.index((0, 0))] = [0.05, 0.1, 2.0]
+        P = np.zeros((3, 2))
+        S = tr.host_saved(E, P, [0.3])
+        np.testing.assert_allclose(S[:2, 0], [0.05, 0.1])
+        self.assertTrue(np.isfinite(S).all())
+        for G in (tr.host_backward(S, P, [0.3]), tr.host_jacobian(S, P, [0.3]),
+                  tr.host_tangent(S, np.ones((3, tr.J)), P, [0.3])):
+            self.assertTrue(np.isfinite(G).all())
+
+    def test_ops_on_host_values(self):
+        """gsvk.ops on numbers and arrays: the shaders' semantics with numpy."""
+        nan = np.nan
+        np.testing.assert_array_equal(ops.min([1.0, nan, 2.0], [nan, 1.0, 3.0]), [nan, nan, 2.0])
+        np.testing.assert_array_equal(ops.max([1.0, nan, 2.0], [nan, 1.0, 3.0]), [nan, nan, 3.0])
+        np.testing.assert_array_equal(ops.sign([-2.0, 0.0, nan, 3.0]), [-1.0, 0.0, nan, 1.0])
+        np.testing.assert_array_equal(ops.round([0.5, 1.5, 2.5, -0.5]), [0.0, 2.0, 2.0, -0.0])
+        w = ops.wrap(np.linspace(-7, 7, 101), 2.0)
+        self.assertTrue((np.abs(w) <= 1.0).all())
+        self.assertEqual(ops.where(True, 1.0, 2.0), 1.0)
+        np.testing.assert_array_equal(ops.where(np.array([True, False]), 1.0, 2.0), [1.0, 2.0])
+        self.assertAlmostEqual(float(ops.log1p(1e-10)), 1e-10)
+        self.assertAlmostEqual(float(ops.atan2(1.0, 0.0)), np.pi / 2)
+
     def test_minimal_saved_state(self):
         lin = Trace(lambda E, p, k: [p[0] * E[0][0] + 2 * E[1][1] - p[1]], 2, 2, 2)
         self.assertEqual((lin.J, lin.n_saved), (2, 1))          # residual only
@@ -168,9 +236,14 @@ class Tracer(unittest.TestCase):
         bad = {
             'branch': lambda E, p, k: [E[0][0] if E[0][0] else p[0]],
             'compare': lambda E, p, k: [E[0][0] < 1],
-            'divide': lambda E, p, k: [1 / E[0][0]],
-            'divide_traced': lambda E, p, k: [E[0][0] / E[0][0]],
-            'float_pow': lambda E, p, k: [E[0][0] ** 0.5],
+            'compare_branch': lambda E, p, k: [E[0][0] if E[0][0] < 1 else p[0]],
+            'builtin_min': lambda E, p, k: [min(E[0][0], p[0])],
+            'equality': lambda E, p, k: [ops.where(E[0][0] == p[0], 1.0, 0.0)],
+            'where_of_value': lambda E, p, k: [ops.where(E[0][0], 1.0, 0.0)],
+            'cond_and_value': lambda E, p, k: [ops.where((E[0][0] > 0) & p[0], 1.0, 0.0)],
+            'round_digits': lambda E, p, k: [round(E[0][0], 2)],
+            'divide_literal_zero': lambda E, p, k: [E[0][0] / 0],
+            'math_exp': lambda E, p, k: [__import__('math').exp(E[0][0])],
             'tpb_index': lambda E, p, k: [E[1][0]],
             'channel_index': lambda E, p, k: [E[0][1]],
             'channel_missing': lambda E, p, k: [E[0]],
@@ -210,7 +283,10 @@ class FitOracle(unittest.TestCase):
 
     def run_case(self, name, **kw):
         rng = np.random.default_rng(zlib.crc32(name.encode()))
-        term, primal, o = make_term(self.dev, rng, **{**CASES[name], **kw})
+        cfg = {**CASES[name], **kw}
+        tol = cfg.pop('tol', TOL)
+        loss_tol = 1e-6 if tol == TOL else tol           # exact arithmetic: double-float sum
+        term, primal, o = make_term(self.dev, rng, **cfg)
         v = rng.standard_normal(primal.shape).astype(np.float32)
         want = oracle(o, primal, v, diagonal=True)
         fit = gsvk.Fit(self.dev.tensor(primal), [term])
@@ -219,21 +295,44 @@ class FitOracle(unittest.TestCase):
         D = fit.scaling().numpy()
         h = fit.hvp(self.dev.tensor(v), self.dev.zeros(primal.shape), accumulate=False).numpy()
         dg = fit.diagonal(self.dev.zeros(primal.shape), accumulate=False).numpy()
-        self.assertLess(rel_err(r, want['residuals']), TOL)
-        self.assertLess(rel_err(g, want['gradient']), TOL)
-        self.assertLess(rel_err(D, want['scaling']), TOL)
-        self.assertLess(rel_err(h, want['hvp']), TOL)
-        self.assertLess(rel_err(dg, want['diagonal']), TOL)
+        self.assertLess(rel_err(r, want['residuals']), tol)
+        self.assertLess(rel_err(g, want['gradient']), tol)
+        self.assertLess(rel_err(D, want['scaling']), tol)
+        self.assertLess(rel_err(h, want['hvp']), tol)
+        self.assertLess(rel_err(dg, want['diagonal']), tol)
         self.assertTrue((dg >= 0).all())
         self.assertTrue((D >= 0).all())
         self.assertLess(abs(fit.loss() / (0.5 * np.nansum(np.square(want['residuals']))) - 1),
-                        1e-6)
+                        loss_tol)
         return fit, want
 
     def test_cases(self):
         for name in CASES:
             with self.subTest(name):
                 self.run_case(name)
+
+    def test_nan_semantics(self):
+        """min / max / sign / where with a NaN operand give the oracle's
+        result on the GPU: NaN propagates through min, max and sign, and a
+        comparison with NaN is false. The fit modules run IEEE-exact
+        (SignedZeroInfNanPreserve); without it NVIDIA folds the comparisons
+        into its min instruction, which drops the NaN."""
+        def prog(E, p, k):
+            x = E[0][0]
+            return [ops.min(x, p[0]), ops.min(p[0], x), ops.max(x, p[0]), ops.max(p[0], x),
+                    ops.sign(p[0]) + x, ops.where(p[0] > x, 1.0, 2.0) + x,
+                    ops.where(p[0] <= x, 1.0, 2.0) + x]
+        rng = np.random.default_rng(5)
+        term, primal, o = make_term(self.dev, rng, extents=(8,), orders=(3,), C=1, n=300,
+                                    variants=[[0]], program=prog, P=1)
+        pay = o[5].copy()
+        pay[::5, 0] = np.nan
+        term.payload.write(pay)
+        want = oracle(o[:5] + (pay,) + o[6:], primal)['residuals']
+        got = gsvk.Fit(self.dev.tensor(primal), [term]).residuals()[0]
+        np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+        ok = ~np.isnan(want)
+        np.testing.assert_allclose(got[ok], want[ok], rtol=1e-5, atol=1e-6)
 
     def test_accumulate_and_consts(self):
         rng = np.random.default_rng(7)
@@ -707,16 +806,74 @@ class FitAbi(unittest.TestCase):
         self.assertEqual(r['spec'], {i: f.upper() for f, i in A.FIT_LOSS_SPEC})
         self.assertEqual(r['local_size'], A.FIT_LOSS_WG)
 
-    def test_opcodes(self):
-        """The tracer's opcodes are kernel_fit_tape.glsl's, and fit in 6 bits."""
-        import re
-        from importlib.resources import files
-        from gsvk import _trace
-        text = (files('gsvk') / 'shaders' / 'kernel_fit_tape.glsl').read_text()
-        glsl = {m[1]: int(m[2]) for m in re.finditer(r'const int FIT_OP_(\w+) = (\d+);', text)}
-        host = {n[3:]: getattr(_trace, n) for n in dir(_trace) if n.startswith('OP_')}
-        self.assertEqual(glsl, host)
-        self.assertLess(max(host.values()), 64)
+    def test_nan_preserve_strip(self):
+        """The fit modules declare the IEEE-exact mode, and strip_nan_preserve
+        removes exactly its capability and execution-mode instructions."""
+        import struct
+        from gsvk._pipeline import _load_spv, strip_nan_preserve
+
+        def marks(spv):
+            w = struct.unpack(f'<{len(spv) // 4}I', spv)
+            i, found = 5, []
+            while i < len(w):
+                n, op = w[i] >> 16, w[i] & 0xFFFF
+                if (op == 17 and w[i + 1] == 4466) or (op == 16 and w[i + 2] == 4461):
+                    found.append(op)
+                i += n
+            return found
+        for name in ('kernel_fit_fwd', 'kernel_fit_adj', 'kernel_fit_adj_af_grp',
+                     'kernel_fit_adj_nosg'):
+            spv = _load_spv(name)
+            self.assertEqual(sorted(marks(spv)), [16, 17], name)
+            out = strip_nan_preserve(spv)
+            self.assertEqual(marks(out), [], name)
+            self.assertEqual(len(spv) - len(out), 24, name)        # 2 + 4 words
+
+    def test_spirv_emission(self):
+        """Every arithmetic opcode has its SPIR-V (gsvk/_spirv.py), and the
+        spliced modules validate (spirv-val, when on PATH or next to the
+        interpreter)."""
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from gsvk import _spirv, _trace
+        from gsvk._pipeline import _load_spv
+
+        def every_op(E, p, k):
+            a, b = E[0][0], E[1][0]
+            return [ops.exp(a) + ops.log(b * b + 1.0) + ops.sin(a) * ops.cos(b) + ops.tanh(a)
+                    + ops.log1p(b * b) + ops.expm1(a) + ops.pow(b * b + 0.5, a) + ops.atan2(a, b)
+                    + ops.min(a, b) + ops.max(a, b) + ops.sign(a) * abs(b) + round(a)
+                    + ops.wrap(a, 0.7) + ops.where(a > b, ops.sqrt(a * a + 1.0), 1.0 / (b * b + 1))
+                    + ops.rsqrt(a * a + 2.0) + a / (b * b + 1.0) - p[0] * k.w
+                    + ops.where(a <= b, a, b)]
+        tr = _trace.Trace(every_op, 2, 1, 1, ['w'])
+        used = set()
+        for name in ('forward', 'backward', 'tangent', 'hvp', 'scaling', 'jacobian'):
+            used |= {i[0] for i in tr.tape(name).instrs}
+        arith = {v for v in _trace._ARITH.values()}
+        self.assertEqual(arith - used, set())                      # every op is exercised
+        jet = [(0, 0), (1, 0)]
+        mods = {'fwd': _spirv.splice(_load_spv('kernel_fit_fwd'),
+                                     fwd=(tr.tape('forward').instrs, tr.tape('forward').literals))}
+        for name, kind in (('backward', 'linear'), ('scaling', 'abs'), ('jacobian', 'square')):
+            tp = tr.tape(name)
+            mods[name] = _spirv.splice(_load_spv('kernel_fit_adj_af_grp'),
+                                       adj=(tp.instrs, tp.literals),
+                                       tap=_trace.tap_phase(tp, kind, jet, 2))
+        val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
+        if not os.path.exists(val):
+            self.skipTest('spirv-val not found')
+        for name, spv in mods.items():
+            with tempfile.NamedTemporaryFile(suffix='.spv') as f:
+                f.write(spv)
+                f.flush()
+                r = subprocess.run([val, '--target-env', 'vulkan1.2',
+                                    '--uniform-buffer-standard-layout', f.name],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f'{name}: {r.stdout}{r.stderr}')
 
     def test_pack_fit_tables(self):
         """The decode below is the shader's fit_opvar / fit_vdeg / fit_nvar / fit_jop / fit_jch."""
