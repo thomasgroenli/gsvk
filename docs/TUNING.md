@@ -1869,6 +1869,32 @@ unrolled walk folds to the program's instructions:
 - **Build time:** 0.05–0.15 s a pipeline (tapes up to 173 instructions).
 - **llvmpipe** runs the fit suite in 76 s.
 
+**The per-tap phase folds as well.** The adjoint's combine step at each tap
+was three hard-coded modes: Σ G·w for the gradient and hvp, the same with
+|w| for the scaling, and the jacobian groups' (Σ J·w)² for the diagonal.
+They are now per-tap tape words (FIT.md §3). They were checked against the
+hard-coded kernel (RTX A6000, 595.91; nine terms: data and linear4 in 2D
+and 3D, Navier–Stokes in 3D at 16³, 24³ and 64³, a 3D data fit at 96³ and
+a 4D five-channel term), in one process with both builds:
+
+- **Compiled code:**
+  - registers, shared memory and local memory are identical in all 54
+    pipelines (forward, tangent, gradient, scaling, hvp, diagonal);
+  - 27 of 44 distinct binaries are byte-identical, and the rest are
+    register renames or 8–24 instructions shorter;
+  - no REDUX guard fault (§1.11) in either build.
+- **Adjoint-only time:** 0.975–1.03 of the hard-coded kernel. An A/A
+  control, two copies of the same package, spread to 1.038 on one term.
+- **Pipeline creation:** +0–4% on NVIDIA. On llvmpipe, within 20% either
+  way, all under 1.2 s for a term's six pipelines.
+
+At three words per jet entry (load G, multiply, accumulate), a large
+scaling tape came to 651 words, over the 512-word budget. The fix keeps
+the cost at one word per jet entry, as dense as the modes were:
+- per-tap operands address G and the tap's weights directly;
+- two fused ops, ACC and MAD;
+- the per-tap phase has its own 256-word range.
+
 ### 9.3 Knob choices
 
 - **Forward TILE_K = 1.** In the prototype, K = 2 cost +16% for the 2D
