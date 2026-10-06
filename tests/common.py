@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import traceback
 from pathlib import Path
 from unittest import mock
 
@@ -174,3 +175,28 @@ def knob_env(dev, env: dict[str, str]):
                 gsvk.release(dev)   # also saves a GS_VK_TUNED_CACHE_DIR blob
     finally:
         reset_knobs()           # even when the body raised: no knob leaks out
+
+
+@contextlib.contextmanager
+def transfer_lock_order(dev, violations: list):
+    """Record, in ``violations``, every Device transfer started under the
+    device lock. A transfer takes ``_xfer_lock`` before ``_lock`` and holds it
+    while it waits for the GPU outside ``_lock``; one started by a thread
+    already holding ``_lock`` deadlocks against another thread's transfer
+    (_kernel.py order_stats states the rule)."""
+    real = dev._xfer_lock
+
+    class Checked:
+        def __enter__(self):
+            if dev._lock._is_owned() and not real._is_owned():
+                violations.append(''.join(traceback.format_stack(limit=8)[:-1]))
+            return real.__enter__()
+
+        def __exit__(self, *exc):
+            return real.__exit__(*exc)
+
+    dev._xfer_lock = Checked()
+    try:
+        yield
+    finally:
+        dev._xfer_lock = real

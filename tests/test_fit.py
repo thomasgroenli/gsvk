@@ -15,7 +15,7 @@ from gsvk import ops
 from gsvk import reference as ref
 from gsvk._trace import Trace
 from gsvk.errors import InvalidError, NdimError, ShapeError
-from tests.common import device_under_test, rel_err, run_isolated
+from tests.common import device_under_test, rel_err, run_isolated, transfer_lock_order
 
 TOL = 5e-6
 
@@ -713,6 +713,34 @@ class FitOracle(unittest.TestCase):
             cur = fit.loss()
             self.assertLess(cur, prev)
             prev = cur
+
+
+class FitLockOrder(unittest.TestCase):
+    def test_no_transfer_under_device_lock(self):
+        """Every Fit call, from construction on: no Device transfer starts under
+        the device lock (tests/common.py transfer_lock_order). The term has
+        constants, a nonlinear program (hvp's y buffer) and tables that are
+        not the identity (the diagonal reads them back)."""
+        dev = device_under_test()
+        spec = dict(CASES['2d_nonlinear'], tables=[np.array([[0, 1, 2, 3]], np.int32),
+                                                   np.array([[0, 1, 2]], np.int32)])
+        term, primal, _ = make_term(dev, np.random.default_rng(3), **spec)
+        p, v, out = dev.tensor(primal), dev.tensor(primal), dev.zeros(primal.shape)
+        bad = []
+        with transfer_lock_order(dev, bad):
+            fit = gsvk.Fit(p, [term])
+            fit.set_consts(0, a=0.5)
+            fit.residuals()
+            fit.loss()
+            fit.scaling()
+            fit.step(0.5)
+            fit.gradient(out)
+            fit.hvp(v, out)
+            fit.diagonal(out)
+            term.tpbs[0][0].table.write(np.array([[1, 2, 3, 0]], np.int32))
+            fit.diagonal(out)                        # the tables are read back again
+            fit.loss()
+        self.assertEqual(bad, [], '\n'.join(bad))
 
 
 class FitValidation(unittest.TestCase):

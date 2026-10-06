@@ -338,10 +338,13 @@ class _Plan:
         self.n, self.M = n, tr.M
 
         # Buffers and descriptors. The binding slot's meta UBO holds the apply
-        # meta (binding 5); the fit meta is a second UBO (binding 8).
-        self.saved = dev.zeros((max(n, 1), tr.n_saved))
-        self.consts = dev.tensor(np.zeros(max(1, len(self.const_names)), np.float32))
-        self.payload = pay if pay is not None else dev.zeros((1,))
+        # meta (binding 5); the fit meta is a second UBO (binding 8). Made
+        # under the device lock without a transfer; Fit zeroes and fills them
+        # once it has let the lock go (fill()).
+        self.saved = dev.empty((max(n, 1), tr.n_saved))
+        self.consts = dev.empty((max(1, len(self.const_names)),))
+        self.own_payload = pay is None
+        self.payload = pay if pay is not None else dev.empty((1,))
         self.slot = fk.slot(APPLY_META_INTS, len(_FIT_BINDINGS), _FIT_BINDINGS, 5)
         self.slot.write_meta(meta)
         self.fmeta_buf, self.fmeta_mem, raw, _ = dev.create_host_visible(
@@ -357,6 +360,13 @@ class _Plan:
             + [t for t, _ in parts]
         self.set_consts(term.consts)
 
+    def fill(self) -> None:
+        """The buffers' first contents: transfers, so outside the device lock."""
+        self.saved.zero()
+        if self.own_payload:
+            self.payload.zero()
+        self.consts.write(self.consts_array())
+
     def hvp_ready(self, fit: 'Fit') -> None:
         """The tangent forward (v -> y = J v, the saved state as aux) and the
         hvp adjoint (y as aux), with y's buffer."""
@@ -364,29 +374,43 @@ class _Plan:
             return
         tr, (wg_f, tk_f, wg_a, tk_a, runs) = self.trace, self._hvp_args
         if self.jv is None:
-            self.jv = fit.dev.zeros((max(self.n, 1), tr.M))
+            # The tangent forward writes every row the hvp adjoint reads (zeros
+            # for NaN-skipped samples).
+            self.jv = fit.dev.empty((max(self.n, 1), tr.M))
             self.tensors.append(self.jv)
         if len(self.pipe_adj) == 2:
             self.pipe_adj += (self._pipeline('hvp', 'linear', wg_a, tk_a, runs, fit_naux=tr.M),)
         self.pipe_tan = self._pipeline('tangent', None, wg_f, tk_f, fit_nsave=tr.M,
                                        fit_naux=tr.n_saved)
 
-    def diag_ready(self, fit: 'Fit') -> None:
-        """The diagonal's pipeline for the tables as they are now: FIT_MERGE
-        marks the dims where two taps of a sample can address one
-        coefficient (the tables are read back when they change)."""
-        tables = [self.term.tpbs[0][d].table for d in self.perm]
+    def _tables(self) -> list:
+        return [self.term.tpbs[0][d].table for d in self.perm]
+
+    def merge_current(self) -> bool:
+        """Whether read_merge() saw the tables as they are now."""
+        return self._merge[0] == tuple((t.uid, t.version) for t in self._tables())
+
+    def read_merge(self) -> None:
+        """FIT_MERGE for the tables as they are now: the dims where two taps
+        of a sample can address one coefficient. Tables are read back when
+        they change: transfers, so outside the device lock (a freed table is
+        left to the call's liveness check)."""
+        tables = self._tables()
         key = tuple((t.uid, t.version) for t in tables)
-        if self._merge[0] != key:
-            mask = 0
-            for i, (t, ext) in enumerate(zip(tables, self._perm_extents)):
-                if t.identity:
-                    clash = t.shape[1] > ext
-                else:
-                    rows = np.mod(t.numpy().astype(np.int64), ext)
-                    clash = any(len(set(r)) < len(r) for r in rows)
-                mask |= int(clash) << i
-            self._merge = (key, mask)
+        if self._merge[0] == key or not all(t._finalizer.alive for t in tables):
+            return
+        mask = 0
+        for i, (t, ext) in enumerate(zip(tables, self._perm_extents)):
+            if t.identity:
+                clash = t.shape[1] > ext
+            else:
+                rows = np.mod(t.numpy().astype(np.int64), ext)
+                clash = any(len(set(r)) < len(r) for r in rows)
+            mask |= int(clash) << i
+        self._merge = (key, mask)
+
+    def diag_ready(self, fit: 'Fit') -> None:
+        """The diagonal's pipeline for read_merge()'s FIT_MERGE."""
         mask = self._merge[1]
         pipe = self._diag_pipes.get(mask)
         if pipe is None:
@@ -416,12 +440,17 @@ class _Plan:
         self.pipe_loss = fit.fk.loss.get(tuple(spec[f] for f in FIT_LOSS_SPEC_FIELDS))
 
     def set_consts(self, values: dict) -> None:
+        """The constants' values; consts_array() is what to write (outside the
+        device lock)."""
         missing = [n for n in self.const_names if n not in values]
         if missing:
             raise InvalidError(f'constants {missing} have no value')
         self.values = {n: float(values[n]) for n in self.const_names}
-        if self.const_names:
-            self.consts.write(np.array([self.values[n] for n in self.const_names], np.float32))
+
+    def consts_array(self) -> np.ndarray:
+        a = np.zeros(self.consts.shape, np.float32)
+        a[:len(self.const_names)] = [self.values[n] for n in self.const_names]
+        return a
 
     def refresh(self, k) -> None:
         """Bind the concat buffer at its current contents (a refill is queued
@@ -489,6 +518,13 @@ class Fit:
                 self._finalizer = weakref.finalize(self, _release, fk, dev, self._slots,
                                                    self._fmeta)
             self._epoch = dev.free_epoch
+        # No Device transfer under the device lock: a transfer takes the
+        # transfer lock first and holds it while it waits for the GPU outside
+        # the device lock, so one started under it can deadlock against
+        # another thread's (as _kernel.py order_stats). No other thread has
+        # this fit yet.
+        for p in self.plans:
+            p.fill()
 
     # ---- public ----------------------------------------------------------------------------
     @property
@@ -505,6 +541,8 @@ class Fit:
                                    f'{sorted(p.term.consts)}')
             p.term.consts.update({n: float(v) for n, v in values.items()})
             p.set_consts({**p.values, **values})
+            a = p.consts_array()
+        p.consts.write(a)                            # a transfer: outside the device lock
 
     def residuals(self) -> list[np.ndarray]:
         """Each term's residuals at the current primal, (n, n_residuals) float32
@@ -544,8 +582,8 @@ class Fit:
                 self._check_alive(out)
             else:
                 self._check_alive()
-                if self._loss_out is None:
-                    self._loss_out = self.dev.zeros((2,))
+                if self._loss_out is None:              # written in full by every loss
+                    self._loss_out = self.dev.empty((2,))
             dst = out if out is not None else self._loss_out
             if self._loss_parts is None:
                 part0 = 0
@@ -555,7 +593,8 @@ class Fit:
                 spec = dict(loss_mode=1, loss_n=0, loss_nsave=1, loss_m=1, loss_part0=0,
                             loss_nparts=part0)
                 self._loss_final = self.fk.loss.get(tuple(spec[f] for f in FIT_LOSS_SPEC_FIELDS))
-                self._loss_parts = self.dev.zeros((max(part0, 1), 2))
+                # Every partial is written before the final pass reads it.
+                self._loss_parts = self.dev.empty((max(part0, 1), 2))
             for p in self.plans:
                 p.refresh(self.k)
             stale = self._lin != self._lin_state()
@@ -597,8 +636,8 @@ class Fit:
         or the fit's own D, which step uses."""
         with self.dev._lock:
             if out is None:
-                if self._D is None:
-                    self._D = self.dev.zeros(self.primal.shape)
+                if self._D is None:                     # the recording fills it
+                    self._D = self.dev.empty(self.primal.shape)
                 out = self._D
             self._check_out(out, 'out')
             self._check_alive(out)
@@ -620,11 +659,18 @@ class Fit:
         omega = float(omega)
         if self._D is None:
             self.scaling()
+        if self._grad is None:
+            # Zero before the first step (the update re-zeroes it after each):
+            # a transfer, so made outside the device lock.
+            g = self.dev.zeros(self.primal.shape)
+            with self.dev._lock:
+                if self._grad is None:
+                    self._grad, g = g, None
+            if g is not None:
+                g.free()
         with self.dev._lock:
             self._check_alive()
             dev = self.dev
-            if self._grad is None:
-                self._grad = dev.zeros(self.primal.shape)
             if omega != self._omega:
                 if self._upd.signal_value > dev.completed:   # a queued step still reads it
                     dev.wait_value(self._upd.signal_value, 'fit.step: omega')
@@ -691,29 +737,34 @@ class Fit:
         on its row sums instead). J is the last forward's, as for ``hvp``;
         one adjoint pass, after the forwards only if the primal, a term's x
         or a basis has changed since."""
-        with self.dev._lock:
-            self._check_out(out, 'out')
-            self._check_alive(out)
+        while True:
             for p in self.plans:
-                p.diag_ready(self)
-                p.refresh(self.k)
-            relin = self._nonlinear and self._lin != self._lin_state()
+                p.read_merge()                       # table read-backs: outside the device lock
+            with self.dev._lock:
+                self._check_out(out, 'out')
+                self._check_alive(out)
+                if not all(p.merge_current() for p in self.plans):
+                    continue                         # a table changed since: read it again
+                for p in self.plans:
+                    p.diag_ready(self)
+                    p.refresh(self.k)
+                relin = self._nonlinear and self._lin != self._lin_state()
 
-            def rec(cmd):
-                if not accumulate:
-                    _vkCmdFillBuffer(cmd, out.buffer, 0, out.nbytes, 0)
-                    _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+                def rec(cmd):
+                    if not accumulate:
+                        _vkCmdFillBuffer(cmd, out.buffer, 0, out.nbytes, 0)
+                        _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+                    if relin:
+                        self._rec_forwards(cmd)
+                        _rw_barrier(cmd)
+                    self._rec_adjoints(cmd, out, 3)
+                masks = tuple(p._merge[1] for p in self.plans)
+                self._submit('diagonal+forward' if relin else 'diagonal',
+                             (out.uid, bool(accumulate), masks), rec)
                 if relin:
-                    self._rec_forwards(cmd)
-                    _rw_barrier(cmd)
-                self._rec_adjoints(cmd, out, 3)
-            masks = tuple(p._merge[1] for p in self.plans)
-            self._submit('diagonal+forward' if relin else 'diagonal',
-                         (out.uid, bool(accumulate), masks), rec)
-            if relin:
-                self._lin = self._lin_state()
-            out.version += 1
-        return out
+                    self._lin = self._lin_state()
+                out.version += 1
+                return out
 
     # ---- recording ---------------------------------------------------------------------
     def _rec_forwards(self, cmd, fill: Tensor | None = None, v: Tensor | None = None) -> None:

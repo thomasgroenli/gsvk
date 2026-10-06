@@ -12,7 +12,7 @@ import numpy as np
 import gsvk
 from gsvk import ops
 from gsvk.errors import InvalidError, ShapeError
-from tests.common import REPO, device_under_test, run_isolated
+from tests.common import REPO, device_under_test, run_isolated, transfer_lock_order
 
 
 def host(m: gsvk.Map, ins, kvals=()):
@@ -275,6 +275,19 @@ class MapKernel(unittest.TestCase):
         gsvk.Map(lambda a, k: ([], a), k='s', sum='s')([], [y], k=S, at={'s': 0})
         self.assertEqual(S.version, vs + 1)
         self.assertEqual(S.numpy()[0], 10.0)
+
+    def test_no_transfer_under_device_lock(self):
+        """Map's calls, from the device's first (kernel_map's partials are
+        zeroed there): no Device transfer starts under the device lock
+        (tests/common.py transfer_lock_order)."""
+        gsvk.release(self.dev)                   # the next call builds the map kernel again
+        x, y, S = self.dev.zeros((1000,)), self.dev.zeros((1000,)), self.S()
+        bad = []
+        with transfer_lock_order(self.dev, bad):
+            gsvk.Map(lambda a, k: ([a + 1.0], a), k='s', sum='s')([y], [x], k=S, at={'s': 0})
+            gsvk.Map(lambda a, b, k: [a * b])([x], [x, y])
+        self.assertEqual(bad, [], '\n'.join(bad))
+        self.assertEqual(S.numpy()[0], 0.0)
 
     def test_call_errors(self):
         dev = self.dev
