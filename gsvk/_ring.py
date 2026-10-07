@@ -68,6 +68,8 @@ _MB_C2C = _memory_barrier(_AC_SW, _AC_SR)              # dispatch -> dispatch
 _MB_C2TC = _memory_barrier(_AC_SW, _AC_TW | _AC_SR)    # dispatch -> fill / dispatch
 _MB_TC2T = _memory_barrier(_AC_SW | _AC_TW, int(vk.VK_ACCESS_TRANSFER_READ_BIT))  # -> copy
 _MB_TC2H = _memory_barrier(_AC_SW | _AC_TW, int(vk.VK_ACCESS_HOST_READ_BIT))  # -> host read (UMA)
+_AC_TR = int(vk.VK_ACCESS_TRANSFER_READ_BIT)
+_MB_FULL = _memory_barrier(_AC_SW | _AC_TW, _AC_SR | _AC_SW | _AC_TR | _AC_TW)  # op -> op (capture)
 _ONE_TIME = int(vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
 _SIMULTANEOUS = int(vk.VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
 _BEGIN = {f: _begin_info(f) for f in (0, _ONE_TIME, _SIMULTANEOUS)}
@@ -100,12 +102,29 @@ class _Scratch:
         self.mem = vk.VkDeviceMemory()
         self.capacity = 0
         self.generation = 0
+        self.pins = 0           # live captures that recorded this scratch (gsvk/capture.py)
+        self.parked: list = []  # buffers outgrown while pinned: kept until unpinned
+
+    def pin(self) -> None:
+        self.pins += 1
+
+    def unpin(self) -> None:
+        """A capture that recorded this scratch is gone. Called from
+        finalizers: no waiting (retire_buffer queues behind every submission)."""
+        self.pins -= 1
+        if not self.pins and self.parked and not self.dev.closed:
+            for buf, mem in self.parked:
+                self.dev.retire_buffer(buf, mem)
+            self.parked.clear()
 
     def ensure(self, need: int) -> None:
         if need == 0 or need <= self.capacity:
             return
         if self.capacity:
-            self.dev.retire_buffer(self.buf, self.mem)
+            if self.pins:   # a capture replays commands that bind it
+                self.parked.append((self.buf, self.mem))
+            else:
+                self.dev.retire_buffer(self.buf, self.mem)
         cap = _align_up(need, self.GRANULE)
         self.buf, self.mem = self.dev.create_device_local(
             cap, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
@@ -115,28 +134,20 @@ class _Scratch:
     def destroy(self) -> None:
         if self.capacity:
             self.dev.destroy_buffer(self.buf, self.mem)
+        for buf, mem in self.parked:
+            self.dev.destroy_buffer(buf, mem)
+        self.parked.clear()
         self.buf, self.mem, self.capacity = vk.VkBuffer(), vk.VkDeviceMemory(), 0
 
 
-class RingSlot:
-    """One cached recording and everything it owns. §1.6."""
+class _Writes:
+    """A recording's descriptor writes (push descriptors, or the
+    non-push-descriptor apply path's set) and its meta UBO binding."""
+    captured = False                            # a capture slot (gsvk/capture.py)
 
-    def __init__(self, dev: Device, pool, meta_ints: int, n_writes: int, index: int = 0):
-        self.dev = dev
-        self.index = index                      # timestamp queries 2*index, 2*index+1
-        self.key = None                         # identity of the recording; None = empty
-        self.last_use = 0                       # LRU tick
-        self.simultaneous = False               # recorded with SIMULTANEOUS_USE
-        self.cmd = dev.allocate_command_buffer(pool)
-        self.cmd_handle = self.cmd.value   # raw handle for Device.enqueue
+    def _init_writes(self, n_writes: int) -> None:
         self.ds = vk.VkDescriptorSet()          # non-push-descriptor apply path only
-        self.signal_value = 0                   # 0 = never submitted
-        self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
-        self.meta_ubo, self.meta_mem, raw, _ = dev.create_host_visible(
-            4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
-        self.meta_view = raw[:4 * meta_ints].view(np.int32)
-        self.meta_bytes = 4 * meta_ints
-
+        self.meta_binding = None
         # Descriptor arrays reused across recordings.
         self.dbi = (vk.VkDescriptorBufferInfo * n_writes)()
         self.writes = (vk.VkWriteDescriptorSet * n_writes)()
@@ -153,7 +164,6 @@ class RingSlot:
         # the meta binding are fixed by preset().
         self.dbi_items = [self.dbi[i] for i in range(n_writes)]
 
-
     def preset(self, types, meta_binding: int) -> None:
         """Fix each binding's descriptor type and dstSet, and point the meta
         binding at this slot's UBO (call after the descriptor set exists)."""
@@ -163,11 +173,42 @@ class RingSlot:
             self.dbi_items[i].offset = 0
             self.dbi_items[i].range = _WHOLE
         m = self.dbi_items[meta_binding]
-        m.buffer, m.range = self.meta_ubo, self.meta_bytes
+        m.buffer, m.offset, m.range = self.meta_ubo, self.meta_offset, self.meta_bytes
+        self.meta_binding = meta_binding
 
     def write_meta(self, meta: np.ndarray) -> None:
         # HOST_COHERENT: the submission is the host-write → device-read sync point.
         self.meta_view[:len(meta)] = meta
+
+
+class RingSlot(_Writes):
+    """One cached recording and everything it owns. §1.6."""
+
+    def __init__(self, dev: Device, pool, meta_ints: int, n_writes: int, index: int = 0):
+        self.dev = dev
+        self.index = index                      # timestamp queries 2*index, 2*index+1
+        self.key = None                         # identity of the recording; None = empty
+        self.last_use = 0                       # LRU tick
+        self.simultaneous = False               # recorded with SIMULTANEOUS_USE
+        self.cmd = dev.allocate_command_buffer(pool)
+        self.cmd_handle = self.cmd.value   # raw handle for Device.enqueue
+        self.signal_value = 0                   # 0 = never submitted
+        self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
+        self.meta_ubo, self.meta_mem, raw, _ = dev.create_host_visible(
+            4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        self.meta_view = raw[:4 * meta_ints].view(np.int32)
+        self.meta_bytes = 4 * meta_ints
+        self.meta_offset = 0
+        self._init_writes(n_writes)
+
+    def begin(self, op: str) -> int:
+        """Start (re)recording this slot's command buffer; returns its flags."""
+        flags = _record_flags()
+        _begin(self.cmd, op, flags)
+        return flags
+
+    def end(self, op: str, host: bool = False) -> None:
+        _end(self.cmd, op, host)
 
     def submit(self, op: str, wait: bool) -> int:
         """Queue this slot's cmd buffer on the device (Device.enqueue) and

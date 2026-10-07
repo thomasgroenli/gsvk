@@ -10,6 +10,7 @@ import itertools
 import logging
 import math
 import sys
+import weakref
 
 import numpy as np
 import volkano as vk
@@ -83,7 +84,7 @@ from ._ring import (
 )
 from ._vk import check, device_command, handle_value, void_ptr
 from .basis import bucket_count
-from .device import _READBACK_FLAGS, Device, Tensor
+from .device import _READBACK_FLAGS, Device, Tensor, _bump
 from .errors import InvalidError, UnsupportedError
 from .order import window_starts
 
@@ -122,7 +123,7 @@ class _Concat:
     orders the refill after every earlier reader.
     """
     __slots__ = ('id', 'buf', 'mem', 'cmd', 'cmd_handle', 'versions', 'signal',
-                 'simultaneous')
+                 'simultaneous', 'pins')
 
 
 class _ApplyLayout:
@@ -343,6 +344,11 @@ class Kernel:
         self.fit = None
         #: gsvk.Map's pipelines and recordings, made on first use (_mapkernel.map_kernel_for).
         self.map = None
+        #: Live captures (gsvk/capture.py), told when the kernel goes, and the
+        #: command buffers of dropped ones with their last signal, for reuse.
+        self._captures = weakref.WeakSet()
+        self._capture_spares: list = []
+        self.released = False
         self._meta = np.zeros(APPLY_META_INTS, np.int32)
         self._region = vk.VkBufferCopy()
         self._emeta = np.zeros(ENCODE_META_INTS, np.int32)
@@ -389,9 +395,11 @@ class Kernel:
                                f'maxComputeWorkGroupCount[0]={self.max_group_x}')
         return groups
 
-    def _claim(self, ring, index: dict, key, op: str):
+    def _claim(self, ring, index: dict, key, op: str, uses=()):
         """The recording for ``key`` in ``ring`` (a key-indexed LRU); returns
-        ``(slot, hit)``.
+        ``(slot, hit)``. Inside a capture (gsvk/capture.py): a stand-in slot
+        with ring's layout that records into the capture (never a hit), and
+        ``uses``, the tensors the commands bind, join the capture's.
 
         Hit: the slot already holds key's recording and is resubmitted as-is.
         A hit writes no meta or descriptors, so a recording made with
@@ -402,8 +410,12 @@ class Kernel:
         re-recording (known completed value first, then one counter read;
         only if every slot is in flight does it wait for the LRU one).
         """
-        self._tick += 1
         dev = self.dev
+        cap = getattr(dev._tls, 'capture', None)
+        if cap is not None:
+            cap.uses(*uses)
+            return cap.slot_like(ring[0]), False
+        self._tick += 1
         slot = index.get(key)
         if slot is not None:
             if slot.signal_value > dev.completed and (
@@ -431,6 +443,16 @@ class Kernel:
         victim.last_use = self._tick
         return victim, False
 
+    def _capture_cmd(self):
+        """A command buffer for a new capture: a dropped capture's, once the
+        GPU is past its last run, or a new one."""
+        done = self.dev.completed
+        for i, (cmd, signal) in enumerate(self._capture_spares):
+            if signal <= done:
+                del self._capture_spares[i]
+                return cmd
+        return self.dev.allocate_command_buffer(self.cmd_pool)
+
     @staticmethod
     def _forget(slot: RingSlot, index: dict) -> None:
         """Drop ``slot``'s recording from the cache (before any slot mutation)."""
@@ -440,7 +462,10 @@ class Kernel:
 
     @staticmethod
     def _commit(slot: RingSlot, index: dict, key, flags: int) -> None:
-        """``slot`` now holds a complete recording for ``key``."""
+        """``slot`` now holds a complete recording for ``key`` (a capture's
+        stand-in is not cached)."""
+        if slot.captured:
+            return
         slot.key = key
         slot.simultaneous = flags == _SIMULTANEOUS
         index[key] = slot
@@ -473,6 +498,14 @@ class Kernel:
         else:
             self._concat.move_to_end(key)
         versions = tuple([t.version for t, _ in parts])
+        cap = getattr(self.dev._tls, 'capture', None)
+        if cap is not None:
+            cap.use_concat(c, self, key, parts, nbytes)
+            if c.versions != versions and any(t.uid in cap.written for t, _ in parts):
+                # The block wrote a source: the refill must follow that write.
+                cap.concat_fill(c, parts)
+                c.versions = versions
+                return c
         if c.versions != versions:
             dev = self.dev
             if c.signal > dev.completed and not c.simultaneous:
@@ -483,14 +516,20 @@ class Kernel:
 
     def _new_concat(self, key, parts, nbytes: int, op: str) -> _Concat:
         dev = self.dev
-        if len(self._concat) >= CONCAT_ENTRIES:
-            _, old = self._concat.popitem(last=False)
+        # Evict the least recently used entry no capture binds (pinned ones
+        # stay, past the cap if need be).
+        victim = next((k_ for k_, e in self._concat.items() if not e.pins), None) \
+            if len(self._concat) >= CONCAT_ENTRIES else None
+        if victim is not None:
+            old = self._concat.pop(victim)
             if old.signal > dev.completed:  # its fill cmd buffer is reused below
                 dev.wait_value(old.signal, f'{op}: concat evict')
             dev.retire_buffer(old.buf, old.mem)
             cmd = old.cmd
-        else:
+        elif self._concat_cmds:
             cmd = self._concat_cmds.pop()
+        else:
+            cmd = dev.allocate_command_buffer(self.cmd_pool)
         c = _Concat()
         c.id = next(self._concat_ids)
         c.buf, c.mem = dev.create_device_local(
@@ -505,7 +544,7 @@ class Kernel:
             region.dstOffset, region.size = off, t.nbytes
             _vkCmdCopyBuffer(cmd, t.buffer, c.buf, 1, rref)
         _end(cmd, f'{op}: concat', self.dev.uma)
-        c.versions, c.signal, c.simultaneous = None, 0, flags == _SIMULTANEOUS
+        c.versions, c.signal, c.simultaneous, c.pins = None, 0, flags == _SIMULTANEOUS, 0
         self._concat[key] = c
         return c
 
@@ -678,7 +717,8 @@ class Kernel:
         op = 'apply'
         dev = self.dev
         lay = prep.lay
-        do_ts = self.timestamps
+        cap = getattr(dev._tls, 'capture', None)
+        do_ts = self.timestamps and cap is None
         if prep.ndim > 1:
             srcs = [b.coefficients for b in tpb] + [b.table for b in tpb]
             lay.concat = self._concat_for(prep.concat_key, list(zip(srcs, prep.concat_offsets)),
@@ -688,7 +728,8 @@ class Kernel:
             key = (prep.rbase, do_ts)
         self.last_apply_variant = prep.variant
         index = self._apply_index
-        slot, hit = self._claim(self.apply_ring, index, key, op)
+        slot, hit = self._claim(self.apply_ring, index, key, op,
+                                (x_encoded, primal, dual, tpb[0].coefficients, tpb[0].table))
         adjoint = prep.adjoint
         out = primal if adjoint else dual
         # Forward overwrite is spec constant 12 (no fill); the adjoint scatters
@@ -697,10 +738,10 @@ class Kernel:
 
         # The profiled dispatch is this call's apply (it accumulates);
         # dispatching again would add the contribution twice.
-        if self.perf is not None and self.perf.maybe_profile(
+        if cap is None and self.perf is not None and self.perf.maybe_profile(
                 self, slot, tpb, x_encoded, primal, dual, adjoint, prep.meta, prep.pipe,
                 prep.groups, lay, fill):
-            out.version += 1
+            _bump(out)
             return
 
         if not hit:
@@ -709,8 +750,7 @@ class Kernel:
             if self.push_descriptor is None:
                 _vkUpdateDescriptorSets(dev.device, 7, slot.writes, 0, None)
             cmd = slot.cmd
-            flags = _record_flags()
-            _begin(cmd, op, flags)  # re-submittable on cache hits
+            flags = slot.begin(op)  # re-submittable on cache hits
             ts_lo = 2 * slot.index
             if do_ts:
                 _vkCmdResetQueryPool(cmd, self.query_pool, ts_lo, 2)
@@ -719,11 +759,11 @@ class Kernel:
                                     bool(prep.variant['queue']))
             if do_ts:
                 _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, self.query_pool, ts_lo + 1)
-            _end(cmd, op, self.dev.uma)
+            slot.end(op, self.dev.uma)
             self._commit(slot, index, key, flags)
 
         sync = not knobs.async_dispatch()
-        out.version += 1
+        _bump(out)
         slot.submit(op, wait=sync)
         if do_ts:  # read when the slot is reclaimed, or by wait_idle
             slot.ts_pending = (adjoint, prep.ndim, prep.n_samples)
@@ -786,12 +826,12 @@ class Kernel:
         em[0], em[1], em[3] = n_samples, B, stride
         return em
 
-    def _claim_enc(self, name: str, key, op: str):
-        return self._claim(self.enc_rings[name], self._enc_index[name], key, op)
+    def _claim_enc(self, name: str, key, op: str, uses=()):
+        return self._claim(self.enc_rings[name], self._enc_index[name], key, op, uses)
 
     def _finish(self, slot: RingSlot, name: str, key, flags: int, op: str) -> None:
         """End a new encode-family recording and cache it under ``key``."""
-        _end(slot.cmd, op, self.dev.uma)
+        slot.end(op, self.dev.uma)
         self._commit(slot, self._enc_index[name], key, flags)
 
     def encode(self, axes, x_world: Tensor, x_encoded: Tensor) -> None:
@@ -815,8 +855,9 @@ class Kernel:
             key = (x_world.uid, x_encoded.uid, concat.id)
         else:
             key = (x_world.uid, x_encoded.uid, axes[0].kv.uid)
-        slot, hit = self._claim_enc('encode', key, op)
-        x_encoded.version += 1
+        slot, hit = self._claim_enc('encode', key, op,
+                                    (x_world, x_encoded) + tuple(a.kv for a in axes))
+        _bump(x_encoded)
         if hit:
             slot.submit(op, wait=not knobs.async_dispatch())
             return
@@ -828,8 +869,7 @@ class Kernel:
         pipe = pslot.get((ndim,))
 
         cmd = slot.cmd
-        flags = _record_flags()
-        _begin(cmd, op, flags)
+        flags = slot.begin(op)
         if ndim > 1:
             kv, kv_range = concat.buf, kv_bytes
         else:
@@ -876,9 +916,13 @@ class Kernel:
 
         key = (x_encoded.uid, sample_indices.uid, bucket_offsets.uid,
                tuple([a.kv.uid for a in axes]), mode, partials.generation, slots.generation)
-        slot, hit = self._claim_enc('histogram', key, op)
-        sample_indices.version += 1
-        bucket_offsets.version += 1
+        slot, hit = self._claim_enc('histogram', key, op,
+                                    (x_encoded, sample_indices, bucket_offsets))
+        cap = getattr(self.dev._tls, 'capture', None)
+        if cap is not None:
+            cap.use_scratch(partials, slots)
+        _bump(sample_indices)
+        _bump(bucket_offsets)
         if hit:
             slot.submit(op, wait=not knobs.async_dispatch())
             return
@@ -887,8 +931,7 @@ class Kernel:
         slot.write_meta(em)
 
         cmd = slot.cmd
-        flags = _record_flags()
-        _begin(cmd, op, flags)
+        flags = slot.begin(op)
         xe, bo, si = x_encoded.buffer, bucket_offsets.buffer, sample_indices.buffer
         dummy = xe
 
@@ -1153,14 +1196,13 @@ class Kernel:
         groups = self._check_groups(-(-(n_samples * lanes) // LOCAL_SIZE_X), op)
 
         key = (inverse, src.uid, dst.uid, sample_indices.uid)
-        slot, hit = self._claim_enc('permute', key, op)
-        dst.version += 1
+        slot, hit = self._claim_enc('permute', key, op, (src, dst, sample_indices))
+        _bump(dst)
         if not hit:
             slot.write_meta(self._encode_meta(n_samples, stride=lanes))
             pipe = pslot.get()
             cmd = slot.cmd
-            flags = _record_flags()
-            _begin(cmd, op, flags)
+            flags = slot.begin(op)
             _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
             self._push5(cmd, slot, pslot.pll, src.buffer, sample_indices.buffer, dst.buffer,
                         src.buffer)
@@ -1193,6 +1235,10 @@ class Kernel:
         d = self.dev.device
         self.dev.flush('release')
         vk.vkDeviceWaitIdle(d)
+        self.released = True
+        for cap in list(self._captures):    # their command buffers go with the pool
+            cap._kernel_released()
+        self._capture_spares.clear()
         for ring in (self.apply_ring, *self.enc_rings.values()):
             for s in ring:
                 s.destroy()

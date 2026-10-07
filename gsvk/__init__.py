@@ -21,6 +21,7 @@ from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, Shap
 from .kernel import apply, encode, flush, histogram, permute, release, wait_idle
 from .fit import Fit, Term
 from .map import Map
+from .capture import Capture
 from .order import OrderStats, order_stats
 from .sortplan import SortPlan, sort_plan
 from .validate import MAX_NDIM
@@ -28,7 +29,7 @@ from .validate import MAX_NDIM
 __version__ = '0.1.0'
 
 __all__ = [
-    'Axis', 'Basis1D', 'Device', 'ENCODED', 'Fit', 'Map', 'Tensor', 'Term',
+    'Axis', 'Basis1D', 'Capture', 'Device', 'ENCODED', 'Fit', 'Map', 'Tensor', 'Term',
     'apply', 'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
     'identity_table', 'KnotVector', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
     'shutdown', 'SortPlan',

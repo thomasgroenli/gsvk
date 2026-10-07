@@ -127,8 +127,8 @@ each tensor read or written once.
 - **Small calls are bound by the host,** at about 9–12 µs per call. Half of
   that is Python (validation, the recording lookup). The other half is the
   `vkQueueSubmit` that `Device.enqueue` issues when the GPU is idle.
-  Recording a solver's whole iteration once and replaying it (the planned
-  capture API) removes both.
+  Recording a solver's whole iteration once and replaying it
+  (`dev.capture()`, docs/CAPTURE.md) removes both.
 
 ## 5. Limits of this version
 

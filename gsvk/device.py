@@ -83,6 +83,23 @@ def _writable(t: 'Tensor', op: str) -> None:
         raise InvalidError(f'{op}: tensor is read-only (the shared identity table)')
 
 
+def _bump(t: 'Tensor') -> None:
+    """A gsvk operation wrote ``t``: bump its version, and log the write in
+    this thread's capture, if any, for each replay to repeat
+    (gsvk/capture.py)."""
+    t.version += 1
+    cap = getattr(t.device._tls, 'capture', None)
+    if cap is not None:
+        cap.wrote(t)
+
+
+def _no_capture(dev: 'Device', op: str) -> None:
+    if getattr(dev._tls, 'capture', None) is not None:
+        raise InvalidError(f'{op}: a host transfer inside a capture would run out of order '
+                           'with the captured calls (they run when the block exits); do it '
+                           'before or after the block')
+
+
 def _live(t: 'Tensor', op: str) -> None:
     """Refuse a freed tensor. The driver recycles VkBuffer handles, so a
     stale Tensor would otherwise hit whichever live tensor now owns its
@@ -781,6 +798,13 @@ class Device:
         if g and g[0][0] <= value:
             self._reap(value)
 
+    def capture(self) -> 'Capture':
+        """Record the gsvk calls this thread makes in a ``with`` block into
+        one command buffer, which runs when the block exits; ``replay()``
+        runs them again in one submission (gsvk/capture.py, docs/CAPTURE.md)."""
+        from .capture import Capture
+        return Capture(self)
+
     def wait_idle(self) -> None:
         """Block until every submission made before the call has retired
         (waiting outside the device lock, so other threads keep going)."""
@@ -985,6 +1009,7 @@ class Device:
             raise InvalidError(f'write: {a.dtype} array into a {tensor.dtype} tensor '
                                '(gsvk.pack_encoded makes an ENCODED array)')
         op = 'Tensor.write'
+        _no_capture(self, op)
         with self._xfer_lock:
             with self._lock:
                 _live(tensor, op)
@@ -1028,8 +1053,14 @@ class Device:
                     self.begin_outside()
                 self._xfer_wait(s, op)
 
-    def read(self, tensor: 'Tensor') -> np.ndarray:
+    def read(self, tensor: 'Tensor', _capture_ok: bool = False) -> np.ndarray:
+        """``_capture_ok``: gsvk's own read of contents a capture leaves alone
+        (a table the diagonal inspects), allowed inside a capture when the
+        capture has not written the tensor."""
         op = 'Tensor.numpy'
+        cap = getattr(self._tls, 'capture', None)
+        if cap is not None and not (_capture_ok and tensor.uid not in cap.written):
+            _no_capture(self, op)
         with self._xfer_lock:
             with self._lock:
                 _live(tensor, op)
@@ -1067,6 +1098,15 @@ class Device:
 
     def fill_zero(self, tensor: 'Tensor') -> None:
         op = 'Tensor.zero'
+        cap = getattr(self._tls, 'capture', None)
+        if cap is not None:                     # recorded into the capture
+            with self._lock:
+                _live(tensor, op)
+                _writable(tensor, op)
+                if tensor.nbytes:
+                    cap.fill(tensor)
+                    _bump(tensor)
+            return
         sync = not knobs.async_dispatch()
         with self._xfer_lock:
             with self._lock:
@@ -1090,6 +1130,16 @@ class Device:
         if src.nbytes != dst.nbytes:
             raise InvalidError(f'copy: {src.nbytes} bytes into {dst.nbytes}')
         op = 'Tensor.copy_'
+        cap = getattr(self._tls, 'capture', None)
+        if cap is not None:                     # recorded into the capture
+            with self._lock:
+                _live(src, f'{op} src')
+                _live(dst, f'{op} dst')
+                _writable(dst, op)
+                if src.nbytes:
+                    cap.copy(src, dst)
+                    _bump(dst)
+            return
         sync = not knobs.async_dispatch()
         with self._xfer_lock:
             with self._lock:

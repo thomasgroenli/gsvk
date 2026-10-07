@@ -158,6 +158,22 @@ dot = gsvk.Map(lambda a, b, k: ([], a * b), k=('out',), sum='out')
 dot([], [p, ap], k=S, at={'out': 3})                  # S[3] = sum p ap (double-float)
 ```
 
+### Capture and replay
+
+`dev.capture()` records a block of calls into one command buffer, run when
+the block exits; `replay()` issues them again in one submission. A replay
+acts as re-issuing the calls: it relinearises a fit whose inputs moved, and
+refreshes bases that changed (docs/CAPTURE.md):
+
+```python
+with dev.capture() as cg:                             # one CG solve
+    for _ in range(24):
+        fit.hvp(p, Ap, accumulate=False)
+        update([x, r, z], [x, r, p, Ap, d], k=S, at=slots)
+        ...
+cg.replay()                                           # the same calls, one submit
+```
+
 | C ABI (`gs_kernel_vtable`)         | gsvk                                                  |
 |------------------------------------|-------------------------------------------------------|
 | `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
@@ -258,6 +274,7 @@ gsvk/map.py        Map: traced programs over aligned tensors, with reductions (d
 gsvk/_mapkernel.py map pipelines, partials and recordings per device
 gsvk/_spirv.py     programs written into the fit and map modules as straight-line SPIR-V
 gsvk/ops.py        the program language's functions
+gsvk/capture.py    Capture: calls recorded into one command buffer and replayed (docs/CAPTURE.md)
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
 gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
@@ -272,6 +289,7 @@ bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode,
 bench/bench_host.py        per-call host cost with the GPU stubbed out
 bench/bench_fit.py         gsvk.Fit against N separate applies (TUNING §9.1)
 bench/bench_map.py         gsvk.Map against vkCmdCopyBuffer (docs/MAP.md §4)
+bench/bench_capture.py     a CG solve issued call by call against replayed (docs/CAPTURE.md §4)
 tests/                     unittest suite; GSVK_TEST_DEVICE picks the device
 ```
 

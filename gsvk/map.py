@@ -48,9 +48,9 @@ from . import knobs
 from ._abi import _MAP_BINDINGS, MAP_MAX_K, MAP_MAX_T, MAP_META_INTS, MAP_RED_GROUPS, MAP_WG
 from ._kernel import kernel_for
 from ._mapkernel import map_kernel_for
-from ._ring import _COMPUTE, _begin, _end, _record_flags, _vkCmdBindPipeline, _vkCmdDispatch
+from ._ring import _COMPUTE, _vkCmdBindPipeline, _vkCmdDispatch
 from ._trace import Graph, Sym, Tape
-from .device import Tensor, _writable
+from .device import Tensor, _bump, _writable
 from .errors import DeviceMismatchError, InvalidError, ShapeError
 
 __all__ = ['Map']
@@ -238,7 +238,8 @@ class Map:
             mk = map_kernel_for(kern)
             key = (self._uid, tuple(t.uid for t in tensors), slots_in, slots_out,
                    k.uid if k is not None else 0, kmap, red_slot)
-            slot_, hit = kern._claim(mk.ring, mk.index, key, op)
+            slot_, hit = kern._claim(mk.ring, mk.index, key, op,
+                                     tensors + ([k] if k is not None else []))
             if not hit:
                 pipe = mk.pipeline(self._uid, self.tape, slots_in, slots_out, self._red)
                 groups = max(1, -(-n // MAP_WG))
@@ -255,18 +256,17 @@ class Map:
                 items[MAP_MAX_T].buffer = k.buffer if k is not None else dummy
                 items[MAP_MAX_T + 1].buffer = dummy
                 cmd = slot_.cmd
-                flags = _record_flags()
-                _begin(cmd, op, flags)
+                flags = slot_.begin(op)
                 _vkCmdBindPipeline(cmd, _COMPUTE, pipe)
                 kern.push_descriptor(cmd, _COMPUTE, mk.layout.pll, 0, len(_MAP_BINDINGS),
                                      slot_.writes)
                 _vkCmdDispatch(cmd, groups, 1, 1)
-                _end(cmd, op, dev.uma)
+                slot_.end(op, dev.uma)
                 kern._commit(slot_, mk.index, key, flags)
             for t in outs:
-                t.version += 1
+                _bump(t)
             if self._red:
-                k.version += 1
+                _bump(k)
             slot_.submit(op, wait=not knobs.async_dispatch())
 
 

@@ -40,6 +40,7 @@ to 512 instructions per tape. Needs VK_KHR_push_descriptor.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import weakref
 
@@ -92,7 +93,7 @@ from ._ring import (
 )
 from . import _trace
 from ._trace import Trace
-from .device import Tensor
+from .device import Tensor, _bump, _no_capture
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
 from .validate import validate_tpb
@@ -404,7 +405,7 @@ class _Plan:
             if t.identity:
                 clash = t.shape[1] > ext
             else:
-                rows = np.mod(t.numpy().astype(np.int64), ext)
+                rows = np.mod(t.device.read(t, _capture_ok=True).astype(np.int64), ext)
                 clash = any(len(set(r)) < len(r) for r in rows)
             mask |= int(clash) << i
         self._merge = (key, mask)
@@ -551,6 +552,7 @@ class Fit:
         The saved state holds zeros for a masked sample, so the loss pass
         leaves it out without reading x; the NaN rows are set here, from x
         read back with the residuals."""
+        _no_capture(self.dev, 'fit.residuals')
         with self.dev._lock:
             self._check_alive()
             self._submit('residuals', None, lambda cmd: self._rec_forwards(cmd))
@@ -572,7 +574,9 @@ class Fit:
 
         Returns the loss as a float (reading back two floats). With ``out``,
         a (2,) float32 tensor, it writes (hi, lo), the loss being hi + lo,
-        and returns out without waiting."""
+        and returns out without waiting. Inside a capture, pass ``out``."""
+        if out is None:
+            _no_capture(self.dev, 'fit.loss() (pass out=, a (2,) tensor)')
         with self.dev._lock:
             if out is not None:
                 if not isinstance(out, Tensor) or out.device is not self.dev:
@@ -598,6 +602,7 @@ class Fit:
             for p in self.plans:
                 p.refresh(self.k)
             stale = self._lin != self._lin_state()
+            self._captured(not stale, dst)
 
             def rec(cmd):
                 if stale:
@@ -606,8 +611,8 @@ class Fit:
                 self._rec_loss(cmd, dst)
             self._submit('loss+forward' if stale else 'loss', (dst.uid,), rec)
             if stale:
-                self._lin = self._lin_state()
-            dst.version += 1
+                self._set_lin()
+            _bump(dst)
         if out is not None:
             return out
         hi, lo = dst.numpy().astype(np.float64)
@@ -618,6 +623,7 @@ class Fit:
         with self.dev._lock:
             self._check_out(out, 'out')
             self._check_alive(out)
+            self._captured(False, out)
             fill = None if accumulate else out
 
             def rec(cmd):
@@ -625,8 +631,8 @@ class Fit:
                 _rw_barrier(cmd)
                 self._rec_adjoints(cmd, out, 0)
             self._submit('gradient', (out.uid, bool(accumulate)), rec)
-            self._lin = self._lin_state()
-            out.version += 1
+            self._set_lin()
+            _bump(out)
         return out
 
     def scaling(self, out: Tensor | None = None) -> Tensor:
@@ -641,14 +647,15 @@ class Fit:
                 out = self._D
             self._check_out(out, 'out')
             self._check_alive(out)
+            self._captured(False, out)
 
             def rec(cmd):
                 self._rec_forwards(cmd, out)
                 _rw_barrier(cmd)
                 self._rec_adjoints(cmd, out, 1)
             self._submit('scaling', (out.uid,), rec)
-            self._lin = self._lin_state()
-            out.version += 1
+            self._set_lin()
+            _bump(out)
         return out
 
     def step(self, omega: float = 1.0) -> None:
@@ -657,42 +664,54 @@ class Fit:
         program omega in (0, 2) is stable; for a nonlinear one, refresh D with
         ``scaling()`` as the primal moves."""
         omega = float(omega)
-        if self._D is None:
-            self.scaling()
-        if self._grad is None:
-            # Zero before the first step (the update re-zeroes it after each):
-            # a transfer, so made outside the device lock.
-            g = self.dev.zeros(self.primal.shape)
-            with self.dev._lock:
+        if self._D is None or self._grad is None:
+            # Setup of the first step: a capture's replay would not redo it.
+            cap = getattr(self.dev._tls, 'capture', None)
+            with cap.first_only() if cap is not None else contextlib.nullcontext():
+                if self._D is None:
+                    self.scaling()
                 if self._grad is None:
-                    self._grad, g = g, None
-            if g is not None:
-                g.free()
+                    # Zero before the first step (the update re-zeroes it after
+                    # each): a transfer, so made outside the device lock.
+                    g = self.dev.zeros(self.primal.shape)
+                    with self.dev._lock:
+                        if self._grad is None:
+                            self._grad, g = g, None
+                    if g is not None:
+                        g.free()
         with self.dev._lock:
             self._check_alive()
             dev = self.dev
-            if omega != self._omega:
-                if self._upd.signal_value > dev.completed:   # a queued step still reads it
-                    dev.wait_value(self._upd.signal_value, 'fit.step: omega')
-                self._upd.meta_view[0] = int(np.prod(self.primal.shape))
-                self._upd.meta_view[1:2] = np.array([omega], np.float32).view(np.int32)
-                self._omega = omega
+            n = int(np.prod(self.primal.shape))
+            omega_bits = int(np.array([omega], np.float32).view(np.int32)[0])
+            cap = self._captured(False, self._grad, self._D)
+            if cap is not None:
+                # Its own (n, omega) in the capture: a later step may use another.
+                upd = cap.slot_like(self._upd)
+                upd.write_meta(np.array([n, omega_bits, 0, 0], np.int32))
+            else:
+                upd = self._upd
+                if omega != self._omega:
+                    if upd.signal_value > dev.completed:   # a queued step still reads it
+                        dev.wait_value(upd.signal_value, 'fit.step: omega')
+                    upd.meta_view[0] = n
+                    upd.meta_view[1] = omega_bits
+                    self._omega = omega
 
             def rec(cmd):
                 self._rec_forwards(cmd)
                 _rw_barrier(cmd)
                 self._rec_adjoints(cmd, self._grad, 0)
                 _rw_barrier(cmd)
-                items = self._upd.dbi_items
+                items = upd.dbi_items
                 for i, tt in enumerate((self.primal, self._grad, self._D)):
                     items[i].buffer, items[i].offset, items[i].range = tt.buffer, 0, _WHOLE
                 _vkCmdBindPipeline(cmd, _COMPUTE, self.fk.upd.get())
-                self.k.push_descriptor(cmd, _COMPUTE, self.fk.upd.pll, 0, 4, self._upd.writes)
-                n = int(np.prod(self.primal.shape))
+                self.k.push_descriptor(cmd, _COMPUTE, self.fk.upd.pll, 0, 4, upd.writes)
                 _vkCmdDispatch(cmd, -(-n // FIT_UPDATE_LOCAL_SIZE), 1, 1)
             self._submit('step', (self._grad.uid, self._D.uid), rec, slot=self._upd)
-            self._lin = self._lin_state()            # the forward's primal; stale below
-            self.primal.version += 1
+            self._set_lin()                          # the forward's primal; stale below
+            _bump(self.primal)
 
     def hvp(self, v: Tensor, out: Tensor, accumulate: bool = True) -> Tensor:
         """``out (+)= J^T J v``: the loss's Gauss-Newton matrix times v, J the
@@ -714,6 +733,7 @@ class Fit:
                 p.hvp_ready(self)
                 p.refresh(self.k)
             relin = self._nonlinear and self._lin != self._lin_state()
+            self._captured(self._nonlinear and not relin, v, out)
             fill = None if accumulate else out
 
             def rec(cmd):
@@ -726,8 +746,8 @@ class Fit:
             self._submit('hvp+forward' if relin else 'hvp', (v.uid, out.uid, bool(accumulate)),
                          rec)
             if relin:
-                self._lin = self._lin_state()
-            out.version += 1
+                self._set_lin()
+            _bump(out)
         return out
 
     def diagonal(self, out: Tensor, accumulate: bool = True) -> Tensor:
@@ -749,6 +769,10 @@ class Fit:
                     p.diag_ready(self)
                     p.refresh(self.k)
                 relin = self._nonlinear and self._lin != self._lin_state()
+                masks = tuple(p._merge[1] for p in self.plans)
+                cap = self._captured(self._nonlinear and not relin, out)
+                if cap is not None:
+                    cap.check(('merge', id(self)), *self._merge_check(masks))
 
                 def rec(cmd):
                     if not accumulate:
@@ -758,13 +782,30 @@ class Fit:
                         self._rec_forwards(cmd)
                         _rw_barrier(cmd)
                     self._rec_adjoints(cmd, out, 3)
-                masks = tuple(p._merge[1] for p in self.plans)
                 self._submit('diagonal+forward' if relin else 'diagonal',
                              (out.uid, bool(accumulate), masks), rec)
                 if relin:
-                    self._lin = self._lin_state()
-                out.version += 1
+                    self._set_lin()
+                _bump(out)
                 return out
+
+    def _merge_check(self, masks: tuple):
+        """A capture's replay check of the diagonal's FIT_MERGE: read the
+        tables back (outside the device lock) if they changed, then (under it)
+        the masks must be the recorded ones."""
+        def prepare():
+            for p in self.plans:
+                p.read_merge()
+
+        def verify() -> bool:
+            if not all(p.merge_current() for p in self.plans):
+                return False
+            if tuple(p._merge[1] for p in self.plans) != masks:
+                raise InvalidError('capture: a table changed which taps of a sample can share a '
+                                   'coefficient, so the diagonal would record another pipeline; '
+                                   'capture again')
+            return True
+        return prepare, verify
 
     # ---- recording ---------------------------------------------------------------------
     def _rec_forwards(self, cmd, fill: Tensor | None = None, v: Tensor | None = None) -> None:
@@ -824,6 +865,10 @@ class Fit:
         k = self.k
         for p in self.plans:
             p.refresh(k)
+        cap = getattr(self.dev._tls, 'capture', None)
+        if cap is not None:                          # into the capture (gsvk/capture.py)
+            cap.record(record)
+            return
         full_key = (key, tuple(p.concat_id for p in self.plans))
         s = slot if slot is not None else self._recs.get(name)
         if s is None:
@@ -838,9 +883,44 @@ class Fit:
             _end(s.cmd, f'fit.{name}', self.dev.uma)
             s.key, s.simultaneous = full_key, bool(flags)
         s.submit(f'fit.{name}', wait=not knobs.async_dispatch())
-        self._signal = max(self._signal, s.signal_value)
+        self._note_signal(s.signal_value)
+
+    def _note_signal(self, signal: int) -> None:
+        """A submission running this fit's commands signals ``signal``: its
+        slots are not reused before (the finalizer's _release)."""
+        self._signal = max(self._signal, signal)
         for sl, _ in self._slots:
-            sl.signal_value = max(sl.signal_value, s.signal_value)
+            sl.signal_value = max(sl.signal_value, signal)
+
+    # ---- capture (gsvk/capture.py) --------------------------------------------------------
+    def _set_lin(self) -> None:
+        """The forwards just recorded are the linearisation (a capture replays
+        the assignment)."""
+        self._lin = self._lin_state()
+        cap = getattr(self.dev._tls, 'capture', None)
+        if cap is not None:
+            cap.lin(self)
+
+    def _captured(self, assumes_current: bool, *tensors):
+        """Inside a capture: this call and the tensors it binds. With
+        ``assumes_current`` the call skipped the forwards, taking the saved
+        state as current."""
+        cap = getattr(self.dev._tls, 'capture', None)
+        if cap is not None:
+            cap.use_fit(self, assumes_current)
+            cap.uses(*tensors)
+        return cap
+
+    def _replay_relinearise(self) -> None:
+        """Before a capture's replay, under the device lock: its first call on
+        this fit skipped the forwards; if the inputs moved since, run them
+        first, as that call would have."""
+        for p in self.plans:
+            p.refresh(self.k)
+        if self._lin != self._lin_state():
+            self._check_alive()
+            self._submit('residuals', None, lambda cmd: self._rec_forwards(cmd))
+            self._lin = self._lin_state()
 
     def _lin_state(self) -> tuple:
         """The inputs of the forwards' saved state, as of now (plans refreshed)."""

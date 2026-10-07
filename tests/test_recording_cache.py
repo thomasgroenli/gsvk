@@ -1,7 +1,7 @@
 """Recording-cache and variant-cache behaviour, observed through existing
 kernel state (no production counters): a recording is one call to
-gsvk._kernel._begin from Kernel.apply; the variant count is
-len(kernel_for(dev).fwd_slot.variants)."""
+gsvk._ring._begin from RingSlot.begin (Kernel.apply's ring); the variant
+count is len(kernel_for(dev).fwd_slot.variants)."""
 
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ import numpy as np
 
 import gsvk
 import gsvk._kernel as K
+import gsvk._ring as R
 from tests.common import device_under_test, expected, random_problem, rel_err, upload_tpb
 
 
 def recordings(fn) -> int:
-    with mock.patch.object(K, '_begin', wraps=K._begin) as m:
+    with mock.patch.object(R, '_begin', wraps=R._begin) as m:
         fn()
     return m.call_count
 
