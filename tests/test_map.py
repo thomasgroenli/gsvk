@@ -107,17 +107,21 @@ class MapKernel(unittest.TestCase):
 
     def test_nan_semantics(self):
         """min / max / sign propagate NaN, comparisons with NaN are false,
-        elementwise as on the host (kernel_map runs IEEE-exact)."""
+        isnan is true for NaN only (not ±inf), elementwise as on the host
+        (kernel_map runs IEEE-exact)."""
         rng = np.random.default_rng(2)
         n = 1000
         x = rng.standard_normal(n).astype(np.float32)
         p = rng.standard_normal(n).astype(np.float32)
         p[::5] = np.nan
+        p[1::7], p[2::7] = np.inf, -np.inf
         m = gsvk.Map(lambda x, p, k: [ops.min(x, p), ops.min(p, x), ops.max(x, p),
                                       ops.max(p, x), ops.sign(p) + x,
                                       ops.where(p > x, 1.0, 2.0) + x,
-                                      ops.where(p <= x, 1.0, 2.0) + x])
-        outs = [self.dev.zeros((n,)) for _ in range(7)]
+                                      ops.where(p <= x, 1.0, 2.0) + x,
+                                      ops.where(ops.isnan(p), 1.0, 2.0) + x,
+                                      ops.where(~ops.isnan(p), x - p, 0.0)])
+        outs = [self.dev.zeros((n,)) for _ in range(9)]
         m(outs, [self.dev.tensor(x), self.dev.tensor(p)])
         want, _ = host(m, [x, p])
         for j, o in enumerate(outs):
