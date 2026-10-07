@@ -41,8 +41,17 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
 - **`Fit(primal, terms)`** traces every program and builds the pipelines.
   Calls record their passes once and resubmit them, like `apply`; they return
   once the work is queued.
-- **`residuals()`** returns each term's `(n, n_residuals)` array (NaN-skipped
-  rows read as zeros).
+- **`residuals()`** returns each term's `(n, n_residuals)` array.
+  - A masked sample (a NaN fraction in x) reads as NaN. It adds nothing to
+    the loss, the gradient or the products.
+  - Inside, the forward stores zeros for it, so the loss pass leaves it out
+    without reading x; `residuals()` sets the NaN rows from x on the host.
+  - A NaN residual at an unmasked sample (a NaN observation in the payload,
+    or the program outside its domain) is not a mask. It stays NaN in the
+    loss and in the gradient at the coefficients the sample addresses.
+    Masking only comes from x, so the fit cannot drop a sample by driving
+    its residual to NaN. Mask a missing observation by giving its x a NaN
+    fraction.
 - **`loss(out=None)`** is 1/2 Σ r² over every term at the current primal,
   reduced on the GPU (§4).
   - The forwards run only if their inputs (primal, positions, bases,

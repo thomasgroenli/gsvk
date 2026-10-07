@@ -151,7 +151,9 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
     shaped like primal. With ``v`` (primal's shape), also ``hvp``: J^T J v,
     the Gauss-Newton matrix times v. With ``diagonal``, also ``diagonal``:
     diag(J^T J), each sample's dr/dc_i summed over the taps that reach c_i
-    before the square. Rows with a NaN fraction are skipped (zeros).
+    before the square. A masked row (a NaN fraction) adds nothing: its
+    residuals are NaN, as :meth:`gsvk.Fit.residuals` reads them, and its
+    saved state zeros, as the forward writes it.
     """
     from ._trace import Trace
     x = _encoded(x_encoded)
@@ -210,7 +212,9 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
             np.add.at(D[:, c], prim, np.abs(w[j]) * Gh[:, e])
     saved = np.zeros((n, tr.n_saved))
     saved[rows] = S
-    out = dict(residuals=saved[:, :tr.M], saved=saved, gradient=grad.reshape(primal.shape),
+    residuals = np.full((n, tr.M), np.nan)
+    residuals[rows] = S[:, :tr.M]
+    out = dict(residuals=residuals, saved=saved, gradient=grad.reshape(primal.shape),
                scaling=D.reshape(primal.shape))
     if v is not None:
         Y = tr.host_tangent(S, jet(np.asarray(v, np.float64).reshape(-1, C)), Pm[rows], K)

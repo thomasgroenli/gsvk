@@ -17,6 +17,11 @@ Python numbers are compiled in, ``k.`` values are not. The loss is
 1/2 sum over terms, samples and residuals of r^2; weight a term by scaling
 its residuals.
 
+A sample with a NaN fraction in x is masked: it adds nothing to the loss,
+the gradient or the products, and :meth:`Fit.residuals` reads NaN for it.
+A NaN residual at an unmasked sample is not a mask: it stays NaN, in the
+loss and in the gradient at the coefficients the sample addresses.
+
 Per call, every term runs a forward pass (the jet of its tpbs, then the
 program, which stores each sample's minimal saved state) before any
 adjoint pass (the backward program on the saved state, scattered through
@@ -511,12 +516,21 @@ class Fit:
 
     def residuals(self) -> list[np.ndarray]:
         """Each term's residuals at the current primal, (n, n_residuals) float32
-        in its x order; NaN-skipped samples read as zeros."""
+        in its x order; a masked sample (a NaN fraction in x) reads as NaN.
+
+        The saved state holds zeros for a masked sample, so the loss pass
+        leaves it out without reading x; the NaN rows are set here, from x
+        read back with the residuals."""
         with self.dev._lock:
             self._check_alive()
             self._submit('residuals', None, lambda cmd: self._rec_forwards(cmd))
             self._lin = self._lin_state()
-        return [p.saved.numpy()[:p.n, :p.M] for p in self.plans]
+        out = []
+        for p in self.plans:
+            r = p.saved.numpy()[:p.n, :p.M]
+            r[np.isnan(p.term.x.numpy()['frac']).any(axis=1)] = np.nan
+            out.append(r)
+        return out
 
     def loss(self, out: Tensor | None = None):
         """1/2 the sum over every term, sample and residual of r^2, at the

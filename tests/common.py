@@ -131,6 +131,16 @@ def overwritten(want, dual, x):
 
 
 def rel_err(got, want) -> float:
+    """max |got - want| / max |want| over the entries where want is not NaN;
+    inf unless got is NaN exactly where want is."""
+    got, want = np.asarray(got), np.asarray(want)
+    nan = np.isnan(want)
+    if nan.any() or np.isnan(got).any():
+        if got.shape != want.shape or not np.array_equal(np.isnan(got), nan):
+            return math.inf
+        got, want = got[~nan], want[~nan]
+        if want.size == 0:
+            return 0.0
     scale = max(float(np.abs(want).max()), 1e-30)
     return float(np.abs(got - want).max()) / scale
 

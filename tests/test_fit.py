@@ -226,7 +226,8 @@ class FitOracle(unittest.TestCase):
         self.assertLess(rel_err(dg, want['diagonal']), TOL)
         self.assertTrue((dg >= 0).all())
         self.assertTrue((D >= 0).all())
-        self.assertLess(abs(fit.loss() / (0.5 * np.square(want['residuals']).sum()) - 1), 1e-6)
+        self.assertLess(abs(fit.loss() / (0.5 * np.nansum(np.square(want['residuals']))) - 1),
+                        1e-6)
         return fit, want
 
     def test_cases(self):
@@ -267,6 +268,34 @@ class FitOracle(unittest.TestCase):
         self.assertEqual([a.shape for a in r], [(900, 2), (0, 2), (2000, 2)])
         exact = 0.5 * sum(np.square(a.astype(np.float64)).sum() for a in r)
         self.assertLess(abs(fit.loss() / exact - 1), 1e-7)       # one rounding per square
+
+    def test_masked_and_nan_residuals(self):
+        """A masked sample (a NaN fraction) reads NaN in residuals() and adds
+        nothing to the loss or the gradient. A NaN residual at an unmasked
+        sample (here a NaN payload) is not a mask: the loss is NaN, and so is
+        the gradient at the coefficients that sample addresses, only there."""
+        dev, rng = self.dev, np.random.default_rng(41)
+        term, primal, o = make_term(dev, rng, **CASES['2d_tables_nan'])
+        masked = np.isnan(o[3]['frac']).any(axis=1)
+        self.assertTrue(masked.any())
+        fit = gsvk.Fit(dev.tensor(primal), [term])
+        r = fit.residuals()[0]
+        np.testing.assert_array_equal(np.isnan(r), np.repeat(masked[:, None], 3, 1))
+        exact = 0.5 * np.nansum(np.square(r.astype(np.float64)))
+        self.assertLess(abs(fit.loss() / exact - 1), 1e-7)
+
+        i = int(np.flatnonzero(~masked)[0])
+        pay = o[5].copy()
+        pay[i, 0] = np.nan                                  # only residual 0 reads p[0]
+        term.payload.write(pay)
+        want = oracle(o[:5] + (pay,) + o[6:], primal)
+        r = fit.residuals()[0]
+        self.assertTrue(np.isnan(r[i, 0]) and not np.isnan(r[i, 1:]).any())
+        self.assertLess(rel_err(r, want['residuals']), TOL)
+        self.assertTrue(np.isnan(fit.loss()))
+        g = fit.gradient(dev.zeros(primal.shape), accumulate=False).numpy()
+        self.assertTrue(0 < np.isnan(g).sum() < g.size)
+        self.assertLess(rel_err(g, want['gradient']), TOL)
 
     def test_sort_plan_term(self):
         """docs/FIT.md's recipe: a term on plan.x_sorted with its payload
