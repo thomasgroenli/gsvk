@@ -41,12 +41,14 @@ fraction has full float32 precision at any interval index (genspline's C
 ABI stores one float32 `interval + frac`, which keeps 24 − log2(interval)
 bits of the fraction). `gsvk.pack_encoded(x)` splits `interval + frac`
 coordinates, in float64 if you have them; `gsvk.unpack_encoded` joins them.
-A NaN fraction marks a sample for `apply` to skip; `encode` gives one to
-NaN world coordinates.
+A NaN fraction masks a sample: `apply` writes nothing for it, neither its
+dual row (forward) nor any primal coefficient (adjoint). `encode` gives one
+to NaN world coordinates.
 
 `apply` **accumulates** into its output, like every genspline kernel.
 Pass `accumulate=False` for a plain evaluation: the output is overwritten,
-and clearing it costs no separate submission.
+and clearing it costs no separate submission. A masked sample's dual row
+keeps what it held in either mode.
 
 Kernel calls return as soon as their work is queued. Reading a result
 (`numpy()`) waits for exactly the work queued before it, so no explicit

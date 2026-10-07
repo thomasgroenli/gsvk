@@ -8,8 +8,8 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
-                          tent_coefficients, upload_tpb)
+from tests.common import (device_under_test, expected, knob_env, overwritten, random_problem,
+                          rel_err, tent_coefficients, upload_tpb)
 
 
 TOL = 2e-5
@@ -398,6 +398,28 @@ class SortPlanTests(unittest.TestCase):
         axes = [gsvk.upload_axis(self.dev, kv) for kv in kvs]
         x_enc = ref.encode(kvs, xw)
         return coefs, strides, tables, primal, dual, axes, xw, x_enc
+
+    def test_masked_rows_kept(self):
+        """NaN world coordinates mask their samples: a forward through the
+        plan writes nothing to their dual rows, accumulate=False included."""
+        dev = self.dev
+        coefs, strides, tables, primal, dual, axes, xw, x_enc = self.problem([9, 7], 3000, 3)
+        xw[::17, 1] = np.nan
+        x_enc = ref.encode([np.asarray(a.kv.numpy()) for a in axes], xw)
+        tpb = upload_tpb(dev, coefs, strides, tables)
+        plan = gsvk.sort_plan(axes, dev.tensor(xw))
+        P = dev.tensor(primal)
+        want = expected(coefs, strides, tables, x_enc, primal, dual, False)
+        for accumulate in (True, False):
+            with self.subTest(accumulate=accumulate):
+                # Another dual first, so the plan's sorted scratch holds other rows.
+                plan.apply(tpb, P, dev.tensor(np.full_like(dual, 7.0)))
+                D = dev.tensor(dual)
+                plan.apply(tpb, P, D, accumulate=accumulate)
+                got = D.numpy()
+                np.testing.assert_array_equal(got[::17], dual[::17])
+                self.assertLess(rel_err(got, want + dual if accumulate
+                                        else overwritten(want, dual, x_enc)), 2e-5)
 
     def test_forward_and_adjoint(self):
         dev = self.dev

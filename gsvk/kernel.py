@@ -49,7 +49,9 @@ def apply(tpb, x_encoded: Tensor, primal: Tensor, dual: Tensor, adjoint: bool = 
 
     Accumulates into the output, like every genspline kernel;
     ``accumulate=False`` overwrites it instead (``dual = A(x) primal``),
-    with the clearing folded into the same submission.
+    with the clearing folded into the same submission. A sample with a NaN
+    fraction is masked: nothing is written for it, so in the forward its
+    dual row keeps what it held, in either mode.
     ``x_encoded`` rows are walked in the order given; see :func:`permute`
     for the sort-layout fast path. Returns once the work is submitted;
     reading an output (``Tensor.numpy``) waits for everything before it.

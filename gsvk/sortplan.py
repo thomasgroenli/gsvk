@@ -81,8 +81,9 @@ class SortPlan:
             permute(dual, s, si)                          # to sorted order
             apply(tpb, self.x_sorted, primal, s, adjoint=True, accumulate=accumulate)
             return
-        if accumulate:
-            permute(dual, s, si)                          # existing values, sorted
+        # The existing values, sorted: added to, or (accumulate=False) kept
+        # in the rows of masked samples, which apply leaves alone.
+        permute(dual, s, si)
         apply(tpb, self.x_sorted, primal, s, accumulate=accumulate)
         permute(s, dual, si, inverse=True)                # back to the caller's order
 

@@ -63,6 +63,13 @@ def expected(coefs, strides, tables, x, primal, dual, adjoint):
     return ref.apply(coefs, strides, tables, x, primal.copy(), np.zeros_like(dual), False)
 
 
+def overwritten(want, dual, x):
+    """A forward with accumulate=False into ``dual``: ``want`` (from zero),
+    except that a masked sample (a NaN fraction) keeps its dual row."""
+    masked = np.isnan(np.asarray(x)['frac']).any(axis=1)
+    return np.where(masked[:, None], dual, want)
+
+
 def rel_err(got, want) -> float:
     scale = max(float(np.abs(want).max()), 1e-30)
     return float(np.abs(got - want).max()) / scale

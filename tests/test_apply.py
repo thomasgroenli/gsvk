@@ -13,8 +13,8 @@ import volkano as vk
 
 import gsvk
 import gsvk._kernel
-from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
-                          tent_coefficients, upload_tpb)
+from tests.common import (device_under_test, expected, knob_env, overwritten, random_problem,
+                          rel_err, tent_coefficients, upload_tpb)
 
 TOL = 2e-5
 
@@ -79,12 +79,13 @@ class GoldenCases(unittest.TestCase):
         for _ in range(2):
             gsvk.apply([b], self.x, p, dual, adjoint=True, accumulate=False)
             np.testing.assert_allclose(p.numpy()[:, 0], [1, 1, 1, 1], rtol=1e-6)
-        # A NaN sample contributes nothing: its row is overwritten with 0.
+        # A NaN sample is masked: nothing is written for it, so its row keeps
+        # what it held.
         x = self.dev.tensor(gsvk.pack_encoded([[0.5], [np.nan], [2.5], [3.5]]))
         pp = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         d = self.dev.tensor(np.full((4, 1), 100, np.float32))
         gsvk.apply([b], x, pp, d, accumulate=False)
-        np.testing.assert_allclose(d.numpy()[:, 0], [15, 0, 35, 25], rtol=1e-6)
+        np.testing.assert_allclose(d.numpy()[:, 0], [15, 100, 35, 25], rtol=1e-6)
 
     def test_nan_skips_sample(self):
         b = gsvk.upload_basis(self.dev, tent_coefficients(4))
@@ -234,8 +235,8 @@ class Randomized(unittest.TestCase):
 
     def test_wide_forward_rows(self):
         """Forward at 16-40 channels (a staged, coalesced write-back on GPUs):
-        NaN rows keep their dual (accumulate) or become zero (overwrite), a
-        partial last chunk of rows, a channel tail."""
+        NaN rows keep their dual (accumulate and overwrite), a partial last
+        chunk of rows, a channel tail."""
         for ndim, n_channels in ((1, 16), (1, 40), (2, 17), (3, 33)):
             coefs, strides, tables, x, primal, dual = random_problem(
                 self.rng, [9, 7, 5][:ndim], 4, 2999, n_channels)
@@ -247,8 +248,7 @@ class Randomized(unittest.TestCase):
                     D = self.dev.tensor(dual)
                     gsvk.apply(tpb, X, P, D, accumulate=accumulate)
                     want = expected(coefs, strides, tables, x, primal, dual, False)
-                    if accumulate:
-                        want = want + dual
+                    want = want + dual if accumulate else overwritten(want, dual, x)
                     self.assertLess(rel_err(D.numpy(), want), TOL)
 
     def test_chunk_split(self):
@@ -264,7 +264,8 @@ class Randomized(unittest.TestCase):
                     D = self.dev.tensor(dual)
                     gsvk.apply(tpb, X, self.dev.tensor(primal), D, accumulate=accumulate)
                     want = expected(coefs, strides, tables, x, primal, dual, False)
-                    self.assertLess(rel_err(D.numpy(), want + dual if accumulate else want), TOL)
+                    self.assertLess(rel_err(D.numpy(), want + dual if accumulate
+                                            else overwritten(want, dual, x)), TOL)
                     P = self.dev.tensor(primal)
                     gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True, accumulate=accumulate)
                     want = expected(coefs, strides, tables, x, primal, dual, True)
@@ -318,6 +319,7 @@ class Randomized(unittest.TestCase):
                         gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True, accumulate=False)
                     else:
                         gsvk.apply(tpb, X, self.dev.tensor(primal), out, accumulate=False)
+                        want = overwritten(want, dual, x)
                     self.assertEqual(gsvk._kernel.kernel_for(self.dev).last_apply_variant['queue'], 1)
                     self.assertLess(rel_err(out.numpy(), want), TOL)
 
@@ -340,7 +342,8 @@ class Randomized(unittest.TestCase):
                     for accumulate in (True, False):
                         D = self.dev.tensor(dual)
                         gsvk.apply(tpb, X, P, D, accumulate=accumulate)
-                        self.assertLess(rel_err(D.numpy(), want + dual if accumulate else want), TOL)
+                        self.assertLess(rel_err(D.numpy(), want + dual if accumulate
+                                                else overwritten(want, dual, x)), TOL)
 
     def test_dim0_cache(self):
         """The dim-0 factor cache (spec constant 17) forced off and on, both

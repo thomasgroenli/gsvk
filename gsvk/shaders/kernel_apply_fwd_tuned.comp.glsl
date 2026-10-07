@@ -5,8 +5,9 @@
 #include "kernel_apply_common.glsl"
 
 /* OVERWRITE (forward only): accumulate=False. The accumulators start at
- * zero instead of loading dual, and every in-range row is written back,
- * NaN-skipped ones as zero, so the output needs no separate fill. */
+ * zero instead of loading dual, and every valid row is written back. A
+ * masked sample (a NaN fraction) writes nothing, in either mode: its row
+ * keeps what it held. */
 layout(constant_id = 12) const int OVERWRITE = 0;
 /* COALESCE_DUAL (forward, register-only channel tiers): write each chunk's
  * results back through a padded shared tile, so a warp stores whole rows
@@ -240,12 +241,12 @@ void main() {
         if (COAL_ST) {
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) STAGE(k, ci) = acc[k][ci];
-                STAGE(k, MAX_CACHED_CH) = (valid[k] || (OVERWRITE != 0 && in_range[k])) ? 1.0 : 0.0;
+                STAGE(k, MAX_CACHED_CH) = valid[k] ? 1.0 : 0.0;
             }
             stage_store(chunk_base, ch_base, MAX_CACHED_CH);
         } else
         [[unroll]] for (int k = 0; k < TILE_K; k++) {
-            if (!(valid[k] || (OVERWRITE != 0 && in_range[k]))) continue;
+            if (!valid[k]) continue;
             uint dual_base = sn_k[k] * uint(meta.n_channels) + uint(ch_base);
             if (MAX_REGISTER_CH > 0) {
                 [[unroll]] for (int q = 0; q < MAX_REGISTER_CH / 4; q++) {
@@ -386,12 +387,12 @@ void main() {
         if (COAL_ST) {
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) STAGE(k, ci) = acc[k][ci];
-                STAGE(k, MAX_CACHED_CH) = (valid[k] || (OVERWRITE != 0 && in_range[k])) ? 1.0 : 0.0;
+                STAGE(k, MAX_CACHED_CH) = valid[k] ? 1.0 : 0.0;
             }
             stage_store(chunk_base, ch_base, tail);
         } else
         [[unroll]] for (int k = 0; k < TILE_K; k++) {
-            if (!(valid[k] || (OVERWRITE != 0 && in_range[k]))) continue;
+            if (!valid[k]) continue;
             uint dual_base = sn_k[k] * uint(meta.n_channels);
             if (MAX_REGISTER_CH > 0) {
                 [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
