@@ -120,11 +120,18 @@ def program(E, p, k):          # returns a list of residuals; loss = 1/2 sum r^2
     derivatives.
   - A NaN or inf in the dropped branch does not leak into the gradient,
     hvp or diagonal, for example `sqrt` of a negative in a Huber
-    residual's other branch. The chain rule's products through
-    non-polynomial operations are 0 × anything = 0.
+    residual's other branch, or `x * log(x)` at x < 0. The chain rule's
+    products through non-polynomial operations, and through products
+    below a branch of `where`, `min` or `max`, are 0 × anything = 0.
 - **IEEE semantics:**
   - NaN propagates through `min`, `max` and `sign` as through arithmetic,
     and a comparison with NaN is false.
+  - Tracing simplifies a program only by identities that hold for every
+    input: `x * 1`, `x / 1`, `x + (-0)`, `x - 0`, `--x`. So `0 * x` and
+    `x - x` are computed (NaN or inf in x gives NaN, as numpy does), and
+    `0 + x` keeps IEEE's +0 for x = −0.
+  - The derivative tapes also take a derivative that is 0 for every input
+    as exactly 0, whatever it multiplies.
   - The fit modules run with the SignedZeroInfNanPreserve float-controls
     mode, so the compiler keeps this. Without it NVIDIA folds the
     comparisons into its min instruction, which drops the NaN.

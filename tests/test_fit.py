@@ -208,6 +208,47 @@ class Tracer(unittest.TestCase):
                   tr.host_tangent(S, np.ones((3, tr.J)), P, [0.3])):
             self.assertTrue(np.isfinite(G).all())
 
+    def test_where_drops_a_product(self):
+        """A product in the dropped branch of a where or min with a NaN or
+        inf factor (x log x at x < 0, x p at p = inf): every derivative is
+        finite, as for the non-polynomial rules."""
+        tr = Trace(lambda E, p, k: [ops.where(E[0][0] > 0.0, E[0][0] * ops.log(E[0][0]), 0.0),
+                                    ops.min(1.0, -E[0][0] * p[0]),
+                                    ops.where(p[1] > 0.0, E[0][0] * p[0], E[0][0])], 1, 1, 2)
+        E = np.array([[-1.0], [2.0]])
+        P = np.array([[np.inf, -1.0], [1.0, 1.0]])
+        S = tr.host_saved(E, P, [])
+        self.assertTrue(np.isfinite(S).all())
+        for G in (tr.host_backward(S, P, []), tr.host_jacobian(S, P, []),
+                  tr.host_tangent(S, np.ones((2, tr.J)), P, []),
+                  tr.host_hvp(S, np.ones((2, tr.M)), P, []),
+                  tr.host_scaling(S, P, [], np.ones((2, tr.J)))):
+            self.assertTrue(np.isfinite(G).all())
+
+    def test_exact_values(self):
+        """Program values fold only identities that hold for every input: 0 * x
+        and x - x are computed (NaN or inf in x gives NaN), +0 + x keeps
+        IEEE's sign of zero, and the literals 0.0 and -0.0 stay apart. The
+        traced program agrees with the same function on numpy values."""
+        progs = [lambda E, p, k: [p[0] - p[0] + E[0][0], 0.0 * p[0] + E[0][0],
+                                  p[0] * 0 + E[0][0]],
+                 lambda E, p, k: [1.0 / (0 + p[0] * E[0][0]), 1.0 / (p[0] - 0.0),
+                                  1.0 / (-0.0 - p[0])],
+                 lambda E, p, k: [ops.atan2(p[0] * 0.0, -E[0][0]),
+                                  ops.atan2(p[0] * -0.0, -E[0][0])]]
+        E = np.ones((5, 1))
+        P = np.array([[np.nan], [np.inf], [-np.inf], [2.0], [-0.0]])
+        for fn in progs:
+            tr = Trace(fn, 1, 1, 1)
+            got = tr.host_saved(E, P, [])[:, :tr.M]
+            with np.errstate(all='ignore'):
+                want = np.stack([np.broadcast_to(r, (5,))
+                                 for r in fn([[E[:, 0]]], [P[:, 0]], None)], 1)
+            np.testing.assert_array_equal(got, want)
+        g = Trace(lambda E, p, k: [E[0][0]], 1, 1, 0).g
+        self.assertNotEqual(g.lit(0.0), g.lit(-0.0))
+        self.assertEqual(g.lit(np.nan), g.lit(np.nan))
+
     def test_ops_on_host_values(self):
         """gsvk.ops on numbers and arrays: the shaders' semantics with numpy."""
         nan = np.nan
@@ -233,9 +274,15 @@ class Tracer(unittest.TestCase):
         self.assertEqual(Trace(ns3, 7, 4, 3, ['nu']).n_saved, 16)
 
     def test_folding(self):
+        """E[0][0] * 0 is computed, not folded (NaN for an infinite E[0][0]),
+        so E[0][0] stays in the jet; its derivative is exactly 0."""
         tr = Trace(lambda E, p, k: [E[0][0] * 0 + E[1][0] * 1 - p[0] + 0], 2, 1, 1)
-        self.assertEqual(tr.jet, [(1, 0)])                      # E[0][0] * 0 left the jet
-        self.assertEqual(tr.ops_used, [1])
+        self.assertEqual(tr.jet, [(0, 0), (1, 0)])
+        self.assertEqual(tr.ops_used, [0, 1])
+        P = np.zeros((2, 1))
+        S = tr.host_saved(np.array([[np.inf, 1.0], [2.0, 1.0]]), P, [])
+        np.testing.assert_array_equal(S[:, 0], [np.nan, 1.0])
+        np.testing.assert_array_equal(tr.host_backward(S, P, [])[1], [0.0, 1.0])
 
     def test_errors(self):
         bad = {
@@ -338,6 +385,30 @@ class FitOracle(unittest.TestCase):
         np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
         ok = ~np.isnan(want)
         np.testing.assert_allclose(got[ok], want[ok], rtol=1e-5, atol=1e-6)
+
+    def test_where_drops_a_product_gpu(self):
+        """On the GPU: a product in the dropped branch of a where or min with
+        an inf factor leaves the gradient, scaling, hvp and diagonal finite
+        and equal to the oracle's."""
+        prog = lambda E, p, k: [ops.where(p[1] > 0.0, E[0][0] * p[0], E[0][0]) - 0.5,
+                                ops.min(1.0, abs(E[0][0]) * p[0])]
+        rng = np.random.default_rng(8)
+        term, primal, o = make_term(self.dev, rng, extents=(8,), orders=(3,), C=1, n=300,
+                                    variants=[[0]], program=prog, P=2)
+        pay = o[5].copy()
+        pay[pay[:, 1] <= 0, 0] = np.inf
+        term.payload.write(pay)
+        v = rng.standard_normal(primal.shape).astype(np.float32)
+        want = oracle(o[:5] + (pay,) + o[6:], primal, v, diagonal=True)
+        fit = gsvk.Fit(self.dev.tensor(primal), [term])
+        z = lambda: self.dev.zeros(primal.shape)
+        got = {'gradient': fit.gradient(z(), accumulate=False).numpy(),
+               'scaling': fit.scaling().numpy(),
+               'hvp': fit.hvp(self.dev.tensor(v), z(), accumulate=False).numpy(),
+               'diagonal': fit.diagonal(z(), accumulate=False).numpy()}
+        for name, g in got.items():
+            self.assertTrue(np.isfinite(want[name]).all(), name)
+            self.assertLess(rel_err(g, want[name]), TOL, name)
 
     def test_isnan(self):
         """ops.isnan on the GPU is true for NaN only, not for ±inf; where()

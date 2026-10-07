@@ -124,13 +124,26 @@ def _f32(v: float) -> float:
     return float(np.float32(v))
 
 
+def _neg0(v) -> bool:
+    return v == 0.0 and np.signbit(v)
+
+
 class Graph:
     """Hash-consed expression graph: equal subexpressions are one node, and
-    literals fold as nodes are made."""
+    literals fold as nodes are made.
 
-    def __init__(self):
+    Values (a program, and the program values a derivative tape recomputes)
+    fold only identities that hold for every input, IEEE special values and
+    signed zeros included: x * 1, x * -1, x / 1, x + (-0), x - 0, (-0) - x,
+    min(x, x), max(x, x), --x. So 0 * x and x - x are computed: NaN or inf
+    in x gives NaN. Derivative arithmetic (``exact=False``, the derivative
+    tapes) also folds the chain rule's zeros: a derivative that is 0 for
+    every input stays 0 whatever it multiplies, and x - x is 0."""
+
+    def __init__(self, exact: bool = True):
         self.nodes: list[tuple] = []
         self.memo: dict[tuple, int] = {}
+        self.exact = exact
 
     def node(self, key: tuple) -> int:
         i = self.memo.get(key)
@@ -140,13 +153,22 @@ class Graph:
         return i
 
     def lit(self, v: float) -> int:
-        return self.node(('lit', _f32(v)))
+        """Literals are keyed by their bits: 0.0 and -0.0 compare equal, and
+        NaN unequal to itself."""
+        v = _f32(v)
+        key = ('lit', struct.pack('<f', v))
+        i = self.memo.get(key)
+        if i is None:
+            i = self.memo[key] = len(self.nodes)
+            self.nodes.append(('lit', v))
+        return i
 
     def litval(self, i: int):
         n = self.nodes[i]
         return n[1] if n[0] == 'lit' else None
 
-    def op(self, name: str, *args: int) -> int:
+    def op(self, name: str, *args: int, exact: bool | None = None) -> int:
+        exact = self.exact if exact is None else exact
         lits = [self.litval(i) for i in args]
         if all(v is not None for v in lits):
             with np.errstate(all='ignore'):
@@ -172,16 +194,16 @@ class Graph:
             if lb == 1.0: return a
         elif name in ('min', 'max'):
             if a == b: return a
-        elif name == 'add':
-            if la == 0.0: return b
-            if lb == 0.0: return a
+        elif name == 'add':                          # +0 + -0 is +0: -0 is the identity
+            if la == 0.0 and (not exact or _neg0(la)): return b
+            if lb == 0.0 and (not exact or _neg0(lb)): return a
             a, b = min(a, b), max(a, b)
-        elif name == 'sub':
-            if lb == 0.0: return a
-            if la == 0.0: return self.op('neg', b)
-            if a == b: return self.lit(0.0)
+        elif name == 'sub':                          # -0 - +0 is -0, +0 - +0 is +0
+            if lb == 0.0 and (not exact or not _neg0(lb)): return a
+            if la == 0.0 and (not exact or _neg0(la)): return self.op('neg', b)
+            if a == b and not exact: return self.lit(0.0)
         elif name == 'mul':
-            if la == 0.0 or lb == 0.0: return self.lit(0.0)
+            if (la == 0.0 or lb == 0.0) and not exact: return self.lit(0.0)
             if la == 1.0: return b
             if lb == 1.0: return a
             if la == -1.0: return self.op('neg', b)
@@ -417,10 +439,11 @@ class _K:
 # The products of the non-polynomial rules are MULZ (0 x anything = 0): where a
 # select drops a branch, that branch's adjoint is exactly 0, and its derivative
 # there may be NaN or inf (sqrt of a negative, log of 0), which a plain product
-# would carry into the gradient. Forward mode needs no MULZ: the select itself
-# drops the dropped branch's tangent.
+# would carry into the gradient. So are a mul's products below a branch of a
+# select, min or max (`gated`), where the other factor may be NaN or inf. Forward
+# mode needs no MULZ: the select itself drops the dropped branch's tangent.
 
-def _reverse_rule(t: Graph, n: tuple, g: int, val, i: int, dep) -> list:
+def _reverse_rule(t: Graph, n: tuple, g: int, val, i: int, dep, gated) -> list:
     op, args = n[0], n[1:]
     a = args[0]
     b = args[1] if len(args) > 1 else None
@@ -438,11 +461,12 @@ def _reverse_rule(t: Graph, n: tuple, g: int, val, i: int, dep) -> list:
     elif op == 'neg':
         put(a, t.op('neg', g))
     elif op == 'mul':
+        gm = lambda v: t.op('mulz' if gated[i] else 'mul', g, v)
         if a == b:
-            put(a, t.op('mul', t.lit(2.0), t.op('mul', g, val(a))))
+            put(a, t.op('mul', t.lit(2.0), gm(val(a))))
         else:
-            if dep[a]: put(a, t.op('mul', g, val(b)))
-            if dep[b]: put(b, t.op('mul', g, val(a)))
+            if dep[a]: put(a, gm(val(b)))
+            if dep[b]: put(b, gm(val(a)))
     elif op == 'div':
         if dep[a]: put(a, Z(t.op('rcp', val(b))))
         if dep[b]: put(b, t.op('neg', Z(t.op('div', y(), val(b)))))
@@ -603,6 +627,16 @@ class Trace:
             n = nodes[i]
             dep[i] = n[0] == 'E' or (n[0] in _ARITH and any(dep[a] for a in n[1:]))
         self.dep = dep
+        # Below a branch of a select, min or max: the adjoint is exactly 0 where
+        # the branch is not taken (consumers come after their operands).
+        gated = dict.fromkeys(self.live, False)
+        for i in reversed(self.live):
+            n = nodes[i]
+            if n[0] in _ARITH:
+                for k, a in enumerate(n[1:]):
+                    if gated[i] or n[0] in ('min', 'max') or (n[0] == 'sel' and k > 0):
+                        gated[a] = True
+        self.gated = gated
         self.jet = sorted(nodes[i][1:] for i in self.live if nodes[i][0] == 'E')
         if not self.jet:
             raise InvalidError('fit program: the residuals do not depend on any E[j][c]')
@@ -653,7 +687,7 @@ class Trace:
                 if pending:
                     stack.extend(pending)
                     continue
-                memo[j] = t.op(n[0], *[memo[a] for a in n[1:]])
+                memo[j] = t.op(n[0], *[memo[a] for a in n[1:]], exact=True)
             else:
                 memo[j] = leaf(j)
             stack.pop()
@@ -700,7 +734,7 @@ class Trace:
             n, g_ = nodes[i], adj[i]
             if n[0] not in _ARITH:
                 continue                                 # a leaf: E, p, k or a literal
-            for a, v in _reverse_rule(t, n, g_, val, i, dep):
+            for a, v in _reverse_rule(t, n, g_, val, i, dep, self.gated):
                 adj[a] = v if a not in adj else t.op('add', adj[a], v)
         return {self.jet_index[i]: v for i, v in adj.items() if i in self.jet_index}
 
@@ -708,7 +742,7 @@ class Trace:
         """saved -> G = J_R^T R per jet entry (dL/dE for L = 1/2 |R|^2). With
         seed 'lda' the residuals come from the aux buffer instead: G = J_R^T y
         for the tangent's y = J_R v, the Gauss-Newton product's second half."""
-        t, memo = Graph(), {}
+        t, memo = Graph(exact=False), {}
         leaf = self._saved_leaf(t)
         val = lambda i: self._copy(t, i, leaf, memo)
         seeds = {}
@@ -725,7 +759,7 @@ class Trace:
         tangent forward walks v, so its jet (lde) is v's; the linearisation
         point's jet entries come from the saved state in the aux buffer (lda).
         Every residual is written, a constant one as 0."""
-        t, memo = Graph(), {}
+        t, memo = Graph(exact=False), {}
         leaf = self._saved_leaf(t, 'lda')
         val = lambda i: self._copy(t, i, leaf, memo)
         nodes, dep, tan = self.g.nodes, self.dep, {}
@@ -746,7 +780,7 @@ class Trace:
         channel of e): per group its entries ('stj': J[nz], with e), then
         ('stq', channel). Per combo the diagonal kernel sums a group's
         J[nz] w_e and adds the square to the channel's coefficient."""
-        t, memo = Graph(), {}
+        t, memo = Graph(exact=False), {}
         leaf = self._saved_leaf(t)
         val = lambda i: self._copy(t, i, leaf, memo)
         outs, self.jac_entries = [], []
@@ -772,7 +806,7 @@ class Trace:
         J_me = dr_m/dE_e and X_e is the absolute row sum of entry e's weights.
         Scattered with |w|, this is the absolute row sum of the term's
         Gauss-Newton matrix: a D for which omega < 2 is stable."""
-        t, memo = Graph(), {}
+        t, memo = Graph(exact=False), {}
         leaf = self._saved_leaf(t)
         val = lambda i: self._copy(t, i, leaf, memo)
         rows = []
