@@ -102,10 +102,7 @@ def _all_alive(tpb, x_encoded, primal, dual) -> bool:
 
 def encode(axes, x_world: Tensor, x_encoded: Tensor) -> None:
     """World coordinates → (interval, frac) per sample and dim, as
-    :data:`gsvk.ENCODED` (caller order). An axis whose end knots are both
-    finite is periodic; one with an infinite end knot covers [kv_lo, kv_hi].
-    A coordinate with no position (NaN, ±inf on a periodic axis, outside a
-    non-periodic one) gets a NaN fraction, which apply skips."""
+    :data:`gsvk.ENCODED` (caller order)."""
     with _lock_of(x_world, 'x_world'):
         dev = validate_encode_inputs(axes, x_world, x_encoded)
         kernel_for(dev).encode(axes, x_world, x_encoded)

@@ -90,10 +90,8 @@ def _locate(base, w):
 
 def encode(kvs, x_world):
     """``gs_encode_host``: world coords → (interval, frac) per dim, as
-    :data:`gsvk.ENCODED`, the fraction in [0, 1]. An axis with finite end
-    knots is periodic; one with an infinite end knot covers [kv_lo, kv_hi].
-    A coordinate with no position (NaN, +-inf on a periodic axis, outside a
-    non-periodic one) gets a NaN fraction, which apply skips."""
+    :data:`gsvk.ENCODED`, the fraction in [0, 1]. NaN, and an infinite
+    coordinate on a periodic axis, get a NaN fraction (apply skips it)."""
     x = np.asarray(x_world, _f32)
     out = np.empty(x.shape, ENCODED)
     for d, kv in enumerate(kvs):
@@ -116,12 +114,10 @@ def encode(kvs, x_world):
             w[~((w >= lo) & (w < hi))] = lo           # within rounding of the seam
             n, f = _locate(base, w)
         else:
-            # Not periodic: [lo, hi], no wrap; outside has no position.
-            skip |= ~((xs >= lo) & (xs <= hi))
-            n, f = _locate(base, np.where(skip, lo, xs))
-            end = (xs == hi) & np.isfinite(hi)        # end of the last non-empty interval
-            n[end] = np.clip(np.searchsorted(base, hi, side='left') - 1, 0, len(base) - 2)
-            f[end] = 1
+            n, f = _locate(base, np.clip(xs, lo, np.nextafter(hi, lo)))
+            below, above = xs < lo, xs >= hi          # as KnotVector.encode
+            n[below], f[below] = len(base) - 2, 0
+            n[above], f[above] = 0, 0
         n[skip], f[skip] = 0, np.nan
         out['interval'][:, d], out['frac'][:, d] = n, f
     return out

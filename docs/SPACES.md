@@ -3,6 +3,14 @@
 **Status: design only (2026-09-29). Nothing here is implemented.** Undecided
 points are marked **Open** and collected in §9; §8 gives the build order.
 
+**Boundaries (decided 2026-10-07): the knot vector describes them, as in
+genspline.** Periodicity, clamping (padding) and saturation (±∞ ghosts) are
+`KnotVector` semantics, which gsvk's encode follows (`gs_encode_one`).
+Reflection needs a dense lookup table. §4.3's explicit encode modes are
+withdrawn. The parts that assumed them (§3.1's `boundary` field and its
+invariant 3, §4.4's modes, §8 step 1, §9 decision 1) are to be rewritten
+when this layer is built.
+
 This layer sits on top of gsvk's kernel surface (`Axis`, `Basis1D`, `apply`,
 `encode`, `SortPlan`). It brings genspline's basis construction (knot
 vectors, B-splines, I-splines, tensor-product bases) into gsvk under one
@@ -209,16 +217,19 @@ caller's order and `x_sorted`. It picks the layout per call:
 
 ### 4.1 Today
 
-Since beaa9b8, `gsvk.encode` infers the boundary from the knots:
-- **Both end knots finite:** the axis is periodic.
-- **An infinite end knot:** the axis is not periodic and covers
-  `[kv_lo, kv_hi]`.
-  - The infinite end's ghost interval takes everything out to ±∞, at fraction 0.
-  - A coordinate beyond a finite end gets a NaN fraction, and apply skips it.
+`gsvk.encode` is `KnotVector.encode` (`gs_encode_one`): a knot vector is
+always periodic.
+- **Both end knots finite:** the period is `kv_hi − kv_lo`.
+- **±∞ ghost knots** make the period infinite, with the seam inside the
+  unbounded interval.
+  - With one ghost, x past either end lands in that one unbounded interval at
+    fraction 0: one shared saturation coefficient.
+  - With ghosts at both ends, each side has its own ghost interval.
+- **NaN, and ±∞ on a periodic axis,** encode to a NaN fraction, which apply
+  skips. genspline puts them at interval 0, fraction 0.
 
-So a clamped spline on a finite `[a, b]` needs ghost intervals plus pieces for
-them. Saturating x at both ends, and skipping everything outside both finite
-ends, cannot be expressed.
+(beaa9b8 had made a one-sided ghost axis skip x beyond its finite end. That
+broke the shared-saturation recipes and was reverted.)
 
 genspline expresses boundaries by composing the knot vector on a basis that is
 otherwise periodic (genspline CLAUDE.md, `KnotVector` docstring):
@@ -258,10 +269,14 @@ So a ghost interval means one of two things:
   recipes. The value outside the domain is its own "saturation coefficient":
   one per side, or one shared.
 
-The one-sided wrap (the left column of rows 1 and 5) no longer exists in gsvk:
-since beaa9b8, a coordinate below a finite `kv_lo` is skipped.
+The one-sided wrap (the left column of rows 1 and 5) is the shared saturation
+coefficient, and gsvk's encode reproduces it.
 
-### 4.3 Proposal: an explicit mode per axis (**Open**, decision 1)
+### 4.3 Proposal: an explicit mode per axis (**withdrawn** 2026-10-07)
+
+Kept for the record. The knot vector already expresses every boundary below.
+The proposal rested on reading the one-sided wrap as a bug, and that reading
+was wrong.
 
 Encode reads the boundary as an explicit per-axis mode instead of inferring it
 from infinite knots. Breakpoints are always finite.

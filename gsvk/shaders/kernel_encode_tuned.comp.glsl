@@ -1,10 +1,9 @@
 /* gs_kernel_vulkan_tuned — encode compute shader.
  *
- * Per-sample x_world → x_encoded transform (binary search on kv; a
- * periodic wrap when both end knots are finite): the interval index in
- * [0, n_intervals_d) and the fraction across it, in [0, 1], or a NaN
- * fraction for a coordinate with no position on the axis (encode_one).
- * No histogram, no sort — the output preserves caller's sample order.
+ * Per-sample x_world → x_encoded transform, KnotVector.encode's mapping
+ * (periodic wrap, binary search on kv): the interval index in
+ * [0, n_intervals_d) and the fraction across it, in [0, 1]. No histogram,
+ * no sort — the output preserves caller's sample order.
  *
  * x_encoded is gsvk.ENCODED: per (sample, dim) a uvec2, .x the fraction's
  * float bits and .y the interval, so the fraction keeps float32 precision
@@ -46,17 +45,14 @@ layout(set = 0, binding = 0, std430) readonly buffer XWorld   { float x_world  [
 layout(set = 0, binding = 1, std430)          buffer XEncoded { uvec2 x_encoded[]; };
 layout(set = 0, binding = 2, std430) readonly buffer KvBuf    { float kv       []; };
 
-/* The last knot index i with kv[i] <= xv (kv[i] < xv if `below`), clamped
- * to an interval index [0, n_knots - 2]. */
-int bisect_locate_idx(int kv_off, int n_knots, float xv, bool below) {
+int bisect_locate_idx(int kv_off, int n_knots, float xv) {
     int n_intervals = n_knots - 1;
     int lo = 0;
     int hi = n_knots;
     while (lo < hi) {
         int mid = lo + ((hi - lo) >> 1);
-        float k = kv[kv_off + mid];
-        if (below ? k < xv : k <= xv) lo = mid + 1;
-        else                          hi = mid;
+        if (kv[kv_off + mid] <= xv) lo = mid + 1;
+        else                         hi = mid;
     }
     int n = lo - 1;
     if (n < 0)                  n = 0;
@@ -72,17 +68,15 @@ uvec2 encoded(int n, float f) { return uvec2(floatBitsToUint(f), uint(n)); }
  * in [0, 1] (1 only by rounding). A ghost interval (an infinite knot) has
  * fraction 0. */
 uvec2 locate_one(int kv_off, int n_knots, float w) {
-    int   n     = bisect_locate_idx(kv_off, n_knots, w, false);
+    int   n     = bisect_locate_idx(kv_off, n_knots, w);
     float lo    = kv[kv_off + n];
     float width = kv[kv_off + n + 1] - lo;
     return encoded(n, isinf(width) ? 0.0 : (w - lo) / width);
 }
 
-/* World coordinate -> (interval, fraction). An axis whose end knots are
- * both finite is periodic; one with an infinite end knot is not, and covers
- * [kv_lo, kv_hi]. A coordinate with no position on the axis (NaN, +-inf on
- * a periodic axis, outside a non-periodic one) gets a NaN fraction, which
- * apply skips. */
+/* World coordinate -> (interval, fraction), as KnotVector.encode maps it.
+ * NaN, and an infinite coordinate on a periodic axis, have no position:
+ * NaN fraction, which apply skips. */
 uvec2 encode_one(int kv_off, int n_knots, float xv) {
     float kv_lo  = kv[kv_off];
     float kv_hi  = kv[kv_off + n_knots - 1];
@@ -102,12 +96,9 @@ uvec2 encode_one(int kv_off, int n_knots, float xv) {
         }
         return locate_one(kv_off, n_knots, w);
     }
-    /* Not periodic: no wrap. The end knots belong to the axis: an infinite
-     * one's ghost interval takes +-inf at fraction 0 (locate), a finite
-     * kv_hi is the end of the last interval of positive width. */
-    if (!(xv >= kv_lo && xv <= kv_hi)) return encoded(0, uintBitsToFloat(0x7fc00000u));
-    if (xv == kv_hi && !isinf(kv_hi))
-        return encoded(bisect_locate_idx(kv_off, n_knots, xv, true), 1.0);
+    /* An infinite end knot: out of range as KnotVector.encode has it. */
+    if (xv <  kv_lo) return encoded(n_knots - 2, 0.0);
+    if (xv >= kv_hi) return encoded(0, 0.0);
     return locate_one(kv_off, n_knots, xv);
 }
 

@@ -1421,13 +1421,6 @@ On a domain anchored at 0, a float32 world coordinate already has the float32 `i
 
 The fraction is therefore always in [0, 1], which apply needs: it takes the fraction as given, where genspline's `floor` quietly moved an out-of-range fraction into the neighbouring interval. NaN, and ±∞ on a periodic axis, have no position: they encode to a NaN fraction, which apply skips (genspline put them at interval 0, fraction 0).
 
-**Encode on a non-periodic axis** (an infinite end knot). The axis covers [kv_lo, kv_hi] and nothing wraps:
-- An infinite end knot's ghost interval holds everything out to ±∞ (including ±∞) at fraction 0.
-- A finite kv_hi is the end of the last interval of positive width, fraction 1, so repeated end knots are handled.
-- Outside the knots a coordinate has no position and gets a NaN fraction.
-
-genspline wrapped here as if the axis were periodic: below kv_lo went to the last interval, at or past kv_hi to interval 0.
-
 **What it costs: bytes.** x doubles, 4 → 8 bytes per dim. RTX 3090, 1e6 sorted samples, GPU median, ENCODED / float32, interleaved in one process (two runs agree within 1%):
 
 | | 1 ch fwd | 1 ch adj | 4 ch fwd | 4 ch adj | 32 ch fwd / adj |
