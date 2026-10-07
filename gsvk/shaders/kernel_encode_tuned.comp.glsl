@@ -76,7 +76,8 @@ uvec2 locate_one(int kv_off, int n_knots, float w) {
 
 /* World coordinate -> (interval, fraction), as KnotVector.encode maps it.
  * NaN, and an infinite coordinate on a periodic axis, have no position:
- * NaN fraction, which apply skips. */
+ * NaN fraction, which apply skips. With ghost knots, +-inf is asymptotic:
+ * it addresses what x approaching it addresses. */
 uvec2 encode_one(int kv_off, int n_knots, float xv) {
     float kv_lo  = kv[kv_off];
     float kv_hi  = kv[kv_off + n_knots - 1];
@@ -96,7 +97,20 @@ uvec2 encode_one(int kv_off, int n_knots, float xv) {
         }
         return locate_one(kv_off, n_knots, w);
     }
-    /* An infinite end knot: out of range as KnotVector.encode has it. */
+    /* An infinite end knot: out of range as KnotVector.encode has it.
+     * +inf with +inf ghosts is the end of [last finite knot, +inf), the
+     * interval large x lands in, not a zero-width one past it (nor interval
+     * 0, where +inf >= kv_hi would send it). -inf needs nothing: the
+     * bisection steps over every -inf knot into [-inf, first finite knot). */
+    if (isinf(xv) && xv > 0.0 && isinf(kv_hi)) {
+        int lo = 0, hi = n_knots;               /* the first +inf knot */
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (kv[kv_off + mid] < xv) lo = mid + 1;
+            else                       hi = mid;
+        }
+        return encoded(lo - 1, 1.0);
+    }
     if (xv <  kv_lo) return encoded(n_knots - 2, 0.0);
     if (xv >= kv_hi) return encoded(0, 0.0);
     return locate_one(kv_off, n_knots, xv);

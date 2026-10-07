@@ -5,7 +5,9 @@ points are marked **Open** and collected in §9; §8 gives the build order.
 
 **Boundaries (decided 2026-10-07): the knot vector describes them, as in
 genspline.** Periodicity, clamping (padding) and saturation (±∞ ghosts) are
-`KnotVector` semantics, which gsvk's encode follows (`gs_encode_one`).
+`KnotVector` semantics. `gsvk.KnotVector` (ported from genspline, `encode`
+returning `(interval, frac)`) is the oracle; gsvk's encode shader matches it
+to float32 rounding.
 Reflection needs a dense lookup table. §4.3's explicit encode modes are
 withdrawn. The parts that assumed them (§3.1's `boundary` field and its
 invariant 3, §4.4's modes, §8 step 1, §9 decision 1) are to be rewritten
@@ -217,7 +219,7 @@ caller's order and `x_sorted`. It picks the layout per call:
 
 ### 4.1 Today
 
-`gsvk.encode` is `KnotVector.encode` (`gs_encode_one`): a knot vector is
+`gsvk.encode` matches `gsvk.KnotVector.encode`, the oracle: a knot vector is
 always periodic.
 - **Both end knots finite:** the period is `kv_hi − kv_lo`.
 - **±∞ ghost knots** make the period infinite, with the seam inside the
@@ -225,8 +227,13 @@ always periodic.
   - With one ghost, x past either end lands in that one unbounded interval at
     fraction 0: one shared saturation coefficient.
   - With ghosts at both ends, each side has its own ghost interval.
-- **NaN, and ±∞ on a periodic axis,** encode to a NaN fraction, which apply
-  skips. genspline puts them at interval 0, fraction 0.
+- **±∞ with ghosts is asymptotic:** it addresses the coefficients that x
+  approaching it addresses. +∞ with +∞ ghosts is the end (fraction 1) of
+  [last finite knot, +∞), not interval 0 (genspline's `x >= base[-1]` takes
+  +∞ ≥ +∞) and not a zero-width interval past it. −∞ with −∞ ghosts lands
+  in [−∞, first finite knot).
+- **NaN, and ±∞ on a periodic axis,** mask the sample: a NaN fraction, so
+  apply writes nothing for it. genspline puts them at interval 0, fraction 0.
 
 (beaa9b8 had made a one-sided ghost axis skip x beyond its finite end. That
 broke the shared-saturation recipes and was reverted.)
@@ -418,13 +425,10 @@ stride 0 with period 1.
 **Leave behind:**
 - **`genspline/c/basis.py`.** It predates v9: the knot vector sits on the basis,
   and there is no stride or table.
-- **Boundaries by knot composition** (`left_pad`, `right_pad`, `*_pad_inf`) as
-  a user-facing API. Boundaries become the mode (§4). Padding survives only
-  as builder-internal math where it shapes the basis; for example, ±∞ knots in
-  Cox–de Boor give the I-spline tail.
-- **`KnotVector`'s one-sided-ghost wrap** (§4.2).
-- **`KnotVector.__getitem__`'s fractional-index interpolation.** Its only user
-  is the I-spline kv t-shift, which the table replaces.
+- (Withdrawn 2026-10-07.) This list had knot composition (`left_pad`,
+  `right_pad`, `*_pad_inf`), the one-sided-ghost wrap and
+  `KnotVector.__getitem__`. All three are in `gsvk.KnotVector` now: the knot
+  vector is the boundary model.
 
 **Naming:**
 - **`Axis`** stays the encode side, as in abi_v9's `gs_axis` and in gsvk

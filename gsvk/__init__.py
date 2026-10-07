@@ -14,6 +14,7 @@
 from .basis import Axis, Basis1D, bucket_count, identity_table, upload_axis, upload_basis
 from .device import Device, Tensor, device, devices, shutdown
 from .encoded import ENCODED, pack_encoded, unpack_encoded
+from .knot_vector import KnotVector
 from . import reference
 from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, ShapeError,
                      UnsupportedError, VulkanError)
@@ -28,7 +29,7 @@ __version__ = '0.1.0'
 __all__ = [
     'Axis', 'Basis1D', 'Device', 'ENCODED', 'Fit', 'Tensor', 'Term',
     'apply', 'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
-    'identity_table', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
+    'identity_table', 'KnotVector', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
     'shutdown', 'SortPlan',
     'sort_plan', 'unpack_encoded', 'upload_axis', 'upload_basis', 'wait_idle',
     'DeviceMismatchError', 'GsError', 'InvalidError', 'NdimError', 'ShapeError',

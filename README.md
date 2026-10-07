@@ -151,7 +151,7 @@ Navier–Stokes (TUNING §9).
 | `apply`, `encode`, `histogram`, `permute` | same names, module-level functions             |
 | `wait_idle`, `release`             | `gsvk.wait_idle()`, `gsvk.release()`                  |
 | (none)                             | `gsvk.flush()`: submit queued work without waiting    |
-| `gs_encode_host`, cpu_naive        | `gsvk.reference.encode`, `gsvk.reference.apply` (numpy oracle) |
+| `gs_encode_host`, cpu_naive        | `gsvk.KnotVector.encode` (the encode oracle), `gsvk.reference.apply` (numpy oracle) |
 | `NTM_ERR_NDIM` / `_SHAPE` / `_INVALID` / `_DEVICE_MISMATCH` | `NdimError` / `ShapeError` / `InvalidError` / `DeviceMismatchError` |
 
 Every `GS_VK_TUNED_*` knob from the C kernel works under the same name,
@@ -242,7 +242,8 @@ gsvk/_fitkernel.py fit pipelines per device
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
 gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
-gsvk/reference.py  numpy oracle (cpu_naive + gs_encode_host)
+gsvk/reference.py  numpy oracle of apply (cpu_naive)
+gsvk/knot_vector.py KnotVector: knots and boundaries; encode is the oracle of gsvk.encode
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
 gsvk/shaders/      GLSL sources; apply is kernel_apply_{fwd,adj}_tuned plus two shared includes
 gsvk/shaders/spirv/  committed SPIR-V builds (adjoint: plain, _af, _nosg, _grp); scripts/build_shaders.py writes them

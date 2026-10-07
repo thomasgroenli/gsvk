@@ -247,7 +247,7 @@ class Kernel:
 
         # Encode/histogram/permute pipelines use push descriptors exclusively;
         # without the extension they stay unavailable (host fallback:
-        # gsvk.reference.encode). §4.
+        # gsvk.KnotVector.encode). §4.
         self.encode_slots: dict[str, PipelineSlot] = {}
         if use_push:
             for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',

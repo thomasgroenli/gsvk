@@ -1,8 +1,9 @@
-"""NumPy reference implementation — the correctness oracle.
+"""NumPy reference implementation of apply — the correctness oracle.
 
-A direct port of gs/src/internal/kernel_math.h (cpu_naive's math) plus
-gs_encode_host. Float32 arithmetic throughout so it tracks the C oracle
-rather than a float64 ideal. Operates on numpy arrays, not tensors.
+A direct port of gs/src/internal/kernel_math.h (cpu_naive's math). Float32
+arithmetic throughout so it tracks the C oracle rather than a float64
+ideal. Operates on numpy arrays, not tensors. The encode oracle is
+:meth:`gsvk.KnotVector.encode`.
 
     coefficients : list of (coef_period, order, degp1) float32 arrays
     strides      : list of int
@@ -75,52 +76,6 @@ def apply(coefficients, strides, tables, x_encoded, primal, dual, adjoint=False)
         else:
             np.add.at(pflat, prim, (dual[rows] * weight[:, None]).astype(_f32))
     return primal if adjoint else dual
-
-
-def _locate(base, w):
-    """Interval index and fraction of each ``w`` in [base[0], base[-1]):
-    the width is positive; a ghost interval (an infinite knot) has fraction 0."""
-    n = np.clip(np.searchsorted(base, w, side='right') - 1, 0, len(base) - 2)
-    lo = base[n]
-    width = (base[n + 1] - lo).astype(_f32)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        f = np.where(np.isinf(width), _f32(0), (w - lo) / width).astype(_f32)
-    return n, f
-
-
-def encode(kvs, x_world):
-    """``gs_encode_host``: world coords → (interval, frac) per dim, as
-    :data:`gsvk.ENCODED`, the fraction in [0, 1]. NaN, and an infinite
-    coordinate on a periodic axis, get a NaN fraction (apply skips it)."""
-    x = np.asarray(x_world, _f32)
-    out = np.empty(x.shape, ENCODED)
-    for d, kv in enumerate(kvs):
-        base = np.asarray(kv, _f32)
-        xs = x[:, d]
-        lo, hi = base[0], base[-1]
-        period = _f32(hi - lo)
-        skip = np.isnan(xs)
-        if np.isfinite(period):
-            # Take whole periods off until w is in [lo, hi); none inside.
-            w = xs.copy()
-            out_ = ~((xs >= lo) & (xs < hi)) & ~skip
-            with np.errstate(invalid='ignore'):
-                k = np.floor((xs[out_] - lo) / period)
-                # xs - k * period rounded once, as the shader's fma
-                w[out_] = (xs[out_].astype(np.float64)
-                           - k.astype(np.float64) * np.float64(period)).astype(_f32)
-            skip |= np.isnan(w)                       # xs = +-inf
-            w[skip] = lo
-            w[~((w >= lo) & (w < hi))] = lo           # within rounding of the seam
-            n, f = _locate(base, w)
-        else:
-            n, f = _locate(base, np.clip(xs, lo, np.nextafter(hi, lo)))
-            below, above = xs < lo, xs >= hi          # as KnotVector.encode
-            n[below], f[below] = len(base) - 2, 0
-            n[above], f[above] = 0, 0
-        n[skip], f[skip] = 0, np.nan
-        out['interval'][:, d], out['frac'][:, d] = n, f
-    return out
 
 
 def bucket_keys(kvs, x_encoded):

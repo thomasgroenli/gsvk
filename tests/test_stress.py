@@ -30,7 +30,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test
+from tests.common import device_under_test, oracle_encode
 
 TOL = 2e-4
 F32 = np.float32
@@ -204,14 +204,14 @@ class Problem:
     def op_encode(self):
         s = self.s
         gsvk.encode(self.axes, self.xw, self.xe)
-        s.M[self.xe.uid] = ref.encode(self.kvs(), s.M[self.xw.uid])
+        s.M[self.xe.uid] = oracle_encode(self.kvs(), s.M[self.xw.uid])
         if s.rng.random() < 0.5:   # side encodes with other tensor pairs
             for _ in range(int(s.rng.integers(1, 4))):
                 w = [self.xw] + self.xw_alt
                 a = w[int(s.rng.integers(len(w)))]
                 b = self.xe_alt[int(s.rng.integers(len(self.xe_alt)))]
                 gsvk.encode(self.axes, a, b)
-                s.M[b.uid] = ref.encode(self.kvs(), s.M[a.uid])
+                s.M[b.uid] = oracle_encode(self.kvs(), s.M[a.uid])
                 s.counts['encode_side'] += 1
             if s.rng.random() < 0.3:
                 s.check(self.xe_alt[int(s.rng.integers(2))], f'nd{self.ndim} xe_alt')

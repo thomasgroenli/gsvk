@@ -8,8 +8,9 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import (device_under_test, expected, knob_env, overwritten, random_problem,
-                          rel_err, tent_coefficients, upload_tpb)
+from tests.common import (assert_encodes_like, device_under_test, expected, knob_env,
+                          oracle_encode, overwritten, random_problem, rel_err, tent_coefficients,
+                          upload_tpb)
 
 
 TOL = 2e-5
@@ -31,10 +32,8 @@ class Encode(unittest.TestCase):
         return got
 
     def check(self, kvs, x):
-        got = self.encode(kvs, x)
-        want = ref.encode(kvs, x)
-        np.testing.assert_array_equal(got['interval'], want['interval'])
-        np.testing.assert_allclose(got['frac'], want['frac'], rtol=0, atol=2e-5)
+        """The shader against the oracle, gsvk.KnotVector.encode."""
+        assert_encodes_like(self, kvs, x, self.encode(kvs, x))
 
     def test_periodic_wrap(self):
         kv = np.array([0, 0.5, 1.25, 2, 3.5], np.float32)
@@ -66,26 +65,56 @@ class Encode(unittest.TestCase):
         np.testing.assert_array_equal(got['frac'][~nan], np.float32(fracs)[~nan])
 
     def test_unbounded_ghosts(self):
-        """Ghost intervals at both ends (two saturation coefficients): x
-        lands in the ghost interval of its side at fraction 0. The values
-        are genspline's KnotVector.encode (gs_encode_one), +inf included:
-        it meets x >= kv[-1] and goes to interval 0."""
+        """Ghost intervals at both ends (two saturation coefficients): finite
+        x lands in the ghost interval of its side at fraction 0, as
+        genspline's KnotVector.encode (gs_encode_one). +-inf is asymptotic:
+        +inf the end (fraction 1) of the interval large x lands in."""
         kv = np.array([-np.inf, 0, 1, 2, np.inf], np.float32)
         self.expect(kv, [-np.inf, -5, 0.25, 1.5, 7, 1e30, np.inf],
-                    [0, 0, 1, 2, 3, 3, 0], [0, 0, 0.25, 0.5, 0, 0, 0])
+                    [0, 0, 1, 2, 3, 3, 3], [0, 0, 0.25, 0.5, 0, 0, 1])
 
     def test_one_sided_ghosts(self):
         """One ghost: the knot vector stays periodic with an infinite period,
         its seam inside the unbounded interval. x past either end lands
-        there (one shared saturation coefficient), as KnotVector.encode."""
+        there (one shared saturation coefficient), as KnotVector.encode;
+        +-inf where x approaching it lands."""
         self.expect(np.array([0, 1, 2, 3, np.inf], np.float32),
-                    [-1, 0, 0.5, 2.5, 4, np.inf], [3, 0, 0, 2, 3, 0], [0, 0, 0.5, 0.5, 0, 0])
+                    [-np.inf, -1, 0, 0.5, 2.5, 4, np.inf],
+                    [3, 3, 0, 0, 2, 3, 3], [0, 0, 0, 0.5, 0.5, 0, 1])
         self.expect(np.array([-np.inf, 0, 1, 2], np.float32),
-                    [-np.inf, -5, 1.5, 2, 2.5], [0, 0, 2, 0, 0], [0, 0, 0.5, 0, 0])
+                    [-np.inf, -5, 1.5, 2, 2.5, np.inf], [0, 0, 2, 0, 0, 0], [0, 0, 0.5, 0, 0, 0])
         self.expect(np.array([-np.inf, 0, 1, 2, 2, 2], np.float32),
                     [1.5, 2, 2.5], [2, 0, 0], [0.5, 0, 0])
         self.expect(np.array([0, 0, 0, 1, 2, 3, np.inf], np.float32),
-                    [-1, 0, 0.5, 3, 9], [5, 2, 2, 5, 5], [0, 0, 0.5, 0, 0])
+                    [-1, 0, 0.5, 3, 9, np.inf], [5, 2, 2, 5, 5, 5], [0, 0, 0.5, 0, 0, 1])
+
+    def test_several_ghosts(self):
+        """Several ghost knots: the zero-width intervals [+-inf, +-inf) have
+        no pieces. Finite x as KnotVector.encode: right ghosts only send x
+        below kv_lo to the last of them (the I-spline-shaped B-spline reads
+        nothing there). +-inf is asymptotic: the interval next to the finite
+        knots on its side, where large x lands, not a zero-width one."""
+        self.expect(np.array([0, 1, 2, np.inf, np.inf, np.inf], np.float32),
+                    [-np.inf, -1, 0.5, 5, 1e30, np.inf], [4, 4, 0, 2, 2, 2], [0, 0, 0.5, 0, 0, 1])
+        self.expect(np.array([-np.inf, -np.inf, 0, 1, np.inf, np.inf], np.float32),
+                    [-np.inf, -1e30, -1, 0.5, 5, 1e30, np.inf],
+                    [1, 1, 1, 2, 3, 3, 3], [0, 0, 0, 0.5, 0, 0, 1])
+
+    def test_recipes_match_oracle(self):
+        """genspline's boundary recipes, built with gsvk.KnotVector, over x
+        inside, outside, far out, at every knot, at +-inf and NaN: the shader
+        encodes as the oracle."""
+        kv0 = gsvk.KnotVector(np.array([0, 0.7, 1.5, 2, 3.1, 4, 5.2, 6], np.float32))
+        recipes = [kv0, kv0.right_pad(3), kv0.right_pad_inf(1), kv0.right_pad_inf(3),
+                   kv0.left_pad_inf(1), kv0.left_pad_inf(2),
+                   kv0.left_pad(3).right_pad(3).right_pad_inf(1),
+                   kv0.left_pad(3).right_pad(3).left_pad_inf(1).right_pad_inf(1),
+                   kv0.left_pad_inf(2).right_pad_inf(2)]
+        x = np.concatenate([np.linspace(-9, 15, 481), kv0.base,
+                            [np.inf, -np.inf, np.nan, 1e30, -1e30]]).astype(np.float32)[:, None]
+        for kv in recipes:
+            with self.subTest(base=kv.base):
+                self.check([kv.base], x)
 
     def test_nan_and_inf_are_skipped(self):
         """NaN has no position, nor has +-inf on a periodic axis: NaN fraction.
@@ -396,7 +425,7 @@ class SortPlanTests(unittest.TestCase):
         kvs = [np.sort(self.rng.uniform(-2, 2, e + 1)).astype(np.float32) for e in extents]
         xw = np.stack([self.rng.uniform(kv[0], kv[-1], n) for kv in kvs], 1).astype(np.float32)
         axes = [gsvk.upload_axis(self.dev, kv) for kv in kvs]
-        x_enc = ref.encode(kvs, xw)
+        x_enc = oracle_encode(kvs, xw)
         return coefs, strides, tables, primal, dual, axes, xw, x_enc
 
     def test_masked_rows_kept(self):
@@ -405,7 +434,7 @@ class SortPlanTests(unittest.TestCase):
         dev = self.dev
         coefs, strides, tables, primal, dual, axes, xw, x_enc = self.problem([9, 7], 3000, 3)
         xw[::17, 1] = np.nan
-        x_enc = ref.encode([np.asarray(a.kv.numpy()) for a in axes], xw)
+        x_enc = oracle_encode([np.asarray(a.kv.numpy()) for a in axes], xw)
         tpb = upload_tpb(dev, coefs, strides, tables)
         plan = gsvk.sort_plan(axes, dev.tensor(xw))
         P = dev.tensor(primal)
@@ -453,7 +482,7 @@ class SortPlanTests(unittest.TestCase):
         xw2 = np.stack([self.rng.uniform(kv[0], kv[-1], 4000) for kv in kvs], 1).astype(np.float32)
         Xw.write(xw2)
         plan.update(Xw)
-        x_enc = ref.encode(kvs, xw2)
+        x_enc = oracle_encode(kvs, xw2)
         b = dual
         r_s = dev.empty(b.shape)
         gsvk.permute(dev.tensor(-b), r_s, plan.sample_indices)   # -b, sorted

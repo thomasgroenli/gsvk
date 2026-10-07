@@ -104,7 +104,12 @@ def _all_alive(tpb, x_encoded, primal, dual) -> bool:
 
 def encode(axes, x_world: Tensor, x_encoded: Tensor) -> None:
     """World coordinates → (interval, frac) per sample and dim, as
-    :data:`gsvk.ENCODED` (caller order)."""
+    :data:`gsvk.ENCODED` (caller order), as :meth:`gsvk.KnotVector.encode` (the
+    oracle; this matches it to float32 rounding):
+    finite knots are periodic; ±∞ ghost knots make the period infinite, the
+    seam in the unbounded interval. NaN, and ±∞ on a periodic axis, mask the
+    sample (a NaN fraction). With ghosts, ±∞ is asymptotic: it addresses the
+    coefficients that x approaching it does."""
     with _lock_of(x_world, 'x_world'):
         dev = validate_encode_inputs(axes, x_world, x_encoded)
         kernel_for(dev).encode(axes, x_world, x_encoded)

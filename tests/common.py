@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import subprocess
 import sys
@@ -61,6 +62,65 @@ def expected(coefs, strides, tables, x, primal, dual, adjoint):
     if adjoint:
         return ref.apply(coefs, strides, tables, x, np.zeros_like(primal), dual.copy(), True)
     return ref.apply(coefs, strides, tables, x, primal.copy(), np.zeros_like(dual), False)
+
+
+FRAC_TOL = 1e-6   # the encode shader's fraction against the oracle's: float32 rounding
+
+
+def _kv(kv) -> gsvk.KnotVector:
+    """The knot vector the GPU sees: the knots as float32."""
+    if isinstance(kv, gsvk.KnotVector):
+        kv = kv.base
+    return gsvk.KnotVector(np.asarray(kv, np.float32))
+
+
+def oracle_encode(kvs, x):
+    """``x`` (n, ndim) encoded by the oracle, gsvk.KnotVector.encode, sample by
+    sample, as a gsvk.ENCODED array (for expected applies and sorts)."""
+    x = np.asarray(x, np.float32)
+    out = np.empty(x.shape, gsvk.ENCODED)
+    for d, kv in enumerate(kvs):
+        k = _kv(kv)
+        for s in range(x.shape[0]):
+            out['interval'][s, d], out['frac'][s, d] = k.encode(float(x[s, d]))
+    return out
+
+
+def assert_encodes_like(tc, kvs, x, got):
+    """The encode shader's ``got`` against the oracle (gsvk.KnotVector.encode),
+    per sample and dim. The shader computes in float32, the oracle in float64:
+    - masked (a NaN fraction) exactly where the oracle masks;
+    - x located as given (inside a periodic knot vector's [lo, hi), or any x
+      with ghost knots): bisection compares only, so the same interval, and
+      the fraction to float32 rounding (FRAC_TOL);
+    - x wrapped onto the period: x - k * period is rounded first, so the same
+      position to x's own precision; another interval only when that
+      position is that close to a knot ((i, 1) and (i + 1, 0) are one point).
+    """
+    x = np.asarray(x, np.float32)
+    for d, kv in enumerate(kvs):
+        k = _kv(kv)
+        b = k.base
+        for s in range(x.shape[0]):
+            xv = float(x[s, d])
+            i, f = k.encode(xv)
+            gi, gf = int(got['interval'][s, d]), float(got['frac'][s, d])
+            where = f'dim {d} x={xv!r}: oracle ({i}, {f!r}), shader ({gi}, {gf!r})'
+            if math.isnan(f) or math.isnan(gf):
+                tc.assertTrue(math.isnan(f) and math.isnan(gf), where)
+                continue
+            if not (k.periodic and not b[0] <= xv < b[-1]):
+                tc.assertEqual(gi, i, where)
+                tc.assertLessEqual(abs(gf - f), FRAC_TOL, where)
+                continue
+            period = b[-1] - b[0]
+            tol = 4.0 * float(np.spacing(np.float32(abs(xv)))
+                              + np.spacing(np.float32(max(abs(b[0]), abs(b[-1])))))
+            pos, gpos = k[(i, f)], k[(gi, gf)]
+            err = abs(gpos - pos)
+            tc.assertLessEqual(min(err, period - err), tol, where)
+            if gi != i:
+                tc.assertLessEqual(min(abs(pos - b[i]), abs(b[i + 1] - pos)), tol, where)
 
 
 def overwritten(want, dual, x):

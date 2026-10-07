@@ -96,4 +96,8 @@ def upload_basis(device: Device, coefficients, stride: int = 1, table=None) -> B
 
 
 def upload_axis(device: Device, kv) -> Axis:
-    return Axis(device.tensor(np.asarray(kv, np.float32)))
+    """Knots (a :class:`gsvk.KnotVector` or a sequence) → :class:`Axis`, as
+    float32: the encode shader matches ``KnotVector.encode`` on these knots."""
+    from .knot_vector import KnotVector
+    base = kv.base if isinstance(kv, KnotVector) else kv
+    return Axis(device.tensor(np.asarray(base, np.float32)))
