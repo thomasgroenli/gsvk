@@ -2,8 +2,8 @@
 
 Python's operators work on traced values directly: ``+ - * /``, ``**``,
 unary minus, ``abs``, ``round`` (half to even) and the comparisons, which
-are conditions for :func:`where`. Everything else in the instruction set
-is a function here. On numbers and numpy arrays the same functions
+are conditions for :func:`where`, as is :func:`isnan`. Everything else in
+the instruction set is a function here. On numbers and numpy arrays the same functions
 evaluate with numpy, with the shaders' semantics (IEEE: a NaN operand
 propagates through min, max and sign, and comparisons with NaN are false;
 round is half to even), so a program can also run on the host.
@@ -19,8 +19,8 @@ import numpy as np
 from ._trace import _EVAL, Cond, Sym
 from .errors import InvalidError
 
-__all__ = ['abs', 'atan2', 'cos', 'exp', 'expm1', 'log', 'log1p', 'max', 'min', 'pow', 'round',
-           'rsqrt', 'sign', 'sin', 'sqrt', 'tanh', 'where', 'wrap']
+__all__ = ['abs', 'atan2', 'cos', 'exp', 'expm1', 'isnan', 'log', 'log1p', 'max', 'min', 'pow',
+           'round', 'rsqrt', 'sign', 'sin', 'sqrt', 'tanh', 'where', 'wrap']
 
 
 def _apply(name: str, *xs):
@@ -116,6 +116,16 @@ def wrap(x, m):
     return _apply('wrap', x, m)
 
 
+def isnan(x):
+    """Whether x is NaN: a condition for :func:`where`, as a comparison is,
+    e.g. ``where(isnan(p[0]), 0.0, r)`` for a residual whose observation is
+    missing. On a traced value it is ``not (x >= x)``, which only NaN
+    satisfies (a comparison with NaN is false)."""
+    if isinstance(x, Sym):
+        return Cond(x._g, ('not', ('ge', x._i, x._i)))
+    return np.isnan(np.asarray(x, np.float64))
+
+
 def where(cond, x, y):
     """x where cond holds, else y. On traced values cond is a comparison
     (``a < b``, ``a >= b``, ... combined with ``& | ~``). Only the chosen
@@ -137,7 +147,7 @@ def where(cond, x, y):
         return Sym(g, cond.select(*nodes))
     if isinstance(cond, Sym):
         raise InvalidError('fit program: where() takes a comparison of traced values '
-                           '(a < b, ...), not a value')
+                           '(a < b, ..., isnan(a)), not a value')
     if isinstance(cond, (bool, np.bool_)):
         return x if cond else y                  # decided at trace time
     return np.where(cond, x, y)

@@ -12,7 +12,8 @@ returning residuals; the loss is 1/2 sum_samples sum_m r_m^2. Tracing runs
 other exponent is pow), ``abs`` and ``round`` (half to even), and the
 functions of gsvk.ops (exp, log, sqrt, rsqrt, sin, cos, tanh, log1p, expm1,
 pow, atan2, min, max, sign, wrap, where). Comparisons of traced values
-(``< <= > >=``, combined with ``& | ~``) are conditions for ops.where only.
+(``< <= > >=``) and ops.isnan, combined with ``& | ~``, are conditions for
+ops.where only.
 Python numbers are baked into the tape (changing one recompiles); ``k.``
 values are not. Python control flow runs at trace time, so loops and helper
 functions unroll; a data-dependent branch on a traced value raises.

@@ -106,11 +106,14 @@ def program(E, p, k):          # returns a list of residuals; loss = 1/2 sum r^2
   | `min`, `max`, `sign` | |
   | `wrap(x, m)` | x − m·round(x/m), into [−m/2, m/2]: a phase or an aliased velocity |
   | `where(cond, a, b)` | a where cond holds, else b |
+  | `isnan(x)` | a condition: x is NaN |
 
   On numbers and numpy arrays they evaluate with numpy and the same
   semantics, so a program also runs on the host.
-- **Conditions:** comparisons of traced values (`< <= > >=`, combined with
-  `& | ~`) are usable only in `ops.where`. `if`, `==` and the builtin
+- **Conditions:** comparisons of traced values (`< <= > >=`) and
+  `ops.isnan`, combined with `& | ~`, are usable only in `ops.where`.
+  `isnan(x)` compiles to `not (x >= x)`; `where(isnan(p[0]), 0.0, r)`
+  drops a residual whose observation is missing. `if`, `==` and the builtin
   `min` / `max` raise `InvalidError` with a pointer to `ops.where`,
   `ops.min` and `ops.max`.
   - Only the chosen value of `where` reaches the result and its

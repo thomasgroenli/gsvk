@@ -189,7 +189,9 @@ class Tracer(unittest.TestCase):
                                                           E[0][0] ** 3, ops.exp(E[0][0])),
                                                 ops.min(E[0][0], p[0]) * ops.max(p[0], E[0][0]),
                                                 abs(E[0][0]) * ops.sign(E[0][0] - 3.0)
-                                                + ops.wrap(E[0][0], 0.75 + p[0] ** 2)],
+                                                + ops.wrap(E[0][0], 0.75 + p[0] ** 2),
+                                                ops.where(ops.isnan(p[0]) | (E[0][0] > 0.5),
+                                                          E[0][0] ** 2, -E[0][0])],
                                1, 1, 1)
 
     def test_where_drops_the_other_branch(self):
@@ -217,6 +219,9 @@ class Tracer(unittest.TestCase):
         self.assertTrue((np.abs(w) <= 1.0).all())
         self.assertEqual(ops.where(True, 1.0, 2.0), 1.0)
         np.testing.assert_array_equal(ops.where(np.array([True, False]), 1.0, 2.0), [1.0, 2.0])
+        np.testing.assert_array_equal(ops.isnan([1.0, nan, np.inf, -np.inf]),
+                                      [False, True, False, False])
+        self.assertEqual(ops.where(ops.isnan(nan), 1.0, 2.0), 1.0)
         self.assertAlmostEqual(float(ops.log1p(1e-10)), 1e-10)
         self.assertAlmostEqual(float(ops.atan2(1.0, 0.0)), np.pi / 2)
 
@@ -333,6 +338,38 @@ class FitOracle(unittest.TestCase):
         np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
         ok = ~np.isnan(want)
         np.testing.assert_allclose(got[ok], want[ok], rtol=1e-5, atol=1e-6)
+
+    def test_isnan(self):
+        """ops.isnan on the GPU is true for NaN only, not for ±inf; where()
+        on it keeps a missing observation out of the residual, its
+        derivatives and the loss."""
+        def prog(E, p, k):
+            x = E[0][0]
+            return [ops.where(ops.isnan(p[0]), 1.0, 2.0) + x,
+                    ops.where(~ops.isnan(p[0]), x - p[0], 0.0),
+                    ops.where(ops.isnan(p[0]) | (x > 0.0), x, -x) * x]
+        rng = np.random.default_rng(6)
+        term, primal, o = make_term(self.dev, rng, extents=(8,), orders=(3,), C=1, n=300,
+                                    variants=[[0]], program=prog, P=1)
+        fit = gsvk.Fit(self.dev.tensor(primal), [term])
+        pay = o[5].copy()
+        pay[::5, 0] = np.nan
+        for inf in (False, True):
+            if inf:
+                pay[1::7, 0], pay[2::7, 0] = np.inf, -np.inf
+            term.payload.write(pay)
+            want = oracle(o[:5] + (pay,) + o[6:], primal)
+            got = fit.residuals()[0]
+            np.testing.assert_array_equal(np.isinf(got), np.isinf(want['residuals']))
+            self.assertFalse(np.isnan(got).any())
+            fin = np.isfinite(want['residuals'])
+            np.testing.assert_allclose(got[fin], want['residuals'][fin], rtol=1e-5, atol=1e-6)
+        pay[np.isinf(pay)] = 0.0
+        term.payload.write(pay)
+        want = oracle(o[:5] + (pay,) + o[6:], primal)
+        g = fit.gradient(self.dev.zeros(primal.shape), accumulate=False).numpy()
+        self.assertLess(rel_err(g, want['gradient']), TOL)
+        self.assertLess(abs(fit.loss() / (0.5 * np.square(want['residuals']).sum()) - 1), 1e-6)
 
     def test_accumulate_and_consts(self):
         rng = np.random.default_rng(7)
