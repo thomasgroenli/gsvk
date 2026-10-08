@@ -23,6 +23,7 @@ import os
 import threading
 import time
 import weakref
+from typing import TYPE_CHECKING
 
 import numpy as np
 import volkano as vk
@@ -34,6 +35,9 @@ from ._vk import (RAW_SUCCESS, RAW_TIMEOUT, UINT64_MAX, VOID_P, check, check_raw
                   device_command, ptr_to, void_ptr)
 from .encoded import ENCODED
 from .errors import InvalidError
+
+if TYPE_CHECKING:
+    from .capture import Capture
 
 #: Default spin before a host wait blocks, by how the device is waited on
 #: (overridden by GS_VK_TUNED_SPIN_US). TUNING.md §1.5.
