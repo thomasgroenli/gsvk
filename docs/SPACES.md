@@ -1,7 +1,8 @@
 # Spaces — design
 
-**Status: design only. Nothing here is implemented.** First written
-2026-09-29; rewritten 2026-10-08 for the knot-vector boundary model. §8 gives
+**Status: being built.** Step 1 of §8 is in `gsvk/space.py` (`Space1D`,
+`Space`, `on`); the rest is design. First written 2026-09-29; rewritten
+2026-10-08 for the knot-vector boundary model. §8 gives
 the build order, and §9 the decisions and what is deferred. The first
 version does not sort (§3.4).
 
@@ -125,9 +126,9 @@ is a direct constructor call.
 |---|---|---|
 | `kv` | `gsvk.KnotVector` | the knots encode locates `x` in, and the boundaries (§4); `n = kv.n_intervals` |
 | `pieces` | float64 `(coef_period, order, degp1)` | `[I mod coef_period, idx, k]` is the k-th coefficient (low→high) of slot `idx` on interval `I`, in local `f ∈ [0, 1]` |
-| `table` | int `(period, order)` | addressing rows |
-| `stride` | int | primal index `= I·stride + table[I mod period, idx]`, wrapped mod `extent` |
-| `extent` | int | number of coefficients along this dim (the primal extent) |
+| `table` | int `(period, order)` | addressing rows; default the identity `[[0 … order−1]]` |
+| `stride` | int | primal index `= I·stride + table[I mod period, idx]`, wrapped mod `extent`; default 1 |
+| `extent` | int | number of coefficients along this dim (the primal extent); default `n` |
 
 The addressing is the same as `Basis1D` and BASIS_LAYOUTS §2. The space layer
 adds `kv`, `extent` and the invariants below; it does not add new addressing.

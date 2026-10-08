@@ -24,6 +24,7 @@ from .map import Map
 from .capture import Capture
 from .order import OrderStats, order_stats
 from .sortplan import SortPlan, sort_plan
+from .space import Space, Space1D
 from .validate import MAX_NDIM
 
 __version__ = '0.1.0'
@@ -32,7 +33,7 @@ __all__ = [
     'Axis', 'Basis1D', 'Capture', 'Device', 'ENCODED', 'Fit', 'Map', 'Tensor', 'Term',
     'apply', 'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
     'identity_table', 'KnotVector', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
-    'shutdown', 'SortPlan',
+    'shutdown', 'SortPlan', 'Space', 'Space1D',
     'sort_plan', 'unpack_encoded', 'upload_axis', 'upload_basis', 'wait_idle',
     'DeviceMismatchError', 'GsError', 'InvalidError', 'NdimError', 'ShapeError',
     'UnsupportedError', 'VulkanError', 'MAX_NDIM', 'ops', 'reference',

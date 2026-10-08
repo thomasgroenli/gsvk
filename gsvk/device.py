@@ -80,7 +80,8 @@ _devices: dict[int, 'Device'] = {}
 
 def _writable(t: 'Tensor', op: str) -> None:
     if t.read_only:
-        raise InvalidError(f'{op}: tensor is read-only (the shared identity table)')
+        raise InvalidError(f'{op}: tensor is read-only (shared: an identity table or a '
+                           'gsvk.Space upload)')
 
 
 def _bump(t: 'Tensor') -> None:
@@ -459,6 +460,10 @@ class Device:
         self.free_epoch = 0
         self.kernel = None  # set lazily by gsvk.kernel
         self._identity_tables: dict[int, 'Tensor'] = {}   # order -> shared LOOKBACK table
+        # gsvk.Space.on: Space1D -> (Axis, Basis1D), weak on the Space1D; and the
+        # read-only tensors those share by content, weak on the tensor.
+        self._space_uploads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._space_tensors: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
         # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
         # every tensor its own allocation, as before). Ranges return to it
         # when the graveyard reaps a tensor.
@@ -1202,6 +1207,8 @@ class Device:
                 self.kernel.release()
                 self.kernel = None
             self._identity_tables.clear()
+            self._space_uploads.clear()
+            self._space_tensors.clear()
             for t in list(self._tensors):
                 t.free()
             with self._gy_lock:  # including allocations a finalizer is retiring elsewhere

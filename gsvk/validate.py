@@ -223,7 +223,8 @@ def validate_permute_inputs(src, dst, sample_indices):
     if dst is sample_indices or dst.buffer.value == sample_indices.buffer.value:
         raise InvalidError('permute: dst and sample_indices alias')
     if dst.read_only:
-        raise InvalidError('permute: dst is read-only (the shared identity table)')
+        raise InvalidError('permute: dst is read-only (shared: an identity table or a '
+                           'gsvk.Space upload)')
     for t, what in ((src, 'src'), (dst, 'dst'), (sample_indices, 'sample_indices')):
         _fits(t, device, f'permute: {what}')
     lanes = src.nbytes // (4 * src.shape[0]) if src.shape[0] else 0
