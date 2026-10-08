@@ -1,12 +1,12 @@
 # Spaces — design
 
 **Status: design only. Nothing here is implemented.** First written
-2026-09-29; rewritten 2026-10-08 for the knot-vector boundary model. Undecided
-points are marked **Open** and collected in §9, each with a recommendation;
-§8 gives the build order.
+2026-09-29; rewritten 2026-10-08 for the knot-vector boundary model. §8 gives
+the build order, and §9 the decisions and what is deferred. The first
+version does not sort (§3.4).
 
 This layer sits on top of gsvk's kernel surface (`KnotVector`, `Axis`,
-`Basis1D`, `apply`, `encode`, `SortPlan`). It brings genspline's basis
+`Basis1D`, `apply`, `encode`). It brings genspline's basis
 construction (B-splines, I-splines, tensor-product bases) into gsvk under one
 contract: **a 1D space is a knot vector plus polynomial pieces and their
 addressing.**
@@ -52,30 +52,29 @@ functionals at the samples.
 
 | Expression | Result | Holds |
 |---|---|---|
-| `x @ A` | `SpaceMatrix` `M`, with `M[i, j] = φ_j(x_i)` | the space and a `SortPlan` of `x` |
+| `x @ A` | `SpaceMatrix` `M`, with `M[i, j] = φ_j(x_i)` | the space and the encoded `x` |
 | `A @ c` | `Spline` `f` | the space and its coefficient tensor |
 | `M @ c`, `x @ f` | `Tensor (n_samples, n_ch)` | `f(x)` |
 | `M.T @ r` | `Tensor (*A.shape, n_ch)` | `Aᵀ(x) r` |
 
 `(x @ A) @ c` and `x @ (A @ c)` are both `f(x)`. The two ways of bracketing
-correspond to the two cost regimes:
-- **`M = x @ A`** encodes and sorts once and keeps the plan. This is for
+correspond to two uses:
+- **`M = x @ A`** encodes once and keeps the encoded positions. This is for
   solvers and fitting: many `M @ c` and `M.T @ r` calls per set of positions.
-- **`x @ f`** encodes and runs one unsorted forward apply with no plan. This
-  is for one-shot evaluation. For comparison, README "When sorting pays" has
-  a 1D forward on 1000 cells at 0.13 ms unsorted vs 0.33 ms through `plan.apply`.
+- **`x @ f`** encodes into a scratch tensor and runs one forward apply. This
+  is for one-shot evaluation.
 
 ```python
 KV = gsvk.KnotVector
 clamped = KV(ty).left_pad(3).right_pad(3).left_pad_inf(1).right_pad_inf(1)
 A = gsvk.Space([gsvk.bspline(KV(tx), 4),     # periodic cubic
                 gsvk.bspline(clamped, 4)])   # clamped cubic, a saturation coefficient per side
-M = x_world @ A          # encode + sort, kept
+M = x_world @ A          # encode, kept
 d = M @ c                # forward, new tensor
 g = M.T @ r              # adjoint, new tensor
 M.apply(c, d)            # forward, accumulating into d (gsvk.apply's convention)
 M.T.apply(r, g, accumulate=False)
-M.update(x_new)          # re-sort in place (SortPlan.update)
+M.update(x_new)          # re-encode in place
 
 f = A @ c                # a spline
 y = x_eval @ f           # one-shot evaluation
@@ -90,9 +89,10 @@ Rules:
     a device, so `x` chooses it.
   - In `x @ f`, `x` may also be a numpy array; it is uploaded to the device of
     `f`'s coefficients.
-  - Encoded `x` is not accepted by `@`. An encoded `x` belongs to one set of
-    knot vectors, and `@` would wrap it silently if they differ. Pre-encoded
-    input gets its own explicitly named entry point (**Open**: the name).
+  - Encoded `x` (`gsvk.ENCODED`, as `Fit` terms take) is not accepted by
+    `@`. An encoded `x` belongs to one set of knot vectors, and `@` would wrap
+    it silently if they differ. A separate, explicitly named entry point for
+    it is deferred (§9).
 - **No contraction.** The last axis of `x` is not contracted. `x @ A` is
   notation for sampling, not shape algebra.
 - **numpy on the left.** `Space` and `Spline` set `__array_ufunc__ = None`, so
@@ -105,8 +105,8 @@ Rules:
   time vs 1.5–3 µs on a hit (TUNING.md, "Host cost per `apply` call"). Hot
   loops should use `M.apply(src, out, accumulate=...)`, which keeps gsvk's
   accumulate-by-default convention, or a capture (CAPTURE.md).
-- **Hoist `M` out of loops.** `(x @ A) @ c` written inline in a loop re-sorts
-  on every iteration. Hoist `M`, or use `x @ f`.
+- **Hoist `M` out of loops.** `(x @ A) @ c` written inline in a loop
+  re-encodes on every iteration. Hoist `M`, or use `x @ f`.
 - **Derivatives share the bound positions.**
   - `M.dx(d, k)` reuses `M`'s plan.
   - `f.dx(d, k)` is `A.dx(d, k) @ c`, with the same coefficient tensor.
@@ -165,15 +165,13 @@ here and the space layer does not police it:
 - a coefficient may be addressed by no non-zero piece (dead coefficients,
   §4.3).
 
-**Minimal periods come from the builders.** Each builder emits the smallest
-`coef_period` and `period` its structure allows (uniform knots give 1). It
-does not get there by comparing floats afterwards: Cox–de Boor in float64 on
-knots spaced 0.1 apart gives 10 pieces on 10 intervals that differ by up to
-7e-15 (genspline, measured 2026-10-08). An exact comparison would miss them,
-and a tolerant one would be a silent approximation. Builders decide
-uniformity from the knot vector's widths, using a documented relative
-tolerance (**Open**: its value), and then build one representative interval.
-Padding and ghosts make a knot vector non-uniform.
+**Builders ignore knot spacing** (decided 2026-10-08). They emit
+full-period pieces, `coef_period = n`, whatever the spacing, so no float
+comparison or tolerance decides a layout. apply has no fast path for a
+period of 1: it reads the pieces of interval `I mod coef_period` either way.
+The cost is the upload and the pieces' cache footprint, `(n, order, degp1)`
+float32 per dim. A hand-built `Space1D` may still use a shorter period, such
+as a cardinal spline with `coef_period = 1`.
 
 ### 3.2 `Space`
 
@@ -190,12 +188,11 @@ Transforms return new spaces:
   `Basis._derivative`.
   - On an unbounded interval the scale is `∞**-k = 0`: the derivative past a
     ghost knot is 0. Zero-width intervals are skipped, as genspline does.
-  - Unchanged: `kv`, `table`, `stride` and `extent`.
+  - Unchanged: `kv`, `coef_period`, `table`, `stride` and `extent`.
   - `degp1` shrinks by `k` (to no less than 1).
-  - Uniform widths keep `coef_period = 1`.
   - Because the addressing stays identical, a derivative bundle can share one
-    `SortPlan` now and one fused apply later (v10_plan §3, and the derivative
-    descriptors in KEYED_TABLES).
+    set of encoded positions now and one fused apply later (v10_plan §3, and
+    the derivative descriptors in KEYED_TABLES).
 - **`integral(d)`** is genspline's `Basis.integral`. It returns the order `p+1`
   antiderivative basis plus the coefficient transform, a weighted forward
   cumsum. It changes the order and therefore the addressing, so it returns
@@ -213,8 +210,8 @@ each `Space1D` object. That gives three things:
 - **Stable tensors.** Repeated use passes the same tensors to `apply`, so the
   recording caches, which key on tensor uid, stay warm.
 - **Shared uploads.** Dims with byte-identical pieces, tables or knots share
-  one tensor. A uniform cubic on 4 dims uploads a single `(1, 4, 4)`
-  coefficient tensor (CONFIG_DATA_MODEL §6).
+  one tensor: the same builder on the same knot vector in 4 dims uploads its
+  pieces and knots once.
 - **Identity tables** come from `gsvk.identity_table`. It already shares one
   per `(device, order)` and lets apply skip the table load (`SPEC_IDENTITY_MASK`).
 
@@ -223,18 +220,20 @@ the space layer with raw `gsvk.apply`.
 
 ### 3.4 `SpaceMatrix` and `Spline`
 
-`SpaceMatrix` wraps a `SortPlan`, which already keeps both `x_encoded` in the
-caller's order and `x_sorted`. It picks the layout per call:
-- **Adjoint:** sorted, so it takes the grouped scatter (TUNING §1.11). It does
-  the same dual permutes as `SortPlan.apply`.
-- **Forward:** unsorted `x_encoded` on small grids, which needs no permutes,
-  and sorted on large ones. README "When sorting pays" has, for 1D forward,
-  0.13 ms unsorted vs 0.33 ms sorted at 1000 cells, but 0.61 vs 0.34 at 1e5
-  cells. The crossover becomes a knob with a measured default (**Open**).
-- **Lazy sorting.** `x @ A` should only encode, and sort on the first call that
-  wants the sorted layout. A space matrix used only for small-grid forward
-  calls then never pays for a sort (**Open**: this needs `SortPlan` split into
-  encode and sort steps).
+**First version: no sorting** (decided 2026-10-08). `SpaceMatrix` holds the
+encoded positions in the caller's order, and both directions run unsorted:
+- **Forward:** needs no permutes.
+- **Adjoint:** scatters without the grouped scatter (TUNING §1.11). README
+  "When sorting pays" measures it at 0.86 ms against 0.19 ms through
+  `plan.apply` (1D, 1000 cells), and 4.50 ms against 0.89 ms (3D, 16³ cells).
+- **`M.update(x_new)`** re-encodes in place.
+
+Sorting comes later, behind the same API:
+- `SpaceMatrix` wraps a `SortPlan` and takes the sorted layout for the adjoint.
+- The forward layout is chosen by a measured crossover: README has 0.13 ms
+  unsorted vs 0.33 ms sorted at 1000 cells, but 0.61 vs 0.34 at 1e5 cells.
+- Sorting is lazy, on the first call that wants it, which needs `SortPlan`
+  split into encode and sort steps.
 
 `Spline` holds `(space, coefficients)`:
 - **`x @ f`** encodes into a scratch tensor and runs one forward apply with
@@ -333,11 +332,11 @@ look-back identity addressing: identity table, stride 1, extent `n`.
   coefficients no sample reaches.
   - **Cost:** a tensor product of clamped cubics at 64 intervals per dim has
     70³ coefficients against 67³ live, 1.14× in 3D.
-- **`compact()`** (**Open**) would drop them as a generic transform: same
-  knot vector and pieces, stride 0, absolute table rows over the live
-  coefficients, extent = their count. Invariant 2 holds (stride 0). It costs
-  a full-period table, and apply loses the identity skip. Whether it pays,
-  and whether builders apply it by default, is to be measured.
+- **Builders keep this layout** (decided 2026-10-08). A generic `compact()`
+  transform could drop dead coefficients later: same knot vector and pieces,
+  stride 0, absolute table rows over the live coefficients, extent = their
+  count. Invariant 2 holds (stride 0). It would cost a full-period table, and
+  apply would lose the identity skip. It is not planned.
 
 **Rejected:**
 - **Compacting in the builders**, as KEYED_TABLES pin 11 (§6.2) has it:
@@ -361,7 +360,7 @@ look-back identity addressing: identity table, stride 1, extent `n`.
   - phantom suppression on a knot vector with a `−∞` ghost only.
 
   It needs `order ≤ n` (genspline asserts; gsvk raises `InvalidError` and
-  says to pad). `coef_period` is 1 on a uniform knot vector and `n` otherwise.
+  says to pad). `coef_period` is `n` (§3.1).
 - **`ispline(kv, order, bias=0.0, continuity=order − 1)`.** FD-matching
   pieces: endpoint values and derivatives up to `continuity − 1` match FD
   stencils on the surrounding knots. `degp1 = 2·continuity`.
@@ -387,21 +386,19 @@ With `n` base intervals and `p = order − 1`:
 
 | Space | `kv` | `pieces` | `table` | `stride` | `extent` |
 |---|---|---|---|---|---|
-| B-spline, periodic, uniform | `t` | `(1, o, o)` | identity | 1 | `n` |
-| B-spline, periodic, non-uniform or repeated knots | `t` | `(n, o, o)` | identity | 1 | `n` |
+| B-spline, periodic (repeated knots included) | `t` | `(n, o, o)` | identity | 1 | `n` |
 | B-spline, clamped | `t.left_pad(p).right_pad(p)` | `(n + 2p, o, o)` | identity | 1 | `n + 2p` |
 | B-spline, clamped, saturation per side | `… .left_pad_inf(1).right_pad_inf(1)` | `(n + 2p + 2, o, o)` | identity | 1 | `n + 2p + 2` |
-| I-spline, periodic, uniform | `t` | `(1, o, 2(o−1))` | identity | 1 | `n` |
+| I-spline, periodic | `t` | `(n, o, 2(o−1))` | identity | 1 | `n` |
 | I-spline, saturation per side | `t.left_pad_inf(1).right_pad_inf(1)` | `(n + 2, o, 2(o−1))` | identity | 1 | `n + 2` |
+| Cardinal B-spline (hand-built) | uniform `t` | `(1, o, o)` | identity | 1 | `n` |
 | Textbook labels, periodic | `t` | as look-back | `[[−p … 0]]` | 1 | `n` |
 | DG / spectral, order o | `t` | `(1 or n, o, degp1)` | identity | o | `n·o` |
 | Dilated stencil | `t` | per construction | `[[0, 2, 4, 6]]` | 1 | `n` |
 | Shared patch | `t` | `(1, o, degp1)` | custom | 0 | any |
 
-The last four rows come from BASIS_LAYOUTS §2.3 and §3, plus
-CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
-- **Clamped needs full-period pieces in v9.** The end intervals differ from
-  the interior, so even a uniform clamped space has `coef_period = n + 2p`.
+The last five rows are hand-built. They come from BASIS_LAYOUTS §2.3 and §3,
+plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 - **Keyed maps are the compact form.** KEYED_TABLES would store the interior
   once plus the end rows and an `(n,)` map. Its theorem says a mapped table
   equals the same data stored at full period, so keyed maps can later become
@@ -412,7 +409,6 @@ CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
   `Polynomial` dicts at about 0.33 ms per interval. On 1e4 non-uniform
   intervals, a cubic B-spline took 3.3 s and an order-4 I-spline 1.9 s
   (measured 2026-09-28). That rules them out for grids of 1e5–1e6 intervals.
-- **Uniform knots build one representative interval.**
 - **Precision.** Builders work in float64 in local coordinates; the upload
   casts to float32.
 
@@ -450,10 +446,11 @@ CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 
 ## 7. Testing
 
-- **Builder oracle** (**Open**: where it lives). The vectorized builders must
-  match genspline's scalar builders on every recipe in §4.2 and on random
-  knot vectors, orders 1–6, ghosts and padding included. The limit cases are
-  where a textbook oracle has nothing to say.
+- **Builder oracle** (decided 2026-10-08): genspline's scalar builders,
+  ported into `gsvk.reference`. The vectorized builders must match them on
+  every recipe in §4.2 and on random knot vectors, orders 1–6, ghosts and
+  padding included. The limit cases are where a textbook oracle has nothing
+  to say.
 - **Independent checks:**
   - B-splines against de Boor's algorithm at random points on finite knot
     vectors, interior multiplicity included;
@@ -469,8 +466,7 @@ CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 - **Mixed spaces:** knot vector, order, `degp1` and addressing differ per dim
   within one `Space`, run through `apply` and compared with `reference.apply`.
 - **Notation:**
-  - `(x @ A) @ c` equals `x @ (A @ c)` to float32 rounding, in both the sorted
-    and unsorted layouts;
+  - `(x @ A) @ c` equals `x @ (A @ c)` to float32 rounding;
   - `M.T @ r` matches `reference.apply(adjoint=True)`;
   - numpy works on the left.
 
@@ -478,39 +474,35 @@ CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 
 1. **`Space1D` and `Space`:** the invariants and `on(dev)` interning, tested
    with hand-built spaces (DG, textbook, cardinal, dilated, stride 0, mixed).
-2. **The builder oracle** (§9 decision 1), then the vectorized **`bspline`**
-   and **`ispline`**, checked against it on the §4.2 recipes.
+2. **The builder oracle** in `gsvk.reference`, then the vectorized
+   **`bspline`** and **`ispline`**, checked against it on the §4.2 recipes.
 3. **`dx` and `integral`.**
-4. **`SpaceMatrix`, `Spline` and the `@` notation,** on `SortPlan`, with the
-   forward layout crossover measured.
-5. **`compact()`,** measured against the identity layout on clamped
-   tensor-product spaces.
-6. **README:** a section on spaces, and rows in the kernel-surface table.
+4. **`SpaceMatrix`, `Spline` and the `@` notation,** unsorted (§3.4).
+5. **README:** a section on spaces, and rows in the kernel-surface table.
 
-**Later: refinement and BPX transfers.** The solver's multigrid
-preconditioner needs prolongation between nested spaces (knot insertion).
-That gets its own design once this layer exists.
+**Later:**
+- **Sorting** behind `SpaceMatrix` (§3.4).
+- **Refinement and BPX transfers.** The solver's multigrid preconditioner
+  needs prolongation between nested spaces (knot insertion). That gets its
+  own design once this layer exists.
 
-## 9. Open decisions
+## 9. Decisions
 
-1. **Builder oracle.** Recommended: port genspline's scalar builders
-   (`Polynomial`, `compute_bspline`, `compute_ispline`, `FD`) into
-   `gsvk.reference`, pure Python, as `KnotVector.encode` is for encode. The
-   alternative is the independent checks of §7 alone, plus a one-off
-   cross-check against genspline, which then never runs again.
-2. **Uniform-knot tolerance** (§3.1). Recommended: widths equal within a
-   relative 1e-12 of their mean. The representative interval is then built
-   at the mean width.
-3. **Dead coefficients** (§4.3). Recommended: builders keep the identity
-   layout, and `compact()` is an opt-in transform until measured.
-4. **`SpaceMatrix` forward layout** (§3.4): the crossover between unsorted and
-   sorted, to be measured; and lazy sorting.
-5. **Name of the entry point for pre-encoded `x`** (§2). Suggested:
-   `A.encoded(x_enc)`, returning a `SpaceMatrix`.
-6. **Whether `Spline` also supports `f(x)`** as an alias of `x @ f`.
-   Recommended: no, one spelling.
+Ruled 2026-10-08:
+1. **Builder oracle:** genspline's scalar builders (`Polynomial`,
+   `compute_bspline`, `compute_ispline`, `FD`), ported into `gsvk.reference`,
+   pure Python, as `KnotVector.encode` is for encode.
+2. **Knot spacing:** builders ignore it, and pieces are full period (§3.1).
+3. **Dead coefficients:** builders keep the layout (§4.3).
+4. **Sorting:** none in the first version (§3.4).
+5. **`f(x)`:** no alias of `x @ f` for now.
 
-Settled: the boundary model (the knot vector, §4, 2026-10-07) and the
+Settled before: the boundary model (the knot vector, §4, 2026-10-07) and the
 layout (§4.3, 2026-10-08). Two former open points follow from the layout:
 odd-order centered I-spline labels are genspline's (§4.4), and a bounded
 I-spline's extent is its interval count (§4.2).
+
+**Deferred:** an entry point for pre-encoded `x` (§2). It would build a
+`SpaceMatrix` from `gsvk.ENCODED` positions the caller already has, such as
+a `Fit` term's, without encoding them again. Until a caller needs it, `x @ A`
+takes world coordinates only.
