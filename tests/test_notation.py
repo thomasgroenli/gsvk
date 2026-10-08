@@ -146,7 +146,7 @@ class Notation(unittest.TestCase):
             M.update(self.dev.tensor(x2[:-1]))
 
     def test_validation(self):
-        A, C = self.A, self.C
+        A = self.A
         with self.assertRaises(TypeError):
             self.x @ A                                 # a space has no device
         with self.assertRaises(TypeError):

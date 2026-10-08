@@ -1,10 +1,11 @@
 # Spaces — design
 
-**Status: being built.** Steps 1–4 of §8 are in: `gsvk/space.py`
-(`Space1D`, `Space`, `on`, `dx`, `integral`), `gsvk/builders.py` (`bspline`,
-`ispline`) and their oracles in `gsvk.reference`, and `gsvk/spline.py`
-(`SpaceMatrix`, `Spline`, the `@` notation). The README section and sorting
-are still to come. First written 2026-09-29; rewritten
+**Status: first version built** (2026-10-08, §8 steps 1–5):
+`gsvk/space.py` (`Space1D`, `Space`, `on`, `dx`, `integral`),
+`gsvk/builders.py` (`bspline`, `ispline`) and their oracles in
+`gsvk.reference`, `gsvk/spline.py` (`SpaceMatrix`, `Spline`, the `@`
+notation), and the README's "Spaces" section. Sorting behind `SpaceMatrix`
+(§3.4) and BPX transfers (§8, "Later") come next. First written 2026-09-29; rewritten
 2026-10-08 for the knot-vector boundary model. §8 gives
 the build order, and §9 the decisions and what is deferred. The first
 version does not sort (§3.4).

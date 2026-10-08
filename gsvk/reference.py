@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._reference_builders import bspline, dx, fd, integral, integral_transform, ispline
+from ._reference_builders import (bspline, dx, fd, integral,  # noqa: F401 (the builder oracles)
+                                  integral_transform, ispline)
 from .encoded import ENCODED
 
 _f32 = np.float32

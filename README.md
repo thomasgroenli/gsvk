@@ -120,6 +120,48 @@ Results agree with the unsorted computation to float32 rounding. For
 fixed positions, resetting `r` with `copy_` from a sorted copy of `-b` is
 cheaper than another permute.
 
+### Spaces
+
+`gsvk.Space` builds the bases and axes from knot vectors, and `@` binds
+them to positions (docs/SPACES.md):
+
+```python
+KV = gsvk.KnotVector
+clamped = KV(ty).left_pad(3).right_pad(3).left_pad_inf(1).right_pad_inf(1)
+A = gsvk.Space([gsvk.bspline(KV(tx), 4),              # periodic cubic
+                gsvk.bspline(clamped, 4)])            # clamped, a saturation coefficient per side
+c = dev.tensor(coefs)                                 # (*A.shape, n_channels)
+M = x_world @ A                                       # encode once (float32 Tensor (n, ndim))
+y = M @ c                                             # f(x): a new tensor
+g = M.T @ r                                           # Aᵀ(x) r: a new tensor
+M.apply(c, d)                                         # d += f(x), as apply
+gx = M.dx(0) @ c                                      # ∂f/∂x₀ on the same encoded positions
+f = A @ c; y = x_eval @ f                             # one-shot evaluation; x_eval may be numpy
+axes, tpb = A.on(dev)                                 # what encode, apply and Term take
+```
+
+- **Boundaries are the knot vector's.** Plain knots are periodic;
+  `left_pad` / `right_pad` repeat an end knot (clamped pieces); ±∞ ghosts
+  (`left_pad_inf` / `right_pad_inf`) add saturation. SPACES.md §4.2 has
+  what each recipe computes outside the knots.
+- **Builders.** `gsvk.bspline(kv, order)` and `gsvk.ispline(kv, order,
+  bias, continuity)` return a `gsvk.Space1D`: every interval of the knot
+  vector gets pieces, with identity addressing. A `Space1D(kv, pieces,
+  table, stride, extent)` built directly covers anything else (DG, dilated
+  tables, shared patches); its construction checks the layout against the
+  knot vector.
+- **Calculus.** `A.dx(d, k)` keeps the knot vectors, so a derivative shares
+  the encoded positions. `A.integral(d)` returns the antiderivative space
+  and a coefficient transform, which raises where the spline has no
+  antiderivative in that space (SPACES.md §3.2).
+- **`@` allocates** and costs ~150 µs of host time per call at small sizes;
+  loops should use `M.apply` / `M.T.apply` or a capture. A masked position
+  reads NaN. This version does not sort, so `M.T @ r` runs the unsorted
+  adjoint ("When sorting pays").
+- **Oracles.** `gsvk.reference.bspline`, `ispline`, `dx` and `integral` are
+  genspline's scalar builders, ported with fixes to their numerics
+  (SPACES.md §6).
+
 ### Fitting
 
 `gsvk.Fit` fits a primal against terms with programmable residuals:
@@ -183,6 +225,8 @@ cg.replay()                                           # the same calls, one subm
 | `wait_idle`, `release`             | `gsvk.wait_idle()`, `gsvk.release()`                  |
 | (none)                             | `gsvk.flush()`: submit queued work without waiting    |
 | `gs_encode_host`, cpu_naive        | `gsvk.KnotVector.encode` (the encode oracle), `gsvk.reference.apply` (numpy oracle) |
+| genspline `compute_bspline`, `compute_ispline`, `Basis.dx`, `Basis.integral` | `gsvk.bspline`, `gsvk.ispline`, `Space1D.dx`, `Space1D.integral`; scalar oracles in `gsvk.reference` |
+| genspline `Matrix` / `BoundMatrix` | `x @ A` (`gsvk.SpaceMatrix`), `A @ c` (`gsvk.Spline`)  |
 | `NTM_ERR_NDIM` / `_SHAPE` / `_INVALID` / `_DEVICE_MISMATCH` | `NdimError` / `ShapeError` / `InvalidError` / `DeviceMismatchError` |
 
 Every `GS_VK_TUNED_*` knob from the C kernel works under the same name,
@@ -195,7 +239,7 @@ each default, and the driver-quirk notes.
 - **One device, several threads.** Calls from any thread are safe. Each
   device serializes its host-side work under one lock, and the GPU runs
   everything in submission order on one timeline.
-- **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`,
+- **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`, `fill_`,
   `copy_`) and `wait_idle` wait outside the device lock, so a large
   `numpy()` in one thread does not stall another thread's kernel calls. On
   an RTX 3090, an async `apply` loop went from 25–28k to 56–60k calls/s
@@ -278,8 +322,12 @@ gsvk/capture.py    Capture: calls recorded into one command buffer and replayed 
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
 gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
-gsvk/reference.py  numpy oracle of apply (cpu_naive)
+gsvk/reference.py  numpy oracle of apply (cpu_naive); re-exports the builder oracles
+gsvk/_reference_builders.py  scalar builder oracles: bspline, ispline, dx, integral
 gsvk/knot_vector.py KnotVector: knots and boundaries; encode is the oracle of gsvk.encode
+gsvk/space.py      Space1D, Space: the contract, per-device uploads, dx, integral (docs/SPACES.md)
+gsvk/builders.py   bspline, ispline: vectorized builders
+gsvk/spline.py     SpaceMatrix, Spline: the x @ A @ c notation
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
 gsvk/shaders/      GLSL sources; apply is kernel_apply_{fwd,adj}_tuned plus two shared includes
 gsvk/shaders/spirv/  committed SPIR-V builds (adjoint: plain, _af, _nosg, _grp); scripts/build_shaders.py writes them
