@@ -25,9 +25,7 @@ base[0]``. Boundaries are the knot vector's:
 from __future__ import annotations
 
 import bisect
-import itertools
 import math
-import operator
 from numbers import Number
 
 import numpy as np
@@ -48,13 +46,14 @@ class KnotVector:
     """
 
     def __init__(self, base):
-        base = [float(b) for b in np.asarray(base, np.float64).reshape(-1)]
-        if len(base) < 2:
+        a = np.asarray(base, np.float64).reshape(-1)
+        if len(a) < 2:
             raise InvalidError('KnotVector: at least 2 knots')
-        if any(math.isnan(b) for b in base):
+        if np.isnan(a).any():
             raise InvalidError('KnotVector: NaN knot')
-        if not all(itertools.starmap(operator.le, itertools.pairwise(base))):
+        if not (a[:-1] <= a[1:]).all():
             raise InvalidError('KnotVector: knots must be ordered')
+        base = a.tolist()
         if not base[-1] - base[0] > 0:
             raise InvalidError('KnotVector: the extent base[-1] - base[0] must be positive '
                                '(all-equal knots, or only ±∞ knots)')
