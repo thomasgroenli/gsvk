@@ -1057,7 +1057,9 @@ class Kernel:
         toff = np.cumsum([0] + [t.nbytes // 4 for t in tables])[:-1]
         starts = starts if levels else ()
         meta = np.zeros(ORDER_META_INTS, np.int32)
-        meta[0:6] = [n, ndim, 0, levels, keys, cells]
+        # Without windows the key map is unused, and Π table_period × extent
+        # can pass int32 (full-period tables).
+        meta[0:6] = [n, ndim, 0, levels, keys if levels else 0, cells]
         meta[_OM_BOUNDS][:levels] = windows
         for name, vals in (('pext', pext), ('tper', tper), ('order', [t.shape[1] for t in tables]),
                            ('stride', [b.stride for b in tpb]), ('toff', toff)):

@@ -184,6 +184,24 @@ class OrderStats(unittest.TestCase):
         self.assertFalse(any(t.is_alive() for t in threads), 'deadlocked')
         self.assertEqual(errors, [])
 
+    def test_adjoint_with_long_tables(self):
+        """An adjoint whose tables' periods make Π table_period × extent pass
+        int32 (here 2·65536 per dim, 2 dims): prepare's order statistics have
+        no windows and no key map, so the key count is not written (it
+        overflowed the int32 meta, as a transfer with full-period tables did)."""
+        dev, rng = self.dev, self.rng
+        period = 65536
+        tables = [rng.integers(0, 2, (period, 2)).astype(np.int32) for _ in range(2)]
+        coefs = [rng.standard_normal((1, 2, 1)).astype(np.float32) for _ in range(2)]
+        x = np.zeros((500, 2), gsvk.ENCODED)
+        x['interval'] = rng.integers(0, period, (500, 2))
+        dual = rng.standard_normal((500, 3)).astype(np.float32)
+        tpb = upload_tpb(dev, coefs, [0, 0], tables)
+        primal = dev.zeros((2, 2, 3))
+        gsvk.apply(tpb, dev.tensor(x), primal, dev.tensor(dual), adjoint=True)
+        want = ref.apply(coefs, [0, 0], tables, x, np.zeros((2, 2, 3), np.float32), dual, True)
+        np.testing.assert_allclose(primal.numpy(), want, rtol=1e-5, atol=1e-4)
+
     def test_validation(self):
         _, st, tb = self.basis((8,), (4,))
         tpb = upload_tpb(self.dev, [np.ones((8, 4, 1), np.float32)], st, tb)
