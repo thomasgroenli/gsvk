@@ -1,7 +1,8 @@
 # Spaces — design
 
-**Status: being built.** Step 1 of §8 is in `gsvk/space.py` (`Space1D`,
-`Space`, `on`); the rest is design. First written 2026-09-29; rewritten
+**Status: being built.** Steps 1 and 2 of §8 are in: `gsvk/space.py`
+(`Space1D`, `Space`, `on`), `gsvk/builders.py` (`bspline`, `ispline`) and
+their oracles in `gsvk.reference`. The rest is design. First written 2026-09-29; rewritten
 2026-10-08 for the knot-vector boundary model. §8 gives
 the build order, and §9 the decisions and what is deferred. The first
 version does not sort (§3.4).
@@ -362,6 +363,10 @@ look-back identity addressing: identity table, stride 1, extent `n`.
 
   It needs `order ≤ n` (genspline asserts; gsvk raises `InvalidError` and
   says to pad). `coef_period` is `n` (§3.1).
+
+  Each piece is computed in its own interval's local coordinate (§6, "Fix
+  on the way"): the recurrence runs once per supporting interval, and only
+  over the nodes whose support covers it.
 - **`ispline(kv, order, bias=0.0, continuity=order − 1)`.** FD-matching
   pieces: endpoint values and derivatives up to `continuity − 1` match FD
   stencils on the surrounding knots. `degp1 = 2·continuity`.
@@ -410,6 +415,10 @@ plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
   `Polynomial` dicts at about 0.33 ms per interval. On 1e4 non-uniform
   intervals, a cubic B-spline took 3.3 s and an order-4 I-spline 1.9 s
   (measured 2026-09-28). That rules them out for grids of 1e5–1e6 intervals.
+- **gsvk's** take about 1.2 µs per interval for a cubic B-spline (1.2 s at
+  1e6 non-uniform intervals, clamped with ghosts included), 3.8 µs at order
+  6, and 1.6 µs for an order-4 I-spline (measured 2026-10-08). The scalar
+  oracles in `gsvk.reference` run at genspline's speed.
 - **Precision.** Builders work in float64 in local coordinates; the upload
   casts to float32.
 
@@ -435,6 +444,29 @@ plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
   the code. gsvk follows the code: slot 0 is the function whose support ends
   on this interval.
 - **Validation** by `assert` becomes exceptions.
+- **B-spline pieces in local coordinates.** genspline runs a function's
+  recurrence in `u = x − kv[i]` and then substitutes `u = (kv[i+j] − kv[i])
+  + width·f`. On an interval much narrower than the support, that
+  substitution cancels: the error grows as `eps·(support/width)^degree`.
+  - Measured 2026-10-08: off by 1.3e-7 at order 6 on ordinary random knots
+    (width ratio 43, against the textbook recursion); an order-7 basis on an
+    interval 2353 wide among knots ~1e7 apart summed to −1.3e5 instead of 1.
+  - gsvk runs the same recurrence, with the same limit branches, in each
+    supporting interval's own `f`: every factor is `α + β·f` with
+    `|α|, |β| ≤ 1` where it matters. The pieces then match the textbook
+    recursion to ~3e-15.
+- **Exact zeros.** genspline's `Polynomial` drops `|c| < machine epsilon`,
+  an absolute threshold. With its `u` coordinates that lost real
+  coefficients at knot spacing far from 1: a cubic off by up to 25 at
+  spacing 1e5 or 1e-6, order 5 already at 1e4. gsvk drops exact zeros only;
+  in local coordinates nothing smaller matters.
+- **Unreached intervals carry zeros.** genspline leaves what the recurrence
+  gives on a zero-width interval: 1 at order 1, and at the seam of a padded
+  knot vector, where the periodic extension's `a + (b − a)` can miss `b` by
+  an ulp, pieces of an almost zero-width interval.
+- **Unbounded I-spline intervals** get their constant pieces directly;
+  genspline solved the Hermite system there and dropped the round-off with
+  its epsilon.
 
 **Leave behind:**
 - **`genspline/c/basis.py`.** It predates v9: the knot vector sits on the basis,
@@ -448,16 +480,22 @@ plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 ## 7. Testing
 
 - **Builder oracle** (decided 2026-10-08): genspline's scalar builders,
-  ported into `gsvk.reference`. The vectorized builders must match them on
-  every recipe in §4.2 and on random knot vectors, orders 1–6, ghosts and
-  padding included. The limit cases are where a textbook oracle has nothing
-  to say.
-- **Independent checks:**
-  - B-splines against de Boor's algorithm at random points on finite knot
-    vectors, interior multiplicity included;
-  - partition of unity where genspline's recipes have it;
-  - I-splines: endpoint values and derivatives up to `continuity − 1` equal
-    the FD stencils, and forward bias interpolates `c[j] = f(kv[j])`.
+  ported into `gsvk.reference` with the fixes of §6. The vectorized builders
+  must match them on every recipe in §4.2 and on random knot vectors, orders
+  1–6, ghosts and padding included. The limit cases are where a textbook
+  oracle has nothing to say. On 2026-10-08 the oracles matched genspline
+  wherever genspline is accurate: B-splines to 1.7e-16 before the
+  local-coordinate fix, I-splines to 7e-13, over 1800 cases.
+- **Independent checks** (tests/test_builders.py):
+  - B-splines against the textbook recursion on values at random points on
+    finite knot vectors, padding and interior multiplicity included, at
+    spacing 1 and 1e7;
+  - partition of unity where the recipes have it (periodic, padded, padded
+    with ghosts, two-sided ghosts; not the one-sided ghosts);
+  - pieces unchanged when the knots are scaled by 1e±9, and accurate on an
+    interval 1e-4 as wide as its neighbours;
+  - I-splines reproduce polynomials of degree ≤ order − 2 for every bias,
+    and forward bias interpolates `c[j] = f(kv[j])`; ghosts clamp.
 - **Ghosts:** ±∞ evaluates to the limit of large `x`, through the GPU encode.
 - **Dead coefficients:** on the clamped and ghost recipes, the adjoint adds
   0 to them and a finite value in them does not change the forward.

@@ -3,7 +3,8 @@
 A direct port of gs/src/internal/kernel_math.h (cpu_naive's math). Float32
 arithmetic throughout so it tracks the C oracle rather than a float64
 ideal. Operates on numpy arrays, not tensors. The encode oracle is
-:meth:`gsvk.KnotVector.encode`.
+:meth:`gsvk.KnotVector.encode`; the builder oracles are :func:`bspline` and
+:func:`ispline` (genspline's scalar builders, gsvk/_reference_builders.py).
 
     coefficients : list of (coef_period, order, degp1) float32 arrays
     strides      : list of int
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ._reference_builders import bspline, fd, ispline
 from .encoded import ENCODED
 
 _f32 = np.float32
