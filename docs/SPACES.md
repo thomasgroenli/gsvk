@@ -1,8 +1,10 @@
 # Spaces — design
 
-**Status: being built.** Steps 1–3 of §8 are in: `gsvk/space.py`
+**Status: being built.** Steps 1–4 of §8 are in: `gsvk/space.py`
 (`Space1D`, `Space`, `on`, `dx`, `integral`), `gsvk/builders.py` (`bspline`,
-`ispline`) and their oracles in `gsvk.reference`. The rest is design. First written 2026-09-29; rewritten
+`ispline`) and their oracles in `gsvk.reference`, and `gsvk/spline.py`
+(`SpaceMatrix`, `Spline`, the `@` notation). The README section and sorting
+are still to come. First written 2026-09-29; rewritten
 2026-10-08 for the knot-vector boundary model. §8 gives
 the build order, and §9 the decisions and what is deferred. The first
 version does not sort (§3.4).
@@ -103,10 +105,15 @@ Rules:
   `__matmul__`, so it needs nothing.
 - **`@` allocates.** `@` returns a new tensor and overwrites it, following
   numpy semantics (`accumulate=False`). Each new output is a new tensor uid,
-  so the prep and recording caches miss on every call: about 10–13 µs of host
-  time vs 1.5–3 µs on a hit (TUNING.md, "Host cost per `apply` call"). Hot
-  loops should use `M.apply(src, out, accumulate=...)`, which keeps gsvk's
-  accumulate-by-default convention, or a capture (CAPTURE.md).
+  so the prep and recording caches miss on every call. Measured 2026-10-08
+  (RTX 3090, 2D cubic, 64² cells):
+  - 1000 samples: `M @ c` costs ~150 µs of host time (allocation ~35 µs,
+    the NaN fill ~22 µs, the apply recorded for a new output ~80 µs),
+    `M.apply(c, d)` into a kept tensor ~7–18 µs;
+  - 1e6 samples: 196 µs against 138 µs per call, GPU time included.
+
+  Hot loops should use `M.apply(src, out, accumulate=...)`, which keeps
+  gsvk's accumulate-by-default convention, or a capture (CAPTURE.md).
 - **Hoist `M` out of loops.** `(x @ A) @ c` written inline in a loop
   re-encodes on every iteration. Hoist `M`, or use `x @ f`.
 - **Derivatives share the bound positions.**
@@ -256,7 +263,18 @@ encoded positions in the caller's order, and both directions run unsorted:
 - **Adjoint:** scatters without the grouped scatter (TUNING §1.11). README
   "When sorting pays" measures it at 0.86 ms against 0.19 ms through
   `plan.apply` (1D, 1000 cells), and 4.50 ms against 0.89 ms (3D, 16³ cells).
-- **`M.update(x_new)`** re-encodes in place.
+- **`M.update(x_new)`** re-encodes in place. `M.x_encoded` holds the
+  positions; `M.dx(d, k)` is the derivative's matrix on that same tensor, so
+  an update moves the whole bundle.
+- **Masked samples.** A position that encode masks (NaN, or ±∞ on a periodic
+  axis) reads NaN in `M @ c` and `x @ f`, as `Fit.residuals` does, and adds
+  nothing to `M.T @ r`. `@` fills its new output with NaN
+  (`Tensor.fill_`, a `vkCmdFillBuffer`) and applies with
+  `accumulate=False`, which writes every unmasked row. `M.apply` keeps
+  `gsvk.apply`'s rule: a masked row keeps what it held.
+- **Capture.** `M @ c`, `M.apply` and `M.T.apply` record into a capture and
+  replay; the first `on(dev)` of a space uploads, so it must come before
+  the block.
 
 Sorting comes later, behind the same API:
 - `SpaceMatrix` wraps a `SortPlan` and takes the sorted layout for the adjoint.

@@ -19,7 +19,7 @@ import threading
 import numpy as np
 
 from .basis import Axis, Basis1D, identity_table
-from .device import Device
+from .device import Device, Tensor
 from .errors import InvalidError, NdimError, ShapeError
 from ._reference_builders import _derivative_order, unreached
 from .knot_vector import KnotVector
@@ -360,9 +360,14 @@ class _IntegralTransform:
 
 class Space:
     """A tensor-product space: one :class:`Space1D` per dim, with
-    ``1 ≤ ndim ≤ MAX_NDIM``. Coefficient tensors are ``(*shape, n_ch)``."""
+    ``1 ≤ ndim ≤ MAX_NDIM``. Coefficient tensors are ``(*shape, n_ch)``.
+
+    ``x @ A`` is the :class:`~gsvk.SpaceMatrix` at world positions ``x``
+    (a float32 Tensor ``(n, ndim)``); ``A @ c`` the :class:`~gsvk.Spline`
+    with coefficients ``c`` (docs/SPACES.md §2)."""
 
     __slots__ = ('dims',)
+    __array_ufunc__ = None      # numpy on the left defers to __rmatmul__
 
     def __init__(self, dims):
         dims = tuple(dims)
@@ -395,6 +400,18 @@ class Space:
 
     def __repr__(self):
         return f'Space(shape={self.shape}, dims={list(self.dims)})'
+
+    def __rmatmul__(self, x):
+        from .spline import SpaceMatrix
+        if not isinstance(x, Tensor):
+            raise TypeError('x @ A: x must be a gsvk.Tensor of world positions (a space has no '
+                            f'device), got {type(x).__name__}; or evaluate once with '
+                            'x @ (A @ c)')
+        return SpaceMatrix(self, x)
+
+    def __matmul__(self, c):
+        from .spline import Spline
+        return Spline(self, c)
 
     def _dim(self, d) -> int:
         d = operator.index(d)

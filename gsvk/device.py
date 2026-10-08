@@ -1102,14 +1102,17 @@ class Device:
             return out.view(tensor.dtype).reshape(tensor.shape)
 
     def fill_zero(self, tensor: 'Tensor') -> None:
-        op = 'Tensor.zero'
+        self.fill(tensor, 0, 'Tensor.zero')
+
+    def fill(self, tensor: 'Tensor', word: int, op: str = 'Tensor.fill_') -> None:
+        """Every 32-bit word of ``tensor`` set to ``word`` (vkCmdFillBuffer)."""
         cap = getattr(self._tls, 'capture', None)
         if cap is not None:                     # recorded into the capture
             with self._lock:
                 _live(tensor, op)
                 _writable(tensor, op)
                 if tensor.nbytes:
-                    cap.fill(tensor)
+                    cap.fill(tensor, word)
                     _bump(tensor)
             return
         sync = not knobs.async_dispatch()
@@ -1122,7 +1125,7 @@ class Device:
                 self._xfer_ready(op)
                 tensor.version += 1
                 cmd = self._xfer_begin(op)
-                _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, 0)
+                _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, word)
                 # No host-visible result: under async it just queues (the
                 # timeline orders it before everything submitted later).
                 s = self._xfer_finish(cmd, op, wait=sync)
@@ -1298,6 +1301,15 @@ class Tensor:
 
     def zero(self) -> 'Tensor':
         self.device.fill_zero(self)
+        return self
+
+    def fill_(self, value) -> 'Tensor':
+        """Set every element to ``value`` (a float for a float32 tensor, an
+        integer for an int32 one), on the GPU."""
+        if self.dtype not in (np.dtype(np.float32), np.dtype(np.int32)):
+            raise InvalidError(f'Tensor.fill_: a {self.dtype} tensor (float32 or int32 only)')
+        word = int(np.asarray(value, self.dtype).reshape(()).view(np.uint32))
+        self.device.fill(self, word)
         return self
 
     def copy_(self, src: 'Tensor') -> 'Tensor':

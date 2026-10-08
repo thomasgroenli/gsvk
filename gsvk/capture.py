@@ -346,9 +346,9 @@ class Capture:
         self.barrier()
         record_fn(self.cmd)
 
-    def fill(self, t: Tensor) -> None:
+    def fill(self, t: Tensor, word: int = 0) -> None:
         self.barrier()
-        _vkCmdFillBuffer(self.cmd, t.buffer, 0, t.nbytes, 0)
+        _vkCmdFillBuffer(self.cmd, t.buffer, 0, t.nbytes, word)
         self.uses(t)
 
     def copy(self, src: Tensor, dst: Tensor) -> None:
