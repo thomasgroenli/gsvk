@@ -1,8 +1,8 @@
 # Spaces — design
 
-**Status: being built.** Steps 1 and 2 of §8 are in: `gsvk/space.py`
-(`Space1D`, `Space`, `on`), `gsvk/builders.py` (`bspline`, `ispline`) and
-their oracles in `gsvk.reference`. The rest is design. First written 2026-09-29; rewritten
+**Status: being built.** Steps 1–3 of §8 are in: `gsvk/space.py`
+(`Space1D`, `Space`, `on`, `dx`, `integral`), `gsvk/builders.py` (`bspline`,
+`ispline`) and their oracles in `gsvk.reference`. The rest is design. First written 2026-09-29; rewritten
 2026-10-08 for the knot-vector boundary model. §8 gives
 the build order, and §9 the decisions and what is deferred. The first
 version does not sort (§3.4).
@@ -189,8 +189,10 @@ Transforms return new spaces:
   by `width**-k`, the world-coordinate chain rule from genspline's
   `Basis._derivative`.
   - On an unbounded interval the scale is `∞**-k = 0`: the derivative past a
-    ghost knot is 0. Zero-width intervals are skipped, as genspline does.
-  - Unchanged: `kv`, `coef_period`, `table`, `stride` and `extent`.
+    ghost knot is 0. Unreached intervals carry zeros.
+  - The pieces become full period, `coef_period = n`: each interval scales by
+    its own width (knot spacing is not inspected, §3.1). `dx(0)` is the space.
+  - Unchanged: `kv`, `table`, `stride` and `extent`.
   - `degp1` shrinks by `k` (to no less than 1).
   - Because the addressing stays identical, a derivative bundle can share one
     set of encoded positions now and one fused apply later (v10_plan §3, and
@@ -199,9 +201,35 @@ Transforms return new spaces:
   antiderivative basis plus the coefficient transform, a weighted forward
   cumsum. It changes the order and therefore the addressing, so it returns
   `(space, transform)`.
-  - The transform requires a zero coefficient wherever a basis function's
-    integral is infinite (a saturation coefficient), as genspline asserts.
-    It raises `InvalidError` instead.
+  - **Basis.** New function `i` is `A_{i−1}/K_{i−1} − A_i/K_i`, with `A_c(x)`
+    function `c`'s integral up to `x` and `K_c` its full integral; a function
+    with `K = 0` or `∞` has no `A/K` term. It needs the builders' layout
+    (identity table, stride 1, extent `n`).
+  - **Transform.** `transform(c, c0=0.0)` walks `c'[i+1] = c'[i] + c[i]·K[i]`
+    around the cycle of coefficients, from just after a *break* (a function
+    with `K = 0` or `∞`), with `c'` there `c0`. A saturating function
+    (`K = ∞`) must have `c = 0`.
+  - **Which antiderivatives the space holds.** The cycle has one link more
+    than the walk sets, and next to a break the new basis does not return to
+    0. So the old spline has an antiderivative in the new space only under
+    conditions that depend on the space. Measured on the builders' recipes
+    (2026-10-08):
+
+    | Space (order 4 unless noted) | `Σ c K ≠ 0` | `c0 ≠ 0` |
+    |---|---|---|
+    | B- or I-spline, periodic | no (no periodic antiderivative) | yes |
+    | B-spline, padded (still periodic) | no | no |
+    | B-spline, one ghost, padded or not; `right_pad_inf(3)` | no (the ghost closes the line) | no |
+    | B-spline, ghosts both sides (one or two each, padded or not) | yes: `∫` from −∞ | no |
+    | I-spline, one ghost | no | no |
+    | I-spline, one ghost each side, centered | no (functions wrap through the ghosts) | no |
+    | I-spline, ghosts both sides: forward bias, order 3, or two ghosts each | yes | no |
+
+    The transform checks its result (the closing link, and continuity at
+    every knot `x` reaches) and raises `InvalidError` where there is none,
+    rather than return a spline that is not an antiderivative.
+  - **I-splines** can have functions that integrate to almost 0; `A/K` then
+    amplifies rounding (pieces up to ~5e4 at order 6).
 
 ### 3.3 Device residency
 
@@ -467,6 +495,16 @@ plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 - **Unbounded I-spline intervals** get their constant pieces directly;
   genspline solved the Hermite system there and dropped the round-off with
   its epsilon.
+- **The integral transform** starts its walk just after a break, not at 0.
+  genspline's start at 0 leaves the link from function `n − 1` back to 0
+  open: unless `Σ c K = 0` or `K_{n−1}` is 0 or ∞, its antiderivative's
+  derivative was wrong over function `n − 1`'s whole support (not only "at
+  the wraparound", as its docstring says). gsvk also checks the result
+  (§3.2). genspline's "with bilateral ±∞ ghosts this is moot" holds for its
+  B-spline recipes, where the last function saturates, but not for
+  I-splines.
+- **`K < 0`.** An I-spline function can integrate to a negative `K`;
+  genspline keeps its `A/K` term, and so does gsvk (`K ≠ 0`, finite).
 
 **Leave behind:**
 - **`genspline/c/basis.py`.** It predates v9: the knot vector sits on the basis,

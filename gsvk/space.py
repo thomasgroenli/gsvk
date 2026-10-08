@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import math
 import operator
 import threading
 
@@ -20,6 +21,7 @@ import numpy as np
 from .basis import Axis, Basis1D, identity_table
 from .device import Device
 from .errors import InvalidError, NdimError, ShapeError
+from ._reference_builders import _derivative_order, unreached
 from .knot_vector import KnotVector
 from .validate import MAX_NDIM
 
@@ -166,10 +168,194 @@ class Space1D:
         """The table is the LOOKBACK identity ``[[0 .. order-1]]``."""
         return self.period == 1 and np.array_equal(self.table[0], np.arange(self.order))
 
+    def _full(self) -> np.ndarray:
+        """The pieces of every interval, ``(n, order, degp1)``."""
+        return self.pieces[np.arange(self.n) % self.coef_period]
+
+    def _widths(self) -> np.ndarray:
+        b = np.asarray(self.kv.base)
+        with np.errstate(invalid='ignore'):
+            return b[1:] - b[:-1]
+
+    def dx(self, k: int = 1) -> 'Space1D':
+        """The k-th world derivative (genspline's ``Basis.dx``): each piece
+        differentiated k times in f and scaled by its interval's
+        ``width ** -k``. The pieces become full period (each interval has its
+        own width); ``degp1`` drops by k, to no less than 1. The knot vector,
+        table, stride and extent are unchanged, so a derivative shares the
+        encoded positions. An unbounded interval's derivative is 0."""
+        k = _derivative_order(k)
+        if k == 0:
+            return self
+        P = self._full()
+        g = self.degp1
+        out = np.zeros((self.n, self.order, max(g - k, 1)))
+        if k < g:
+            out[:, :, :g - k] = P[:, :, k:] * np.array([math.perm(q, k) for q in range(k, g)])
+        with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+            out *= (self._widths() ** -k)[:, None, None]
+        out[unreached(self.kv)] = 0.0
+        return Space1D(self.kv, out, self.table, self.stride, self.extent)
+
+    def integral(self):
+        """The antiderivative space and its coefficient transform
+        (genspline's ``Basis.integral``): ``(space, transform)``.
+
+        The space has order ``order + 1`` and ``degp1 + 1`` on the same knot
+        vector; its basis function ``i`` is ``A_{i-1}/K_{i-1} - A_i/K_i``,
+        with ``A_c(x)`` function c's integral up to x and ``K_c`` its full
+        integral. ``transform(c, c0=0.0, axis=0)`` maps coefficients along
+        ``axis`` to the new space's; with them, the new spline is the old
+        one's antiderivative, ``c0`` setting the integration constant where
+        the space has one. A function with ``K = ∞`` (one that saturates on
+        an unbounded interval) must have ``c = 0``. The transform raises
+        :class:`InvalidError` when the spline has no antiderivative in the
+        new space (see :class:`_IntegralTransform`).
+
+        Needs the builders' layout: identity table, stride 1, extent ``n``.
+        ``transform.K`` holds K.
+        """
+        n, p, g = self.n, self.order, self.degp1
+        if not (self.identity and self.stride == 1 and self.extent == n):
+            raise InvalidError('Space1D.integral: needs identity addressing, stride 1 and '
+                               f'extent = n (the builders\' layout), got {self!r}')
+        P = self._full()
+        width = self._widths()
+        finite = np.isfinite(width)
+        with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+            # A_loc[I, idx]: the piece's antiderivative from f = 0, in world
+            # units (0 on an unbounded interval, where only R counts).
+            A_loc = np.zeros((n, p, g + 1))
+            A_loc[:, :, 1:] = P / np.arange(1, g + 1)
+            A_loc[finite] *= width[finite][:, None, None]
+            A_loc[~finite] = 0.0
+            # Q[I, idx]: the piece's integral over interval I; ∞ for a non-zero
+            # piece on an unbounded interval.
+            Q = np.where(P.any(axis=2),
+                         np.where(finite[:, None], A_loc.sum(axis=2), np.inf), 0.0)
+            # Walk each function c over its support, intervals c - p + 1 + o at
+            # slot p - 1 - o: R[I, idx] is function (I + idx)'s integral up to
+            # the start of I, and K its full integral.
+            R = np.zeros((n, p))
+            running = np.zeros(n)
+            for o in range(p):
+                s, idx = o - p + 1, p - 1 - o
+                R[:, idx] = np.roll(running, s)
+                running = running + np.roll(Q[:, idx], -s)
+            K = running
+            out = np.zeros((n, p + 1, g + 1))
+
+            def ratio(idx, Kc):
+                """A_c / K_c on each interval, for the function in slot idx."""
+                a = A_loc[:, idx].copy()
+                a[:, 0] += R[:, idx]
+                ok = (Kc != 0) & np.isfinite(Kc)
+                return np.where(ok[:, None], a * (1.0 / Kc)[:, None], 0.0)
+
+            for idx in range(p + 1):
+                k_new, k_prev = np.roll(K, -idx), np.roll(K, 1 - idx)
+                new = ratio(idx, k_new) if idx < p else 0.0
+                if idx == 0:
+                    prev = np.zeros((n, g + 1))
+                    prev[:, 0] = ((k_prev != 0) & np.isfinite(k_prev)) * 1.0
+                else:
+                    prev = ratio(idx - 1, k_prev)
+                out[:, idx] = prev - new
+        out[unreached(self.kv)] = 0.0
+        space = Space1D(self.kv, out)
+        return space, _IntegralTransform(K, space)
+
     def __repr__(self):
         return (f'Space1D(n={self.n}, order={self.order}, degp1={self.degp1}, '
                 f'coef_period={self.coef_period}, period={self.period}, '
                 f'stride={self.stride}, extent={self.extent})')
+
+
+class _IntegralTransform:
+    """``transform(c, c0=0.0, axis=0)`` of :meth:`Space1D.integral`.
+
+    The walk ``c'[i+1] = c'[i] + c[i] K[i]`` goes around the cycle of
+    coefficients from just after a break (a function with ``K = 0`` or
+    ``∞``), ``c'`` there being ``c0`` (gsvk.reference.integral_transform).
+    The result is then checked: the cycle's closing link, and the new
+    spline's continuity at every knot x reaches. Whether the old spline has
+    an antiderivative in the new space depends on the space: a periodic one
+    needs ``Σ c K = 0``; padding and ghosts pin the constant (``c0 = 0``),
+    and some of them also need ``Σ c K = 0`` (the table in docs/SPACES.md
+    §3.2). Where it has none, this raises :class:`InvalidError` rather than
+    return a spline that is not one.
+    """
+
+    def __init__(self, K: np.ndarray, space: Space1D):
+        self.K = K
+        K.flags.writeable = False
+        self.space = space
+        # Boundaries between consecutive intervals x reaches, in cyclic
+        # order; the new spline's value just before (f = 1) and just after
+        # (f = 0) each one, as weights on c'. Two ghosts meet at infinity,
+        # where nothing is checked.
+        n, P = space.n, space.pieces
+        base = np.asarray(space.kv.base)
+        R = np.flatnonzero(~unreached(space.kv))
+        nxt = np.roll(R, -1)
+        meet = ~((base[R + 1] == np.inf) & (base[nxt] == -np.inf))
+        I1, I2 = R[meet], nxt[meet]
+        slots = np.arange(P.shape[1])
+        self._left = ((I1[:, None] + slots) % n, P[I1].sum(axis=2))
+        self._right = ((I2[:, None] + slots) % n, P[I2, :, 0])
+        self._where = np.where(np.isfinite(base[I1 + 1]), base[I1 + 1], base[I2])
+
+    def __call__(self, c, c0=0.0, axis: int = 0) -> np.ndarray:
+        K = self.K
+        n = len(K)
+        c = np.moveaxis(np.asarray(c, np.float64), axis, 0)
+        if c.shape[0] != n:
+            raise ShapeError(f'integral transform: {c.shape[0]} coefficients along axis {axis}, '
+                             f'expected {n}')
+        Kb = K.reshape((-1,) + (1,) * (c.ndim - 1))
+        sat = ~np.isfinite(Kb)
+        if (np.broadcast_to(sat, c.shape) & (c != 0)).any():
+            raise InvalidError('integral transform: a coefficient whose function saturates '
+                               '(infinite integral) must be 0')
+        with np.errstate(invalid='ignore'):
+            step = np.where(sat, 0.0, c * Kb)
+        breaks = np.flatnonzero((K == 0) | ~np.isfinite(K))
+        start = (int(breaks[-1]) + 1) % n if len(breaks) else 0
+        rolled = np.roll(step, -start, axis=0)
+        # c'[start] = c0, then one sequential cumsum around the cycle.
+        out = np.cumsum(np.concatenate([np.broadcast_to(c0, (1,) + c.shape[1:]), rolled[:-1]]),
+                        axis=0)
+        scale = np.abs(rolled).sum(axis=0) + np.abs(c0)
+        if not len(breaks):
+            # The closing link, from n - 1 back to 0: Σ c K.
+            if (np.abs(out[-1] + rolled[-1] - out[0]) > 1e-9 * scale).any():
+                raise InvalidError('integral transform: a periodic spline has a periodic '
+                                   'antiderivative only if its integral over the period, '
+                                   'Σ c K, is 0')
+        out = np.roll(out, start, axis=0)
+        self._check_continuous(out, scale)
+        return np.moveaxis(out, 0, axis)
+
+    def _check_continuous(self, cc, scale):
+        """The jump at each boundary against the terms there, and against
+        the fibre's size (|c0| + Σ|c K|) where those are all about 0."""
+        flat = cc.reshape(len(cc), -1)
+        scale = np.broadcast_to(scale, cc.shape[1:]).reshape(-1)
+        (il, wl), (ir, wr) = self._left, self._right
+        jump = np.zeros((len(il), flat.shape[1]))
+        size = np.zeros_like(jump)
+        for k in range(il.shape[1]):
+            a, b = wl[:, k, None] * flat[il[:, k]], wr[:, k, None] * flat[ir[:, k]]
+            jump += a - b
+            size += np.abs(a) + np.abs(b)
+        bad = np.abs(jump) > 1e-9 * (size + scale) + 1e-300
+        if bad.any():
+            b = int(np.flatnonzero(bad.any(axis=1))[0])
+            raise InvalidError(
+                f'integral transform: no antiderivative of this spline in the integral space: '
+                f'it would jump by {float(jump[b][bad[b]][0])!r} at x = {float(self._where[b])!r}. '
+                'Depending on its knot vector and basis, the space pins the constant (c0 = 0) '
+                'or needs Σ c K = 0 (docs/SPACES.md §3.2)')
 
 
 class Space:
@@ -209,6 +395,29 @@ class Space:
 
     def __repr__(self):
         return f'Space(shape={self.shape}, dims={list(self.dims)})'
+
+    def _dim(self, d) -> int:
+        d = operator.index(d)
+        if not 0 <= d < self.ndim:
+            raise InvalidError(f'Space: dim {d} out of range for {self.ndim} dims')
+        return d
+
+    def dx(self, d: int, k: int = 1) -> 'Space':
+        """The space with dim d differentiated k times (:meth:`Space1D.dx`):
+        same shape and knot vectors, so the same encoded positions."""
+        d = self._dim(d)
+        dims = list(self.dims)
+        dims[d] = dims[d].dx(k)
+        return Space(dims)
+
+    def integral(self, d: int):
+        """``(space, transform)``: dim d integrated (:meth:`Space1D.integral`),
+        and ``transform(c, c0=0.0)`` for coefficient arrays ``(*shape, n_ch)``,
+        along axis d."""
+        d = self._dim(d)
+        dims = list(self.dims)
+        dims[d], t = dims[d].integral()
+        return Space(dims), lambda c, c0=0.0: t(c, c0, axis=d)
 
     def on(self, dev: Device) -> tuple[list[Axis], list[Basis1D]]:
         """``(axes, tpb)`` on ``dev``, for :func:`gsvk.encode` and

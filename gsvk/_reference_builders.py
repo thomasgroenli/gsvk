@@ -51,7 +51,8 @@ import numpy as np
 from .errors import InvalidError
 from .knot_vector import KnotVector
 
-__all__ = ['bspline', 'ispline', 'fd', 'poly_matrix', 'unreached']
+__all__ = ['bspline', 'dx', 'fd', 'integral', 'integral_transform', 'ispline', 'poly_matrix',
+           'unreached']
 
 
 class _Poly(dict):
@@ -294,3 +295,141 @@ def ispline(kv, order, bias: float = 0.0, continuity=None) -> np.ndarray:
         else:
             pieces[i, 1:, 0] = fd(stencil(i + 1), 0)    # [−∞, rhs)
     return pieces
+
+
+def _derivative_order(k) -> int:
+    if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or k < 0:
+        raise InvalidError(f'dx: the derivative order must be an integer >= 0, got {k!r}')
+    return int(k)
+
+
+def _local(pieces, I):
+    """Interval I's pieces as _Poly, per slot."""
+    return [_Poly.of(dict(enumerate(row))) for row in pieces[I % pieces.shape[0]]]
+
+
+def dx(kv, pieces, k: int = 1) -> np.ndarray:
+    """genspline's ``Basis.dx[k]``: the k-th world derivative of each piece,
+    ``d^k/df^k`` times ``width ** -k``, ``(n, order, max(degp1 - k, 1))``.
+    Full period: each interval's pieces scale by its own width. An unbounded
+    interval scales by 0; an unreached one carries zeros."""
+    kv = _kv(kv)
+    k = _derivative_order(k)
+    n = kv.n_intervals
+    pieces = np.asarray(pieces, np.float64)
+    order, degp1 = pieces.shape[1:]
+    out = np.zeros((n, order, max(degp1 - k, 1)))
+    skip = unreached(kv)
+    for I in range(n):
+        if skip[I]:
+            continue
+        scale = (kv[I + 1] - kv[I]) ** (-k)
+        for idx, p in enumerate(_local(pieces, I)):
+            d = p
+            for _ in range(k):
+                d = _Poly.of({e - 1: e * c for e, c in d.items() if e > 0})
+            if d:
+                out[I, idx] = (d * scale).dense(out.shape[2])
+    return out
+
+
+def integral(kv, pieces):
+    """genspline's ``Basis.integral``: the order ``p + 1`` antiderivative
+    pieces, ``(n, order + 1, degp1 + 1)``, and ``K``, each basis function's
+    full integral (``inf`` for one that saturates on an unbounded interval).
+
+    New basis function ``i`` is ``A_{i-1}/K_{i-1} - A_i/K_i``, with ``A_c(x)``
+    the integral of function ``c`` up to x; with the coefficients from
+    :func:`integral_transform`, the new spline is the antiderivative of the
+    old one. Needs genspline's layout: identity addressing, extent ``n``.
+    """
+    kv = _kv(kv)
+    pieces = np.asarray(pieces, np.float64)
+    n = kv.n_intervals
+    p = pieces.shape[1]
+    degp1 = pieces.shape[2]
+    polys = [_local(pieces, I) for I in range(n)]
+    width = [kv[I + 1] - kv[I] for I in range(n)]
+    skip = unreached(kv)
+
+    def anti(poly):
+        return _Poly.of({e + 1: c / (e + 1) for e, c in poly.items()})
+
+    # R[j, idx]: the integral of function (j + idx) mod n up to kv[j]; K[c]:
+    # its full integral (an I-spline's can be negative). A non-zero piece on
+    # an unbounded interval makes it ∞; a function with K = 0 or ∞ has no
+    # A/K term.
+    R = np.zeros((n, p))
+    K = np.zeros(n)
+    for c in range(n):
+        running = 0.0
+        for o in range(p):
+            j = (c - p + 1 + o) % n
+            idx = p - 1 - o
+            R[j, idx] = running
+            poly = polys[j][idx]
+            if poly:
+                if not math.isfinite(width[j]):
+                    running = math.inf
+                else:
+                    running += sum((anti(poly) * width[j]).values())
+        K[c] = running
+
+    def ratio(I, idx, Kc):
+        """A_c / K_c on interval I for function c in slot idx."""
+        local = anti(polys[I][idx]) * width[I] if math.isfinite(width[I]) else _Poly()
+        return (_Poly.of({0: R[I, idx]}) + local) * (1.0 / Kc)
+
+    out = np.zeros((n, p + 1, degp1 + 1))
+    for I in range(n):
+        if skip[I]:
+            continue
+        for idx in range(p + 1):
+            c_new, c_prev = (I + idx) % n, (I + idx - 1) % n
+            new = _Poly()
+            if idx < p and K[c_new] != 0 and math.isfinite(K[c_new]):
+                new = ratio(I, idx, K[c_new])
+            prev = _Poly()
+            if K[c_prev] != 0 and math.isfinite(K[c_prev]):
+                prev = _Poly.of({0: 1.0}) if idx == 0 else ratio(I, idx - 1, K[c_prev])
+            out[I, idx] = (prev + new * -1.0).dense(degp1 + 1)
+    return out, K
+
+
+def integral_transform(c, K, c0: float = 0.0) -> np.ndarray:
+    """The integral's coefficient transform: ``c'[i+1] = c'[i] + c[i] K[i]``
+    around the cycle of coefficients, ``c0`` where the walk starts.
+
+    The new spline's derivative telescopes to the old spline only where
+    every link holds, and a cycle has one link too many. genspline always
+    starts at 0 and leaves the link from ``n - 1`` back to 0 open: unless
+    ``Σ c K = 0``, its antiderivative was wrong over function ``n - 1``'s
+    whole support. Here the walk starts just after a break, a function with
+    ``K = 0`` (identically 0) or ``K = ∞`` (saturating): there the open link
+    multiplies nothing. Padded and ghost knot vectors have breaks. A plainly
+    periodic space has none, and has a (periodic) antiderivative only if
+    ``Σ c K = 0``; otherwise this raises. A saturating function's ``c`` must
+    be 0: its antiderivative grows without bound.
+    """
+    c = np.asarray(c, np.float64)
+    n = len(K)
+    for i in range(n):
+        if not math.isfinite(K[i]) and c[i] != 0:
+            raise InvalidError(f'integral: coefficient {i} saturates (infinite integral) and '
+                               'must be 0')
+    breaks = [i for i in range(n) if K[i] == 0 or not math.isfinite(K[i])]
+    if breaks:
+        start = (breaks[-1] + 1) % n
+    else:
+        start = 0
+        total = sum(c[i] * K[i] for i in range(n))
+        bound = 1e-9 * (sum(abs(c[i] * K[i]) for i in range(n)) + abs(c0))
+        if abs(total) > bound:
+            raise InvalidError(f'integral: a periodic spline has a periodic antiderivative only '
+                               f'if its integral over the period, Σ c K = {total!r}, is 0')
+    out = np.empty(n)
+    out[start] = c0
+    for m in range(n - 1):
+        i = (start + m) % n
+        out[(i + 1) % n] = out[i] if not math.isfinite(K[i]) else out[i] + c[i] * K[i]
+    return out
