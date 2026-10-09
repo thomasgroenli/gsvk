@@ -124,7 +124,7 @@ FIT_META_TOTAL = FIT_MAX_NDIM * FIT_MAX_VAR
 # Loss reduction (kernel_fit_loss): the fit layout's bindings 1 (out), 2
 # (saved) and 9 (partials); its own spec ids. LOSS_WG lanes a workgroup.
 FIT_LOSS_SPEC = (('loss_mode', 0), ('loss_n', 1), ('loss_nsave', 2), ('loss_m', 3),
-                 ('loss_part0', 4), ('loss_nparts', 5))
+                 ('loss_part0', 4), ('loss_nparts', 5), ('loss_col0', 6), ('loss_rho', 7))
 FIT_LOSS_SPEC_FIELDS = tuple(f for f, _ in FIT_LOSS_SPEC)
 FIT_LOSS_SPEC_IDS = tuple(i for _, i in FIT_LOSS_SPEC)
 FIT_LOSS_WG = 256

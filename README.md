@@ -210,6 +210,18 @@ A term's N tpbs share one walk over the combos per pass: 0.32–0.33× the cost 
 N separate forward and adjoint applies at N = 4, and 0.23–0.25× for 3D
 Navier–Stokes (TUNING §9).
 
+A residual's loss is ½r² unless the term gives it another, ρ(r, p, k),
+in the same language (docs/LOSS.md): robust data terms, or an aliased
+reading's wrapped Gaussian. The gradient is Jᵀψ with ψ = ρ' derived by the
+tracer; `hvp` and `diagonal` use JᵀWJ, W the loss's Gauss–Newton weight
+(default 1):
+
+```python
+cauchy = lambda r, p, k: 0.5 * k.c2 * ops.log1p(r * r / k.c2)
+data = gsvk.Term([[B, B]], lambda E, p, k: [E[0][0] - p[0]], x_data, y,
+                 consts={'c2': 0.01}, loss=cauchy)    # or loss=[cauchy, None, ...]
+```
+
 ### Vector programs
 
 `gsvk.Map` runs a program in the same language element by element over

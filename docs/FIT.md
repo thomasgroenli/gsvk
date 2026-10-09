@@ -25,19 +25,25 @@ fit = gsvk.Fit(primal, [data, pde])
 fit.scaling()                             # D: the Jacobi scaling (once per positions / payload)
 for _ in range(500):
     fit.step(omega=1.5)                   # primal -= omega * grad / D, on the GPU
-print(fit.loss())                         # 1/2 sum of every residual squared (GPU)
+print(fit.loss())                         # sum of every residual's loss: 1/2 r^2 here (GPU)
 
 fit.gradient(g)                           # or: g += d loss / d primal, for your own optimiser
-fit.hvp(v, Hv)                            # Hv += J^T J v at that gradient's primal (CG)
-fit.diagonal(d)                           # d += diag(J^T J) there (Marquardt, Jacobi)
+fit.hvp(v, Hv)                            # Hv += J^T W J v at that gradient's primal (CG)
+fit.diagonal(d)                           # d += diag(J^T W J) there (Marquardt, Jacobi)
 fit.set_consts(1, w=0.5)                  # constants change without recompiling
 ```
 
-- **`Term(tpbs, program, x, payload=None, consts=None)`**
+- **`Term(tpbs, program, x, payload=None, consts=None, loss=None)`**
   - `tpbs`: a list of tpbs, each a list of `Basis1D` per primal dim.
   - `x`: `(n, ndim)` `gsvk.ENCODED` positions.
   - `payload`: `(n, P)` float32, rows in `x`'s order.
   - `consts`: `{name: value}`.
+  - `loss`: each residual's loss ρ(r), by default ½r² (docs/LOSS.md). A
+    callable `loss(r, p, k) -> rho` or `-> (rho, W)` for every residual, or
+    a list with one per residual (`None` for ½r²), written in the program
+    language. The gradient is Jᵀψ with ψ = ρ'(r), which the tracer derives.
+    `hvp`, `diagonal` and `scaling` use JᵀWJ, W the loss's Gauss–Newton
+    weight, by default 1.
 - **`Fit(primal, terms)`** traces every program and builds the pipelines.
   Calls record their passes once and resubmit them, like `apply`; they return
   once the work is queued.
@@ -52,8 +58,8 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
     Masking only comes from x, so the fit cannot drop a sample by driving
     its residual to NaN. Mask a missing observation by giving its x a NaN
     fraction.
-- **`loss(out=None)`** is 1/2 Σ r² over every term at the current primal,
-  reduced on the GPU (§4).
+- **`loss(out=None)`** is Σ ρ(r) over every term, sample and residual at
+  the current primal (½ Σ r² without losses), reduced on the GPU (§4).
   - The forwards run only if their inputs (primal, positions, bases,
     payload, constants) changed since the last forward. After `gradient`,
     `loss` only reduces.
@@ -61,13 +67,14 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
     tensor, it writes (hi, lo), the loss being hi + lo, and returns without
     waiting.
 - **`gradient(out, accumulate=True)`**: `out (+)= ∂loss/∂primal`.
-- **`hvp(v, out, accumulate=True)`**: `out (+)= JᵀJ v`, the loss's
+- **`hvp(v, out, accumulate=True)`**: `out (+)= JᵀWJ v`, the loss's
   Gauss–Newton matrix times v, with J (every residual's Jacobian in the
-  primal) at the primal of the last forward pass: `residuals`, `loss`,
-  `gradient` or `scaling`. If the primal, a term's `x` or a basis has
-  changed since (`step` included), the call runs the forwards first. See §3.
-- **`diagonal(out, accumulate=True)`**: `out (+)= diag(JᵀJ)`, per
-  coefficient Σ over samples and residuals of (∂r/∂c_i)², at the same J as
+  primal) and W (each residual's loss weight, 1 for ½r²) at the primal of
+  the last forward pass: `residuals`, `loss`, `gradient` or `scaling`. If
+  the primal, a term's `x` or a basis has changed since (`step` included),
+  the call runs the forwards first. See §3.
+- **`diagonal(out, accumulate=True)`**: `out (+)= diag(JᵀWJ)`, per
+  coefficient Σ over samples and residuals of W (∂r/∂c_i)², at the same J as
   `hvp` (and with the same rule for running the forwards). This is the
   diagonal Marquardt damping and a Jacobi preconditioner need. `scaling`
   is a bound on the matrix's absolute row sums, not its diagonal.
@@ -84,7 +91,8 @@ a plan, pass `plan.x_sorted` as `x` and the payload in the same order:
 ```python
 from gsvk import ops
 
-def program(E, p, k):          # returns a list of residuals; loss = 1/2 sum r^2
+def program(E, p, k):          # returns a list of residuals; loss = 1/2 sum r^2,
+                               # or each residual's Term(loss=...)
     E[j][c]    # tpb j of the term applied to primal channel c at the sample
     p[i]       # payload column i
     k.name     # a constant from the term's consts
@@ -177,6 +185,19 @@ adds two:
 `diagonal` adds a third, jacobian: the sample's nonzero ∂r_m/∂E_e,
 grouped by residual and channel.
 
+**Losses** (docs/LOSS.md). A residual's loss ρ(r, p, k) is traced on the
+program's graph, with a leaf for r:
+- the forward also stores ρ for each residual of the term (½r² for its
+  plain ones), after the saved jet entries;
+- the backward seeds the reverse sweep with ψ = ρ'(r) instead of r: the
+  loss's own reverse sweep, on the saved r;
+- the hvp seeds it with W·y; the jacobian and scaling tapes seed it with
+  √W, so their J is √W·J. W is recomputed from the saved r.
+
+With the default W = 1 the products by 1 fold, and the tangent, hvp,
+jacobian and scaling tapes are word for word a plain term's. A linear
+program needs no forward before `hvp` or `diagonal` unless a W depends on r.
+
 Every adjoint tape also has a **per-tap phase**: instructions that run once
 per tap and turn G and the tap's weight in each tpb into the values
 scattered per channel. The tracer writes it (`_trace.tap_phase`):
@@ -260,11 +281,14 @@ D_i = Σ_s Σ_m ( Σ_e |J_me| |w_e(i)| ) · ( Σ_e |J_me| Σ_k |w_e(k)| )
 ```
 
 Each factor bounds |∂r_m/∂c_i| and Σ_k |∂r_m/∂c_k| by the triangle
-inequality, and is exact when one jet entry reaches the coefficient.
+inequality, and is exact when one jet entry reaches the coefficient. With a
+loss, residual m's product carries its weight W_m (J is √W_m·J in both
+factors), so D bounds JᵀWJ.
 
 - **Why this D:** by Gershgorin, the eigenvalues of D⁻¹JᵀJ are at most 1,
   so omega in (0, 2) is stable for a linear program with any signs: data
-  terms, derivatives and coupled residuals alike.
+  terms, derivatives and coupled residuals alike. With a loss whose
+  ρ'' ≤ W (LOSS §3), omega ≤ 1 lowers the loss at every step.
 - **How it is computed:** the per-entry row sums `Σ_k |w_e(k)|` are exact
   products of per-dim sums of |pieces|, computed on the GPU.
 - **Nonlinear programs:** D depends on the primal, so call `scaling()`
@@ -277,6 +301,10 @@ term sum r² over their samples, then one workgroup sums the partials.
   float32 residuals without a float64 capability. Each square rounds once in
   float32 and all are positive, so the loss is within 6e-8 relative of the
   exact sum of the residuals' squares (1e-9 typical).
+- **With losses**, a term's pass sums 2ρ from the forward's ρ columns
+  instead (exact for the plain residuals' ½r², so their bits are the same).
+  Each ρ rounds once, and the bound is relative to Σ|ρ|: write ρ with
+  ρ(0) = 0 (LOSS §5.4).
 - **Reproducible:** the order of every addition follows from the sizes, with
   no atomics, so the same residuals give the same bits. An LM gain ratio or
   a stopping test then compares two losses with no reduction-order noise.

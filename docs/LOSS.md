@@ -1,6 +1,9 @@
 # Per-residual losses — design
 
-**Status: design; decisions open (§8).**
+**Status: first version built** (2026-10-09; decisions in §8): `Term(loss=...)`
+(`gsvk/fit.py`), the loss's graphs and tapes (`gsvk/_trace.py`), ρ columns in
+`kernel_fit_loss`, `reference.fit_term(loss=...)`, `tests/test_loss.py`, FIT.md
+and the README.
 
 A term's loss is ½ Σ r² today. Clients need other losses per residual:
 - **vkjet's wrapped rows.** An aliased Doppler reading asserts r ≡ 0 (mod m),
@@ -147,28 +150,39 @@ state:
 
 | Tape | Today | With a loss on residual m |
 |---|---|---|
-| forward | saves r, then the jet entries the backward reads | also stores ρ_m(r_m), in a column after them |
+| forward | saves r, then the jet entries the backward reads | also stores ρ for every residual of the term, after them |
 | backward (`gradient`) | seeds the reverse sweep with r_m | seeds it with ψ_m(r_m) |
 | tangent (`hvp`, first half) | y = Jv | unchanged |
 | hvp (second half) | seeds with y_m | seeds with W_m(r_m)·y_m |
 | jacobian (`diagonal`) | J_me | √W_m·J_me (the per-tap phase squares it) |
 | scaling | Σ_m \|J_me\| a_m | Σ_m W_m \|J_me\| a_m |
-| loss pass | ½ Σ r² | ½ Σ r² over plain residuals, plus Σ ρ over the column |
+| loss pass | ½ Σ r² | ½ Σ 2ρ over the ρ columns |
 
 The graph folds products by a literal 1. With W = 1, the tangent, hvp,
 jacobian and scaling tapes are therefore word for word today's. Such a loss
 costs ψ in the backward and one stored float per residual in the forward.
 
+**ρ for every residual.** A term with any loss stores ρ for all its
+residuals, ½r² for its plain ones, so the loss pass reads one block of
+columns (`LOSS_COL0`, `LOSS_RHO`). ½r² is computed as 0.5·(r·r): r·r rounds
+once and the half is exact, so the pass's 2ρ is the plain term's r², bit
+for bit.
+
+**Linearisation.** A linear program's `hvp` and `diagonal` skip the forward
+(J is constant). A W that depends on r reads the saved r, so such a term
+runs the forward first when the primal has moved (`Trace.reads_lin`), in a
+capture's replay too.
+
 ### 5.3 Saved state
 
-The saved row is [r (M) | saved jet entries | ρ (one per loss residual)].
+The saved row is [r (M) | saved jet entries | ρ (M), with a loss].
 - **ψ and W are recomputed** from r in each tape that needs them, not
   saved. The tapes are straight-line code, and the adjoint's cost is its
   traffic, not its arithmetic (FIT §6, minimal saved state).
 - **Masking:** the forward writes zeros for a masked sample, but ψ(0) need
-  not be 0 (ρ = ½(r − 1)²). The adjoint must drop masked lanes by their
-  `valid` flag, as its scatter does today, not rely on G = 0. A test pins
-  this down.
+  not be 0 (ρ = ½(r − 1)²). The adjoint never runs the tape on a masked
+  lane (its G stays 0), so that ψ cannot leak; `test_masked_samples` pins
+  it.
 
 ### 5.4 Precision
 
@@ -211,7 +225,9 @@ gsvk.Term(tpbs, program, x, payload=None, consts=None, loss=None)
   - p and k are the program's.
   - f is written in the program language, with `gsvk.ops`.
 - **Limits:** the tape limits (512 instructions, 32 literals) include the
-  loss's instructions.
+  loss's instructions. §1's wrapped Gaussian is 40 forward instructions;
+  Cauchy with its IRLS weight on all 16 residuals of a 16-channel term
+  takes the scaling tape to 546, over the limit.
 
 A client's loss library lives in the client: the wrapped Gaussian and the
 cosine now, Huber and Cauchy when needed. rowsolve's `Term(loss=...)` passes
@@ -248,9 +264,22 @@ it through.
 - The phantom with raw wrapped rows (`--venc 0.308 --tau 0.25`, no
   pre-unwrap): score parity with vkjet, then τ annealing.
 
-**Measure** with warm clocks: the phantom data term's gradient, hvp and loss
-with and without the wrapped loss. Expected: hvp and diagonal unchanged
-(the same tapes), gradient and forward within noise.
+**Measured** with warm clocks (RTX 3090): the CFD phantom's data term, 2M
+rows on the finest field (48, 54, 54, 86, 5), plain and with §1's wrapped
+loss (τ = 0.25) on its residual, A and B interleaved, best of three:
+
+| Pass | plain | wrapped | ratio |
+|---|---|---|---|
+| `gradient` | 98.79 ms | 98.83 ms | 1.000 |
+| `hvp` | 98.87 ms | 98.96 ms | 1.001 |
+| `diagonal` | 84.32 ms | 84.38 ms | 1.001 |
+| `loss`, forward included | 14.46 ms | 14.45 ms | 1.000 |
+| `loss`, reduction only | 0.023 ms | 0.031 ms | 1.31 |
+
+- The forward tape grows from 24 to 56 words and the backward from 16 to
+  53, with no measurable cost: the passes are bound by the walk.
+- The hvp, diagonal and scaling tapes are the plain term's (W = 1).
+- The reduction reads a second column per row: 8 µs.
 
 **Build order:**
 1. The tracer: the loss graph, ψ, W, the tape changes, the host tapes.
@@ -261,6 +290,7 @@ with and without the wrapped loss. Expected: hvp and diagonal unchanged
 
 ## 8. Decisions
 
+Ruled 2026-10-09: the recommendations, as written.
 1. **Where ρ is given:** `Term(loss=...)`, one callable or a per-residual
    list (recommended). The alternative is inside the program,
    `ops.loss(r, f)` per returned residual. That keeps the loss next to its

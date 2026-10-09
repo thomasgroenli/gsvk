@@ -13,9 +13,11 @@ per-sample payload and a residual program::
 
 The program language (``gsvk._trace``): ``E[j][c]``, ``p[i]``, ``k.name``,
 ``+ - *``, unary minus, positive integer powers, division by a Python number;
-Python numbers are compiled in, ``k.`` values are not. The loss is
-1/2 sum over terms, samples and residuals of r^2; weight a term by scaling
-its residuals.
+Python numbers are compiled in, ``k.`` values are not. The loss is the sum
+over terms, samples and residuals of rho(r), 1/2 r^2 unless the term gives
+the residual a loss (``Term(loss=...)``, docs/LOSS.md): the gradient is
+J^T psi with psi = rho'(r), and the Gauss-Newton products use J^T W J with
+the loss's weight W (default 1). Weight a term by scaling its residuals.
 
 A sample with a NaN fraction in x is masked: it adds nothing to the loss,
 the gradient or the products, and :meth:`Fit.residuals` reads NaN for it.
@@ -27,10 +29,10 @@ program, which stores each sample's minimal saved state) before any
 adjoint pass (the backward program on the saved state, scattered through
 the tpbs). The tpbs of a term share their addressing in every dim and may
 differ in their pieces; one walk over the combos serves them all.
-:meth:`Fit.hvp` is the Gauss-Newton product J^T J v at the last forward's
-primal: a tangent forward over v (y = J v) and an adjoint of y.
-:meth:`Fit.diagonal` is diag(J^T J) there, one adjoint pass. :meth:`Fit.loss`
-reduces 1/2 sum r^2 on the GPU.
+:meth:`Fit.hvp` is the Gauss-Newton product J^T W J v at the last forward's
+primal: a tangent forward over v (y = J v) and an adjoint of W y.
+:meth:`Fit.diagonal` is diag(J^T W J) there, one adjoint pass.
+:meth:`Fit.loss` reduces sum rho(r) on the GPU.
 
 Limits of this version: primal ndim <= 8 and <= 16 channels; per term <= 16
 tpbs, <= 4 distinct pieces (variants) per dim, degp1 <= 15, the jet <= 64
@@ -119,14 +121,27 @@ class Term:
     payload : (n, P) float32 per-sample data, rows in x's order, or None.
     consts  : {name: value} the program may read as ``k.name``; change them
               with :meth:`Fit.set_consts`.
+    loss    : each residual's loss (docs/LOSS.md). None: 1/2 r^2. A callable
+              ``loss(r, p, k) -> rho`` or ``-> (rho, W)`` for every residual,
+              or a list with one per residual (None for 1/2 r^2). r is the
+              residual (traced), p and k are the program's; the language is
+              the program's. The gradient is J^T psi with psi = rho'(r), which
+              the tracer derives; hvp, diagonal and scaling use J^T W J. W >= 0
+              is the loss's Gauss-Newton weight, by default 1: exact for
+              1/2 r^2, and an upper bound on rho'' for losses normalised to
+              1/2 r^2 at 0 (robust, wrapped), so a step that lowers the model
+              lowers the loss. A loss scaled by w needs W = w (or scale r).
+              Write rho with rho(0) = 0: the loss sum's float32 rounding is
+              relative to the sum of |rho|.
     """
 
-    def __init__(self, tpbs, program, x, payload=None, consts=None):
+    def __init__(self, tpbs, program, x, payload=None, consts=None, loss=None):
         self.tpbs = [list(t) for t in tpbs]
         self.program = program
         self.x = x
         self.payload = payload
         self.consts = {str(k): float(v) for k, v in (consts or {}).items()}
+        self.loss = loss
 
 
 class _Plan:
@@ -191,7 +206,7 @@ class _Plan:
             if tt is not None and tt.nbytes > dev.max_ssbo_bytes:
                 raise InvalidError(f'{what}.{name}: {tt.nbytes} bytes exceeds maxStorageBufferRange')
 
-        tr = self.trace = Trace(term.program, len(tpbs), C, P, term.consts)
+        tr = self.trace = Trace(term.program, len(tpbs), C, P, term.consts, term.loss)
         self.const_names = tr.const_names
         if tr.J > FIT_MAX_JET:
             raise InvalidError(f'{what}: the program reads {tr.J} (tpb, channel) pairs, '
@@ -436,8 +451,10 @@ class _Plan:
     def loss_ready(self, fit: 'Fit', part0: int) -> None:
         """The loss reduction's pass over this term's residuals, its partials
         from ``part0`` on."""
-        spec = dict(loss_mode=0, loss_n=self.n, loss_nsave=self.trace.n_saved,
-                    loss_m=self.M, loss_part0=part0, loss_nparts=0)
+        tr = self.trace
+        spec = dict(loss_mode=0, loss_n=self.n, loss_nsave=tr.n_saved, loss_m=self.M,
+                    loss_part0=part0, loss_nparts=0, loss_col0=tr.rho0 if tr.has_loss else 0,
+                    loss_rho=int(tr.has_loss))
         self.pipe_loss = fit.fk.loss.get(tuple(spec[f] for f in FIT_LOSS_SPEC_FIELDS))
 
     def set_consts(self, values: dict) -> None:
@@ -501,9 +518,10 @@ class Fit:
                     self._fmeta.append((p.fmeta_buf, p.fmeta_mem))
                     self.plans.append(p)
                 # hvp's linearisation: the state of the last forward's inputs
-                # (_lin_state); only programs with saved jet entries need one.
+                # (_lin_state); only terms whose hvp and diagonal read the saved
+                # state need one: saved jet entries, or a weight W(r).
                 self._lin = None
-                self._nonlinear = any(p.trace.saved_E and p.n for p in self.plans)
+                self._nonlinear = any(p.trace.reads_lin and p.n for p in self.plans)
                 # The loss reduction: per term up to 256 workgroups' partials.
                 self._loss_groups = [min(-(-p.n // (FIT_LOSS_WG * 8)), 256) for p in self.plans]
                 self._loss_parts = None              # partials buffer, made on first use
@@ -565,12 +583,13 @@ class Fit:
         return out
 
     def loss(self, out: Tensor | None = None):
-        """1/2 the sum over every term, sample and residual of r^2, at the
-        current primal: the forwards run unless their inputs are unchanged
-        since the last (as after ``gradient``), then a reduction on the GPU.
-        Its sums are double-float, about float64's accuracy over the float32
-        residuals, in an order fixed by the sizes: the same residuals give
-        the same bits.
+        """The sum over every term, sample and residual of rho(r) (1/2 r^2
+        unless the term gives the residual a loss), at the current primal:
+        the forwards run unless their inputs are unchanged since the last (as
+        after ``gradient``), then a reduction on the GPU. Its sums are
+        double-float, about float64's accuracy over the float32 residuals (or
+        rho, relative to the sum of |rho|), in an order fixed by the sizes:
+        the same residuals give the same bits.
 
         Returns the loss as a float (reading back two floats). With ``out``,
         a (2,) float32 tensor, it writes (hi, lo), the loss being hi + lo,
@@ -595,7 +614,7 @@ class Fit:
                     p.loss_ready(self, part0)
                     part0 += g
                 spec = dict(loss_mode=1, loss_n=0, loss_nsave=1, loss_m=1, loss_part0=0,
-                            loss_nparts=part0)
+                            loss_nparts=part0, loss_col0=0, loss_rho=0)
                 self._loss_final = self.fk.loss.get(tuple(spec[f] for f in FIT_LOSS_SPEC_FIELDS))
                 # Every partial is written before the final pass reads it.
                 self._loss_parts = self.dev.empty((max(part0, 1), 2))
@@ -619,7 +638,8 @@ class Fit:
         return float(hi + lo)
 
     def gradient(self, out: Tensor, accumulate: bool = True) -> Tensor:
-        """``out (+)= d loss / d primal``; out has the primal's shape."""
+        """``out (+)= d loss / d primal`` (J^T psi, psi = rho'(r)); out has the
+        primal's shape."""
         with self.dev._lock:
             self._check_out(out, 'out')
             self._check_alive(out)
@@ -637,9 +657,10 @@ class Fit:
 
     def scaling(self, out: Tensor | None = None) -> Tensor:
         """The Jacobi scaling D: per coefficient, the absolute row sum of the
-        loss's Gauss-Newton matrix at the current primal (so step's omega < 2
-        is stable for a linear program). Into ``out`` (the primal's shape),
-        or the fit's own D, which step uses."""
+        loss's Gauss-Newton matrix J^T W J at the current primal (so step's
+        omega < 2 is stable for a linear program and 1/2 r^2 losses; with
+        rho'' <= W, omega <= 1 lowers the loss). Into ``out`` (the primal's
+        shape), or the fit's own D, which step uses."""
         with self.dev._lock:
             if out is None:
                 if self._D is None:                     # the recording fills it
@@ -714,15 +735,17 @@ class Fit:
             _bump(self.primal)
 
     def hvp(self, v: Tensor, out: Tensor, accumulate: bool = True) -> Tensor:
-        """``out (+)= J^T J v``: the loss's Gauss-Newton matrix times v, J the
-        Jacobian of every residual in the primal; v and out have its shape.
+        """``out (+)= J^T W J v``: the loss's Gauss-Newton matrix times v, J the
+        Jacobian of every residual in the primal, W each residual's loss
+        weight (1 for 1/2 r^2); v and out have its shape.
 
         J is taken at the primal of the last forward pass (``residuals``,
         ``loss``, ``gradient``, ``scaling``), as a CG solve inside a
         Gauss-Newton step wants: a call then walks v once and scatters once
         per term. If the primal, a term's positions or a basis has changed
         since (``step`` included), the call runs the forwards first. A
-        linear program's J is constant and needs no forward."""
+        linear program's J is constant and needs no forward, unless a loss's
+        W depends on r."""
         with self.dev._lock:
             self._check_out(v, 'v', read_only=True)
             self._check_out(out, 'out')
@@ -751,8 +774,8 @@ class Fit:
         return out
 
     def diagonal(self, out: Tensor, accumulate: bool = True) -> Tensor:
-        """``out (+)= diag(J^T J)``: per coefficient, the sum over samples and
-        residuals of (dr/dc_i)^2, the Gauss-Newton matrix's diagonal (for
+        """``out (+)= diag(J^T W J)``: per coefficient, the sum over samples
+        and residuals of W (dr/dc_i)^2, the Gauss-Newton matrix's diagonal (for
         Marquardt damping and Jacobi preconditioning; ``scaling`` is a bound
         on its row sums instead). J is the last forward's, as for ``hvp``;
         one adjoint pass, after the forwards only if the primal, a term's x

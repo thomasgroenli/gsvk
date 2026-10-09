@@ -6,7 +6,9 @@ A fit term's program is a Python function ``fn(E, p, k) -> [r_0, ...]`` of
     p[i]      payload column i (per-sample data: targets, coefficients, ...)
     k.name    a constant, changeable between calls without recompiling
 
-returning residuals; the loss is 1/2 sum_samples sum_m r_m^2. Tracing runs
+returning residuals; the loss is sum_samples sum_m rho_m(r_m), with rho_m =
+1/2 r_m^2 unless the term gives residual m a loss ``rho(r, p, k)`` (traced on
+the same graph with a leaf for r; docs/LOSS.md). Tracing runs
 ``fn`` once on symbols. The instruction set: ``+ - * /``, unary minus,
 ``**`` (integer powers multiply out; 0.5 and -0.5 are sqrt and rsqrt; any
 other exponent is pow), ``abs`` and ``round`` (half to even), and the
@@ -23,11 +25,16 @@ From the trace:
     jet      the (tpb, channel) pairs read, which the fit forward accumulates
     saved    the per-sample state the forward stores for the adjoint: every
              residual, then the jet entries the backward reads (option B,
-             minimal state: the backward recomputes what it needs from them)
-    tapes    forward (jet -> saved), backward (saved -> G = J_R^T R),
+             minimal state: the backward recomputes what it needs from them),
+             then, with a loss, each residual's rho (the loss pass sums them)
+    losses   per residual: psi = rho' (the reverse sweep over the loss's
+             graph), which seeds the backward, and the Gauss-Newton weight W
+             (default 1), which scales the hvp's seeds and the jacobian's and
+             scaling's J by sqrt(W); both recomputed from the saved r
+    tapes    forward (jet -> saved), backward (saved -> G = J_R^T psi),
              scaling (saved, X -> the absolute-row-sum cotangents behind the
              Jacobi D), and the Gauss-Newton product's two halves: tangent
-             (saved, jet of v -> y = J_R v) and hvp (saved, y -> G = J_R^T y);
+             (saved, jet of v -> y = J_R v) and hvp (saved, y -> G = J_R^T W y);
              jacobian (saved -> the nonzero dr_m/dE_e, grouped by residual and
              channel: the Gauss-Newton diagonal's); register-allocated
              instruction lists that gsvk/_spirv.py writes into the fit
@@ -590,10 +597,38 @@ def _tangent_rule(t: Graph, n: tuple, ta, val, i: int, dep) -> int:
     raise AssertionError(f'no tangent rule for {op}')
 
 
+def _cone(nodes, outs, is_leaf):
+    """The nodes below ``outs``, in creation order (operands first); which of
+    them depend on a leaf ``is_leaf`` accepts; which sit below a branch of a
+    select, min or max (``gated``: their adjoint is exactly 0 where the branch
+    is not taken, so the reverse rules multiply by it with MULZ)."""
+    live, stack = set(), list(outs)
+    while stack:
+        i = stack.pop()
+        if i not in live:
+            live.add(i)
+            if nodes[i][0] in _ARITH:
+                stack.extend(nodes[i][1:])
+    live = sorted(live)
+    dep = {}
+    for i in live:
+        n = nodes[i]
+        dep[i] = is_leaf(n) or (n[0] in _ARITH and any(dep[a] for a in n[1:]))
+    gated = dict.fromkeys(live, False)
+    for i in reversed(live):                     # consumers come after their operands
+        n = nodes[i]
+        if n[0] in _ARITH:
+            for k, a in enumerate(n[1:]):
+                if gated[i] or n[0] in ('min', 'max') or (n[0] == 'sel' and k > 0):
+                    gated[a] = True
+    return live, dep, gated
+
+
 class Trace:
     """One traced program: the graph, its residuals and everything derived."""
 
-    def __init__(self, fn, n_tpbs: int, n_channels: int, n_payload: int, consts=None):
+    def __init__(self, fn, n_tpbs: int, n_channels: int, n_payload: int, consts=None,
+                 loss=None):
         self.n_tpbs, self.n_channels, self.n_payload = n_tpbs, n_channels, n_payload
         self.g = g = Graph()
         self.const_names: list[str] = []
@@ -619,29 +654,8 @@ class Trace:
         nodes = g.nodes
 
         # Live graph, dependence on the jet, the jet itself.
-        live, stack = set(), list(R)
-        while stack:
-            i = stack.pop()
-            if i not in live:
-                live.add(i)
-                if nodes[i][0] in _ARITH:
-                    stack.extend(nodes[i][1:])
-        self.live = sorted(live)
-        dep = {}
-        for i in self.live:
-            n = nodes[i]
-            dep[i] = n[0] == 'E' or (n[0] in _ARITH and any(dep[a] for a in n[1:]))
+        self.live, dep, self.gated = _cone(nodes, R, lambda n: n[0] == 'E')
         self.dep = dep
-        # Below a branch of a select, min or max: the adjoint is exactly 0 where
-        # the branch is not taken (consumers come after their operands).
-        gated = dict.fromkeys(self.live, False)
-        for i in reversed(self.live):
-            n = nodes[i]
-            if n[0] in _ARITH:
-                for k, a in enumerate(n[1:]):
-                    if gated[i] or n[0] in ('min', 'max') or (n[0] == 'sel' and k > 0):
-                        gated[a] = True
-        self.gated = gated
         self.jet = sorted(nodes[i][1:] for i in self.live if nodes[i][0] == 'E')
         if not self.jet:
             raise InvalidError('fit program: the residuals do not depend on any E[j][c]')
@@ -673,8 +687,122 @@ class Trace:
                     stack.extend(nodes[i][1:])
         self.saved_E = sorted((i for i in closure if nodes[i][0] == 'E'),
                               key=lambda i: self.jet_index[i])
-        self.n_saved = self.M + len(self.saved_E)
+        self._trace_losses(loss)
+        # Saved: every residual, the saved jet entries, then (with a loss) each
+        # residual's rho, which the loss pass sums.
+        self.rho0 = self.M + len(self.saved_E)
+        self.n_saved = self.rho0 + (self.M if self.has_loss else 0)
+        # Whether hvp, diagonal and scaling read the saved state: jet entries
+        # (a nonlinear program) or r (a weight W(r)). If not, J and W are
+        # constant and those passes need no current forward.
+        self.reads_lin = bool(self.saved_E) or any(
+            w is not None and self._loss_cone(m, w)[1][w] for m, w in enumerate(self.loss_w))
         self._tapes = {}
+
+    # ---- losses (docs/LOSS.md) ---------------------------------------------------------------
+    def _trace_losses(self, loss) -> None:
+        """Each residual's loss rho_m(r, p, k), traced on the program's graph
+        with a leaf ('r', m) for r, and its Gauss-Newton weight W_m (None: 1)."""
+        M, g = self.M, self.g
+        if loss is None:
+            fs = [None] * M
+        elif callable(loss):
+            fs = [loss] * M
+        else:
+            if isinstance(loss, (str, bytes)) or not hasattr(loss, '__iter__'):
+                raise InvalidError(f'fit program: loss must be a callable, a list of them '
+                                   f'(None for 1/2 r^2) or None, not a {type(loss).__name__}')
+            fs = list(loss)
+            if len(fs) != M:
+                raise InvalidError(f'fit program: loss has {len(fs)} entries for {M} residuals')
+            for m, f in enumerate(fs):
+                if f is not None and not callable(f):
+                    raise InvalidError(f'fit program: loss[{m}] is a {type(f).__name__}, not a '
+                                       'callable or None')
+        self.r_leaf, self.loss_rho, self.loss_w = [None] * M, [None] * M, [None] * M
+        self._cones = {}
+        P, K = _P(self), _K(self)
+        for m, f in enumerate(fs):
+            if f is None:
+                continue
+            leaf = self.r_leaf[m] = g.node(('r', m))
+            out = f(Sym(g, leaf), P, K)
+            if isinstance(out, (tuple, list)):
+                if len(out) != 2:
+                    raise InvalidError(f'fit program: loss {m} returned {len(out)} values; '
+                                       'return rho, or (rho, W)')
+                rho, w = out
+            else:
+                rho, w = out, None
+            self.loss_rho[m] = self._loss_value(rho, m, 'rho')
+            if not self._loss_cone(m, self.loss_rho[m])[1][self.loss_rho[m]]:
+                raise InvalidError(f'fit program: loss {m} does not depend on r')
+            if w is not None:
+                wi = self._loss_value(w, m, 'W')
+                v = g.litval(wi)
+                if v is not None and not (np.isfinite(v) and v >= 0.0):
+                    raise InvalidError(f'fit program: loss {m}: W = {v}; a Gauss-Newton weight '
+                                       'is finite and >= 0')
+                self.loss_w[m] = None if v == 1.0 else wi
+        self.has_loss = any(f is not None for f in fs)
+
+    def _loss_value(self, v, m: int, what: str) -> int:
+        """The graph node of a loss's rho or W: a traced value of r, p and k
+        (not E: a loss sees its residual only), or a Python number."""
+        g = self.g
+        if isinstance(v, Sym):
+            if v._g is not g:
+                raise InvalidError(f'fit program: loss {m}: {what} from another trace')
+            i = v._i
+        elif isinstance(v, (int, float, np.integer, np.floating)) \
+                and not isinstance(v, (bool, np.bool_)):
+            i = g.lit(float(v))
+        else:
+            raise InvalidError(f'fit program: loss {m}: {what} is a {type(v).__name__}')
+        for j in self._loss_cone(m, i)[0]:
+            n = g.nodes[j]
+            if n[0] == 'E' or (n[0] == 'r' and j != self.r_leaf[m]):
+                raise InvalidError(f'fit program: loss {m}: {what} reads '
+                                   f'{"E" if n[0] == "E" else "another residual"}; a loss is '
+                                   'a function of its residual r, p and k')
+        return i
+
+    def _loss_cone(self, m: int, out: int):
+        key = (m, out)
+        c = self._cones.get(key)
+        if c is None:
+            c = self._cones[key] = _cone(self.g.nodes, [out], lambda n: n == ('r', m))
+        return c
+
+    def _psi(self, t: Graph, m: int, val) -> int:
+        """psi_m = d rho_m / d r: the reverse sweep over the loss's graph, by the
+        program's rules. val copies loss nodes into t, r_leaf[m] already mapped."""
+        nodes, rho, leaf = self.g.nodes, self.loss_rho[m], self.r_leaf[m]
+        live, dep, gated = self._loss_cone(m, rho)
+        adj = {rho: t.lit(1.0)}
+        for i in reversed(live):
+            if i not in adj or nodes[i][0] not in _ARITH:
+                continue
+            for a, v in _reverse_rule(t, nodes[i], adj[i], val, i, dep, gated):
+                adj[a] = v if a not in adj else t.op('add', adj[a], v)
+        return adj.get(leaf, t.lit(0.0))
+
+    def _rho(self, t: Graph, m: int, rn: int, val, memo) -> int:
+        """rho_m at the tape node rn of r_m: the loss, or 1/2 r^2 (r^2 rounds once
+        and the half is exact, so the loss pass's 2 rho is the plain term's r^2)."""
+        if self.loss_rho[m] is None:
+            return t.op('mul', t.lit(0.5), t.op('mul', rn, rn))
+        memo[self.r_leaf[m]] = rn
+        return val(self.loss_rho[m])
+
+    def _weight(self, t: Graph, m: int, val, memo, root: bool = False) -> int:
+        """W_m (or its square root) with r_m read from the saved state."""
+        w = self.loss_w[m]
+        if w is None:
+            return t.lit(1.0)
+        memo[self.r_leaf[m]] = t.node(('lds', m))
+        v = val(w)
+        return t.op('sqrt', v) if root else v
 
     # ---- the graphs --------------------------------------------------------------------------
     def _copy(self, t: Graph, i: int, leaf, memo) -> int:
@@ -715,6 +843,10 @@ class Trace:
         outs = [('sts', m, self._copy(t, r, leaf, memo)) for m, r in enumerate(self.R)]
         outs += [('sts', self.M + s, self._copy(t, i, leaf, memo))
                  for s, i in enumerate(self.saved_E)]
+        if self.has_loss:
+            val = lambda i: self._copy(t, i, leaf, memo)
+            outs += [('sts', self.rho0 + m, self._rho(t, m, outs[m][2], val, memo))
+                     for m in range(self.M)]
         return t, outs
 
     def _saved_leaf(self, t: Graph, op: str = 'lds'):
@@ -744,9 +876,10 @@ class Trace:
         return {self.jet_index[i]: v for i, v in adj.items() if i in self.jet_index}
 
     def backward_graph(self, seed: str = 'lds'):
-        """saved -> G = J_R^T R per jet entry (dL/dE for L = 1/2 |R|^2). With
-        seed 'lda' the residuals come from the aux buffer instead: G = J_R^T y
-        for the tangent's y = J_R v, the Gauss-Newton product's second half."""
+        """saved -> G = J_R^T psi per jet entry (dL/dE for L = sum rho(R), psi =
+        rho'(R); psi = R for 1/2 R^2). With seed 'lda' the seeds are W y with y
+        from the aux buffer: G = J_R^T W y for the tangent's y = J_R v, the
+        Gauss-Newton product's second half."""
         t, memo = Graph(exact=False), {}
         leaf = self._saved_leaf(t)
         val = lambda i: self._copy(t, i, leaf, memo)
@@ -754,6 +887,12 @@ class Trace:
         for m, r in enumerate(self.R):
             if self.dep[r]:
                 s = t.node((seed, m))
+                if self.r_leaf[m] is not None:
+                    if seed == 'lds':
+                        memo[self.r_leaf[m]] = s
+                        s = self._psi(t, m, val)
+                    else:
+                        s = t.op('mul', self._weight(t, m, val, memo), s)
                 seeds[r] = s if r not in seeds else t.op('add', seeds[r], s)
         G = self._reverse(t, seeds, val)
         return t, [('stg', e, G[e]) for e in sorted(G)]
@@ -793,7 +932,8 @@ class Trace:
             if not self.dep[r]:
                 continue
             groups = {}
-            for e, v in sorted(self._reverse(t, {r: t.lit(1.0)}, val).items()):
+            seed = self._weight(t, m, val, memo, root=True)          # sqrt(W_m) J_me
+            for e, v in sorted(self._reverse(t, {r: seed}, val).items()):
                 if t.litval(v) != 0.0:
                     groups.setdefault(self.jet[e][1], []).append((e, v))
             for c, entries in sorted(groups.items()):
@@ -815,8 +955,9 @@ class Trace:
         leaf = self._saved_leaf(t)
         val = lambda i: self._copy(t, i, leaf, memo)
         rows = []
-        for r in self.R:
-            J = self._reverse(t, {r: t.lit(1.0)}, val) if self.dep[r] else {}
+        for m, r in enumerate(self.R):                   # |sqrt(W_m) J_me|: J^T W J's
+            J = self._reverse(t, {r: self._weight(t, m, val, memo, root=True)}, val) \
+                if self.dep[r] else {}
             rows.append({e: t.op('abs', v) for e, v in J.items()})
         a = []
         for row in rows:
@@ -874,9 +1015,11 @@ class Trace:
     def summary(self) -> str:
         names = ('forward', 'backward', 'scaling', 'tangent', 'hvp', 'jacobian')
         tapes = [self.tape(w) for w in names]
+        n_loss = sum(r is not None for r in self.loss_rho)
         return (f'{self.n_tpbs} tpbs x {self.n_channels} ch, {self.n_payload} payload, '
-                f'{self.M} residuals: jet {self.J}, saved {self.n_saved} '
-                f'(R {self.M} + E {len(self.saved_E)}); tapes '
+                f'{self.M} residuals ({n_loss} with a loss): jet {self.J}, saved {self.n_saved} '
+                f'(R {self.M} + E {len(self.saved_E)}'
+                + (f' + rho {self.M}' if self.has_loss else '') + '); tapes '
                 + ' / '.join(f'{w} {len(tp.words)}' for w, tp in zip(names, tapes))
                 + ' instructions, registers ' + ' / '.join(str(tp.n_reg) for tp in tapes))
 
