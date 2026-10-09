@@ -175,44 +175,81 @@ n_ch)`:
 
 **Implementation: one `gsvk.apply` per non-identity axis.** The axis
 matrix is the basis of its axis: constant pieces (`degp1 = 1`) holding the
-row's weights, an absolute-column table, stride 0. Every other axis has an
-identity basis (order 1). The samples are the points of the pass's output
-grid, interval = index and fraction 0, encoded once per `(device, shape)`
-and cached. The passes chain through two scratch tensors, viewed to each
-pass's shape (§6).
+row's weights, an absolute-column table, stride 0.
+- **The axes before the active one** are merged into one sample dimension
+  with an identity basis (order 1): a view of the tensor as `(outer, n_d,
+  …)`, so a sample reads one coordinate for all of them.
+- **The axes after it** stay sample dimensions with identity bases. Folding
+  them into the channels (they are contiguous with them) was measured equal
+  or slower (§4.1).
+- **The samples** are the points of the pass's output grid, interval = index
+  and fraction 0, encoded once per `(device, shape)` and cached. The passes
+  chain through two scratch tensors, viewed to each pass's shape (§6).
 
 **Restriction gathers.** `K.T` is a forward apply with the transposed rows,
 never the adjoint of the prolongation: scattering was 2.5–5× slower.
 
-Measured 2026-10-08 on an RTX 3090 at vkjet's production shape: finest
+**Pass order matters** (§4.1): prolongation runs fastest from axis 0 up;
+for restriction the better order depends on the shapes (**Open**).
+
+Measured 2026-10-09 on an RTX 3090 at vkjet's production shape: finest
 `(48, 48, 48, 80)`, 3 channels, each coarse level straight to the finest.
-Every result matches a host tensordot to about 1e-7.
+Every result matches a host tensordot to about 1e-7. Clocks are warmed (0.3
+s of calls first, then the median of 5 batches of at least 50 ms); the
+first, cold-clock measurements of 2026-10-08 overstated the gap to vkjet.
 
 | ms per coarse level | ratio 2 | ratio 4 | ratio 8 |
 |---|---|---|---|
-| **Prolong**, one apply per axis | 1.03 | 0.72 | 0.82 |
-| vkjet `axis_csr`, captured / one dispatch at a time | 0.54 / 1.00 | 0.42 / 0.92 | 0.35 / 0.79 |
-| One tensor-product apply | 3.70 | 8.60 | 8.29 |
-| **Restrict**, one apply per axis, gathering | 0.72 | 0.44 | 0.44 |
-| vkjet `axis_csr`, captured / one dispatch at a time | 0.59 / 1.04 | 0.52 / 1.05 | 0.55 / 1.03 |
-| Restrict, per-axis adjoint (scatter) | 1.78 | 2.00 | 2.12 |
-| Restrict, tensor-product adjoint | 29 | 151 | 281 |
+| **Prolong**, one apply per axis, from axis 0 up | 0.82 | 0.59 | 0.48 |
+| vkjet `axis_csr`, captured / one dispatch at a time | 0.66 / 1.19 | 0.44 / 1.14 | 0.37 / 0.75 |
+| One tensor-product apply | 3.70 | 8.37 | 8.08 |
+| **Restrict**, one apply per axis, gathering, the better order | 0.60 | 0.46 | 0.62 |
+| vkjet `axis_csr`, captured / one dispatch at a time | 0.59 / 1.32 | 0.51 / 1.26 | 0.53 / 1.33 |
+| Restrict, per-axis adjoint (scatter) | 1.76 | 1.92 | 2.18 |
+| Restrict, tensor-product adjoint | 27 | 146 | 286 |
 
-- **Prolongation runs at about half vkjet's captured speed:** apply reads
-  each output point's encoded position (8 bytes per dim per point), where
-  `axis_csr` computes it from the index. Restriction matches or beats it.
-  Uncaptured, as vkjet's CFD phantom runs, the two are about equal.
-- **A whole BPX apply** (three coarse levels) would take about 4 ms, against
-  about 3 ms captured and 6 ms uncaptured in vkjet: at most about 2% of a CG
-  iteration there.
-- **Memory:** the encoded positions of the finest grid take 283 MB at
-  `(48, 48, 48, 80)`, shared by every level's last prolongation pass; the
-  other passes' grids are smaller.
+- **Prolongation runs at 1.25–1.35× vkjet's captured time:** apply reads
+  each output point's encoded position, where `axis_csr` computes it from
+  the index. Restriction matches it. Dispatch by dispatch, as vkjet's CFD
+  phantom runs, gsvk is faster in both directions.
+- **A whole BPX apply** (three coarse levels) would take about 3.6 ms,
+  against 3.1 ms captured and 7.0 ms dispatch by dispatch in vkjet: at most
+  about 2% of a CG iteration there.
+- **Memory:** the encoded positions of the finest grid take 141 MB at
+  `(48, 48, 48, 80)` (two coordinates per point: the merged outer axes and
+  the last), shared by every level's last prolongation pass; the other
+  passes' grids are smaller.
 - **Later, if measured to matter:** an apply mode that derives the positions
   from the sample index (a dense grid) would remove the position reads and
   the cached grids. A dedicated axis kernel is the other route.
 - An adjoint apply with long tables (period 48–80 on 4 dims) overflowed an
   int32 in the order statistics; fixed in ca2e470.
+
+### 4.1 Folding axes into channels, and pass order
+
+The axes after the active one are contiguous with the channels, so a pass
+can treat them as channels: a view `(outer, n_d, inner·n_ch)`, which is
+`axis_csr`'s own layout. Measured for every split, from folding all of them
+to folding none (2026-10-09, warm clocks, ms per level):
+
+| | ratio 2 | ratio 4 | ratio 8 |
+|---|---|---|---|
+| Prolong, all folded / none folded / the best split per pass | 0.99 / 0.82 / 0.79 | 0.60 / 0.59 / 0.56 | 0.47 / 0.48 / 0.47 |
+| Restrict (from axis 0 up), all folded / none folded / best split | 1.68 / 0.90 / 0.90 | 1.14 / 0.68 / 0.68 | 1.55 / 0.62 / 0.62 |
+
+- **Prolongation gains at most 5%.** Its costly pass is the last one, onto
+  the finest grid, and nothing follows the last axis: it has `n_ch` channels
+  in any split. Folding speeds up only the cheap early passes.
+- **Restriction loses up to 2.5×.** Folding everything after axis 0 gives
+  552,960 channels on a pass with 48 output rows, a shape apply's channel
+  tiling was not built for.
+
+Pass order, no folding:
+
+| | ratio 2 | ratio 4 | ratio 8 |
+|---|---|---|---|
+| Prolong, from axis 0 up / from the last axis down | 0.82 / 1.33 | 0.59 / 1.19 | 0.48 / 1.09 |
+| Restrict, from axis 0 up / from the last axis down | 0.89 / 0.60 | 0.68 / 0.46 | 0.62 / 0.79 |
 
 ## 5. `KnotVector.refine`
 
@@ -283,3 +320,7 @@ tensor.
 5. **`Kron`'s implementation:** per-axis apply now; an index-derived-grid
    mode or a dedicated axis kernel only if a client measures the transfers
    mattering.
+6. **Pass order** (§4.1): prolongation from axis 0 up; restriction's order
+   measured once per `Kron` on its first apply, or a fixed order.
+   Recommended: measure once (both orders, warm), since the better one
+   changed with the ratio.
