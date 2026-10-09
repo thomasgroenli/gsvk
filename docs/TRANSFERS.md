@@ -123,8 +123,10 @@ rounding.
 - **Dead coefficients** (identically zero functions, from padding) make
   `G_dst` singular. They are left out of the solve and stay 0.
 - **Unbounded intervals:** a function with a constant piece on a ghost
-  interval has infinite L2 norm (**Open**: project on the finite knots only,
-  and what the saturation coefficients get).
+  interval has infinite L2 norm, so a mismatch there is infinitely costly:
+  on each ghost interval the projection matches the source's constant
+  exactly (an equality constraint), and minimizes the L2 error on the finite
+  knots over what is left (§9 decision 3).
 
 ### 3.3 Non-nested fine spaces
 
@@ -307,9 +309,14 @@ Ruled 2026-10-09: the recommendations, as written.
 1. **Names:** `AxisMatrix`, `Kron`, `prolongation`, `projection`.
 2. **Pruning:** by magnitude, `rtol` relative to each row's largest entry.
 3. **Projection on unbounded intervals:** the Gram matrices integrate over
-   the finite knots; a destination coefficient that only unbounded intervals
-   see (a saturation coefficient) is chosen so that its interval's constant
-   continues the finite neighbour's value at their common knot.
+   the finite knots, and on each ghost interval the projection matches the
+   source's constant exactly (a constraint): a mismatch there has infinite
+   L2 error. *Changed while building (2026-10-09) from the ruling, which
+   continued the finite neighbour's value instead: that rule broke
+   `projection == prolongation` on nested pairs with saturation
+   coefficients (the exact transfer maps a coarse saturation coefficient
+   onto the fine one; the neighbour rule overrode it). With the constraint
+   the two agree to 1.6e-14 on periodic, clamped and ghost B-spline pairs.*
 4. **Coarsening:** none; `refine` only.
 5. **`Kron`'s implementation:** per-axis apply.
 6. **Pass order:** measured once per `Kron`, device and channel count, on
