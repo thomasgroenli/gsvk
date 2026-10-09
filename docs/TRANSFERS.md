@@ -1,8 +1,7 @@
 # Axis operators and transfers — design
 
-**Status: design only (2026-10-09).** Nothing here is implemented. Undecided
-points are marked **Open** and collected in §9, each with a recommendation;
-§8 gives the build order.
+**Status: being built** (decisions ruled 2026-10-09, §9). §8 gives the
+build order.
 
 gsvk provides primitives. Multilevel solvers (vkjet's BPX-preconditioned
 Gauss–Newton CG) are clients in their own package (the architecture split of
@@ -265,13 +264,13 @@ fine knot vector is **Open** (§9).
 
 ## 6. `Tensor.view`
 
-`t.view(shape)` is a tensor over the same buffer with another shape, the
-same element count and dtype:
-- the view keeps the parent alive, and freeing either frees neither while
-  the other lives;
-- a write through either is a write to both: they share the version counter
-  that the caches key on;
-- read-only and capture tracking follow the buffer.
+`t.view(shape)` is a tensor over the same allocation with another shape,
+the same element count and dtype (built 2026-10-09):
+- a view and its tensor are **one allocation**: a write through either is a
+  write to both (they share the version counter the caches key on),
+  freeing either frees it for both, and it lives while either does;
+- a view has its own uid (the recording caches key on it with the shape);
+- a view is read-only if its tensor is.
 
 `Kron` needs it to chain its passes (apply writes `(n, n_ch)`; the next pass
 reads `(*shape, n_ch)`), and a client to treat a CG vector as a coefficient
@@ -302,25 +301,17 @@ tensor.
 4. **`KnotVector.refine`.**
 5. **README:** a section on transfers; the measurements stay here.
 
-## 9. Open decisions
+## 9. Decisions
 
+Ruled 2026-10-09: the recommendations, as written.
 1. **Names:** `AxisMatrix`, `Kron`, `prolongation`, `projection`.
-   Recommended as written.
-2. **Pruning criterion:** by magnitude relative to the row's largest entry
-   (`rtol`), or a band around the diagonal. Recommended: magnitude, which
-   works for rectangular matrices too. On §3.3's knots `0.02` keeps exactly
-   the ±1 band: the neighbours are 0.24 of the row's largest, the next ones
-   0.012.
-3. **Projection on unbounded intervals** (§3.2). Recommended: integrate over
-   the finite knots only, and give a saturation coefficient the value its
-   interval's constant takes from the finite neighbour.
-4. **Coarsening:** `KnotVector.coarsen()` (drop every other finite knot,
-   valid only where that reverses `refine`), or refinement only.
-   Recommended: refinement only until a client needs to go down.
-5. **`Kron`'s implementation:** per-axis apply now; an index-derived-grid
-   mode or a dedicated axis kernel only if a client measures the transfers
-   mattering.
-6. **Pass order** (§4.1): prolongation from axis 0 up; restriction's order
-   measured once per `Kron` on its first apply, or a fixed order.
-   Recommended: measure once (both orders, warm), since the better one
-   changed with the ratio.
+2. **Pruning:** by magnitude, `rtol` relative to each row's largest entry.
+3. **Projection on unbounded intervals:** the Gram matrices integrate over
+   the finite knots; a destination coefficient that only unbounded intervals
+   see (a saturation coefficient) is chosen so that its interval's constant
+   continues the finite neighbour's value at their common knot.
+4. **Coarsening:** none; `refine` only.
+5. **`Kron`'s implementation:** per-axis apply.
+6. **Pass order:** measured once per `Kron`, device and channel count, on
+   its first apply outside a capture (both orders, interleaved, the fastest
+   of three calls each); ascending until then.

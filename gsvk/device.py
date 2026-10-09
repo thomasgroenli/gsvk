@@ -19,6 +19,7 @@ import atexit
 import collections
 import ctypes
 import itertools
+import math
 import os
 import threading
 import time
@@ -34,7 +35,7 @@ from ._pool import DevicePool, PoolAlloc
 from ._vk import (RAW_SUCCESS, RAW_TIMEOUT, UINT64_MAX, VOID_P, check, check_raw, cstr,
                   device_command, ptr_to, void_ptr)
 from .encoded import ENCODED
-from .errors import InvalidError
+from .errors import InvalidError, ShapeError
 
 if TYPE_CHECKING:
     from .capture import Capture
@@ -1267,8 +1268,10 @@ class Tensor:
         #: rather than on the VkBuffer handle, which the driver may recycle.
         self.uid = next(_uids)
         #: Bumped by every gsvk operation that writes this tensor; caches of
-        #: derived contents (the concat buffers) key on (uid, version).
-        self.version = 0
+        #: derived contents (the concat buffers) key on (uid, version). One
+        #: cell shared with every view of the allocation (see view).
+        self._ver = [0]
+        self._base = None   # the tensor this is a view of
         self.identity = False   # the shared identity table (basis.identity_table)
         self.read_only = False
         if device.closed:
@@ -1292,9 +1295,49 @@ class Tensor:
     def ndim(self) -> int:
         return len(self.shape)
 
+    @property
+    def version(self) -> int:
+        return self._ver[0]
+
+    @version.setter
+    def version(self, v: int) -> None:
+        self._ver[0] = v
+
+    def view(self, shape) -> 'Tensor':
+        """The same allocation with another shape (same element count and
+        dtype), row-major as every tensor.
+
+        A view and its tensor are one allocation: a write through either is a
+        write to both (they share the version the caches key on), freeing
+        either frees it for both, and it lives while either does. A view has
+        its own uid; it is read-only if the tensor is."""
+        shape = tuple(int(n) for n in (shape if np.iterable(shape) else (shape,)))
+        if any(n < 0 for n in shape) or math.prod(shape) != math.prod(self.shape):
+            raise ShapeError(f'Tensor.view: {shape} has a different element count from '
+                             f'{self.shape}')
+        if not self._finalizer.alive:
+            raise InvalidError('Tensor.view: tensor has been freed')
+        v = Tensor.__new__(Tensor)
+        v.device, v.shape, v.dtype, v.nbytes = self.device, shape, self.dtype, self.nbytes
+        strides, acc = [], 1
+        for n in reversed(shape):
+            strides.append(acc)
+            acc *= n
+        v.strides = tuple(reversed(strides))
+        v.uid = next(_uids)
+        v._ver = self._ver
+        v._base = self._base or self
+        v.identity = False
+        v.read_only = self.read_only
+        v._host = self._host
+        v.buffer, v.memory = self.buffer, self.memory
+        v._finalizer = self._finalizer
+        return v
+
     def __repr__(self):
         state = '' if self._finalizer.alive else ', freed'
-        return f'<gsvk.Tensor {self.shape} {self.dtype} on device {self.device.index}{state}>'
+        view = ', view' if self._base is not None else ''
+        return f'<gsvk.Tensor {self.shape} {self.dtype} on device {self.device.index}{view}{state}>'
 
     def write(self, array) -> 'Tensor':
         self.device.write(self, array)

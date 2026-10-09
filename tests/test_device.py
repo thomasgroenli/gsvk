@@ -225,6 +225,90 @@ class FreedTensors(unittest.TestCase):
         gsvk.apply([b], x, p, d)
 
 
+class Views(unittest.TestCase):
+    """Tensor.view: one allocation, another shape."""
+
+    def setUp(self):
+        self.dev = device_under_test()
+
+    def test_shape(self):
+        t = self.dev.tensor(np.arange(24, dtype=np.float32).reshape(2, 3, 4))
+        v = t.view((6, 4))
+        self.assertEqual((v.shape, v.strides, v.nbytes), ((6, 4), (4, 1), t.nbytes))
+        np.testing.assert_array_equal(v.numpy(), np.arange(24).reshape(6, 4))
+        self.assertEqual(t.view(24).shape, (24,))
+        self.assertNotEqual(v.uid, t.uid)
+        for bad in ((5, 4), (24, 2), (-24, -1)):
+            with self.subTest(shape=bad), self.assertRaises(gsvk.ShapeError):
+                t.view(bad)
+
+    def test_shared_writes_and_versions(self):
+        t = self.dev.tensor(np.ones((4, 3), np.float32))
+        v = t.view((12,))
+        before = t.version
+        v.write(np.arange(12, dtype=np.float32))
+        np.testing.assert_array_equal(t.numpy(), np.arange(12).reshape(4, 3))
+        self.assertGreater(t.version, before)
+        self.assertEqual(t.version, v.version)
+        t.zero()
+        self.assertEqual(t.version, v.version)
+        self.assertFalse(v.numpy().any())
+
+    def test_chained_applies(self):
+        """An apply's dual, viewed as the next apply's primal (Kron's passes),
+        and caches that see a write through the other name."""
+        dev = self.dev
+        rng = np.random.default_rng(5)
+        tent = gsvk.upload_basis(dev, tent_coefficients(4))
+        x = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 4, (16, 1))))
+        primal = dev.tensor(rng.standard_normal((4, 1)).astype(np.float32))
+        mid = dev.zeros((16, 1))
+        gsvk.apply([tent], x, primal, mid)
+        x2 = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 16, (5, 1))))
+        cells = gsvk.upload_basis(dev, tent_coefficients(16))
+        out = dev.zeros((5, 1))
+        gsvk.apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
+        want = ref.apply([tent_coefficients(16)], [1], [np.arange(2, dtype=np.int32)[None]],
+                         x2.numpy(), mid.numpy(), np.zeros((5, 1), np.float32))
+        np.testing.assert_allclose(out.numpy(), want, rtol=1e-6)
+        mid.view((16,)).fill_(1.0)                      # a write the next apply must see
+        gsvk.apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
+        np.testing.assert_allclose(out.numpy(), 1.0, rtol=1e-6)
+
+    def test_lifetime(self):
+        t = self.dev.tensor(np.arange(6, dtype=np.float32))
+        v = t.view((2, 3))
+        del t
+        import gc
+        gc.collect()
+        np.testing.assert_array_equal(v.numpy(), np.arange(6).reshape(2, 3))
+        w = v.view((6,))
+        v.free()                                        # one allocation: freed for all
+        with self.assertRaises(gsvk.InvalidError):
+            w.numpy()
+        with self.assertRaises(gsvk.InvalidError):
+            w.view((3, 2))
+
+    def test_read_only(self):
+        table = gsvk.identity_table(self.dev, 3)
+        v = table.view((3,))
+        self.assertTrue(v.read_only)
+        self.assertFalse(v.identity)
+        with self.assertRaises(gsvk.InvalidError):
+            v.fill_(1)
+
+    def test_capture(self):
+        dev = self.dev
+        src = dev.tensor(np.arange(6, dtype=np.float32))
+        dst = dev.zeros((2, 3))
+        with dev.capture() as cg:
+            dst.view((6,)).copy_(src)
+        np.testing.assert_array_equal(dst.numpy(), np.arange(6).reshape(2, 3))
+        src.write(np.full(6, 4.0, np.float32))
+        cg.replay()
+        np.testing.assert_array_equal(dst.numpy(), 4.0)
+
+
 class FailurePaths(unittest.TestCase):
     def setUp(self):
         self.dev = device_under_test()
