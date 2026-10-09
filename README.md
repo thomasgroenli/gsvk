@@ -162,6 +162,31 @@ axes, tpb = A.on(dev)                                 # what encode, apply and T
   genspline's scalar builders, ported with fixes to their numerics
   (SPACES.md §6).
 
+### Transfers
+
+Primitives for multilevel methods between spaces; the method itself (levels,
+a BPX preconditioner, CG) is a client (docs/TRANSFERS.md):
+
+```python
+coarse = gsvk.Space([gsvk.bspline(kv, 4) for kv in kvs])            # a level
+fine = gsvk.Space([gsvk.bspline(kv.refine(), 4) for kv in kvs])     # nested by construction
+P = gsvk.prolongation(coarse, fine)          # a Kron: one exact AxisMatrix per axis
+y = P @ c                                    # (*fine.shape, n_ch): the same spline
+P.T.apply(r, g, accumulate=False)            # restriction (gathers)
+Q = gsvk.projection(fine, I_fine)            # L2, for any pair (non-nested too)
+P_I = gsvk.Kron([q.prune(0.02) @ p for q, p in zip(Q.mats, P.mats)])   # into an I-spline space
+v = r.view((n, n_ch))                        # one allocation, another shape
+```
+
+- **`AxisMatrix`** is a sparse operator along one axis: `T`, `@`, `prune`,
+  `dense`.
+- **`prolongation`** is built from the pieces for any layout and raises
+  unless the coarse space lies in the fine one. **`projection`** works for
+  any pair; on a ghost interval it keeps the source's constant.
+- **`Kron`** runs one apply per axis. Its pass order is measured on the
+  first apply, which must come before any capture. At 48³×80 with 3 channels
+  a level transfers in 0.5–0.8 ms, about vkjet's `axis_csr`.
+
 ### Fitting
 
 `gsvk.Fit` fits a primal against terms with programmable residuals:
@@ -328,6 +353,7 @@ gsvk/knot_vector.py KnotVector: knots and boundaries; encode is the oracle of gs
 gsvk/space.py      Space1D, Space: the contract, per-device uploads, dx, integral (docs/SPACES.md)
 gsvk/builders.py   bspline, ispline: vectorized builders
 gsvk/spline.py     SpaceMatrix, Spline: the x @ A @ c notation
+gsvk/transfers.py  AxisMatrix, prolongation, projection, Kron (docs/TRANSFERS.md)
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
 gsvk/shaders/      GLSL sources; apply is kernel_apply_{fwd,adj}_tuned plus two shared includes
 gsvk/shaders/spirv/  committed SPIR-V builds (adjoint: plain, _af, _nosg, _grp); scripts/build_shaders.py writes them

@@ -130,6 +130,15 @@ class Prolongation(unittest.TestCase):
                     self.assertEqual(P.shape, (f.extent, c.extent))
                     self.reproduces(c, f, P, f'{name} order {order} case {ci}')
 
+    def test_refine_nests(self):
+        """KnotVector.refine gives a fine space that contains the coarse one,
+        for every recipe."""
+        b = np.sort(self.rng.uniform(0.0, 6.0, 9))
+        for name, comp in RECIPES.items():
+            coarse = comp(KV(b), 3)
+            c, f = gsvk.bspline(coarse, 4), gsvk.bspline(coarse.refine(2), 4)
+            self.reproduces(c, f, gsvk.prolongation(c, f), f'{name} refine(2)')
+
     def test_subdivision_mask(self):
         """Uniform periodic cubics: each column is 1/8 [1 4 6 4 1] (vkjet's
         Oslo transfer)."""

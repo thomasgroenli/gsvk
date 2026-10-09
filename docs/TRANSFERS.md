@@ -1,7 +1,9 @@
 # Axis operators and transfers — design
 
-**Status: being built** (decisions ruled 2026-10-09, §9). §8 gives the
-build order.
+**Status: first version built** (2026-10-09; decisions in §9):
+`Tensor.view`, `gsvk/transfers.py` (`AxisMatrix`, `prolongation`,
+`projection`, `Kron`), `KnotVector.refine`, and the README's "Transfers"
+section.
 
 gsvk provides primitives. Multilevel solvers (vkjet's BPX-preconditioned
 Gauss–Newton CG) are clients in their own package (the architecture split of

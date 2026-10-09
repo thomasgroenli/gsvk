@@ -211,6 +211,19 @@ class Index(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.kv['x']
 
+    def test_refine(self):
+        kv = gsvk.KnotVector([0.0, 1.0, 3.0])
+        self.assertEqual(kv.refine().base, [0.0, 0.5, 1.0, 2.0, 3.0])
+        self.assertEqual(kv.refine(2).n_intervals, 8)
+        self.assertEqual(kv.refine(0).base, kv.base)
+        self.assertEqual(kv.refine().extent, kv.extent)          # the period
+        ghosts = kv.left_pad(2).right_pad(1).left_pad_inf(1).right_pad_inf(2)
+        self.assertEqual(ghosts.refine().base,
+                         [-INF, 0.0, 0.0, 0.0, 0.5, 1.0, 2.0, 3.0, 3.0, INF, INF])
+        for bad in (-1, 1.5, True):
+            with self.subTest(times=bad), self.assertRaises(gsvk.InvalidError):
+                kv.refine(bad)
+
     def test_pads(self):
         self.assertEqual(self.kv.left_pad(2).base[:3], [0.0, 0.0, 0.0])
         self.assertEqual(self.kv.right_pad(2).base[-3:], [0.7, 0.7, 0.7])

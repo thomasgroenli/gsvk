@@ -179,6 +179,25 @@ class KnotVector:
             return (1 - f) * self.get(i) + f * self.get(i + 1)
         raise TypeError(f'KnotVector index {item!r}')
 
+    def refine(self, times: int = 1) -> 'KnotVector':
+        """The midpoint of every finite interval of non-zero width inserted,
+        ``times`` times: each refinement doubles those intervals. Padding
+        (repeated knots) and ±∞ ghosts are kept as they are, and so is a
+        periodic knot vector's period, so the B-splines on ``refine(k)``
+        contain those on this knot vector (:func:`gsvk.prolongation`)."""
+        if isinstance(times, bool) or not isinstance(times, (int, np.integer)) or times < 0:
+            raise InvalidError(f'KnotVector.refine: times must be an integer >= 0, got {times!r}')
+        base = self.base
+        for _ in range(int(times)):
+            out = []
+            for a, b in zip(base[:-1], base[1:]):
+                out.append(a)
+                if math.isfinite(a) and math.isfinite(b) and b > a:
+                    out.append((a + b) / 2)
+            out.append(base[-1])
+            base = out
+        return KnotVector(base)
+
     def left_pad(self, n: int) -> 'KnotVector':
         """``n`` more copies of ``base[0]`` in front (knot multiplicity)."""
         return KnotVector([self.base[0]] * n + self.base)
