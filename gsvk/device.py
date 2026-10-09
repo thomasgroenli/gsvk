@@ -469,6 +469,10 @@ class Device:
         # read-only tensors those share by content, weak on the tensor.
         self._space_uploads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._space_tensors: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+        # gsvk.Kron: AxisMatrix -> Basis1D, weak on the matrix; dense position
+        # grids by shape, weak on the tensor.
+        self._axis_uploads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._grid_tensors: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
         # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
         # every tensor its own allocation, as before). Ranges return to it
         # when the graveyard reaps a tensor.
@@ -1217,6 +1221,8 @@ class Device:
             self._identity_tables.clear()
             self._space_uploads.clear()
             self._space_tensors.clear()
+            self._axis_uploads.clear()
+            self._grid_tensors.clear()
             for t in list(self._tensors):
                 t.free()
             with self._gy_lock:  # including allocations a finalizer is retiring elsewhere

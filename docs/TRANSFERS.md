@@ -190,6 +190,15 @@ row's weights, an absolute-column table, stride 0.
 **Restriction gathers.** `K.T` is a forward apply with the transposed rows,
 never the adjoint of the prolongation: scattering was 2.5–5× slower.
 
+**Built (2026-10-09).** Per device, channel count and input shape, a `Kron`
+keeps a plan: the axis uploads and position grids (cached per device and
+shared between `Kron`s), and an exactly sized buffer per intermediate pass.
+An axis whose matrix is `None` or the identity takes no pass. At the
+production shape the built `Kron` takes 0.81 / 0.59 / 0.49 ms to prolong and
+0.60 / 0.46 / 0.62 ms to restrict at ratios 2 / 4 / 8, the measured order
+choosing descending, descending and ascending for restriction: the best
+numbers of the table below.
+
 **Pass order matters** (§4.1): prolongation runs fastest from axis 0 up;
 for restriction the better order depends on the shapes (**Open**).
 

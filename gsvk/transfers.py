@@ -4,7 +4,9 @@
   on the host, in row form.
 - :func:`prolongation`: the exact transfer from a coarse space into a fine
   one that contains it; :func:`projection`: the L2 projection between any
-  two spaces.
+  two spaces. Given two :class:`~gsvk.Space`, both return a :class:`Kron`.
+- :class:`Kron`: the tensor product of axis matrices, applied to coefficient
+  tensors on the GPU, one apply per axis.
 """
 
 from __future__ import annotations
@@ -12,14 +14,21 @@ from __future__ import annotations
 import bisect
 import collections
 import math
+import threading
+import time
 
 import numpy as np
 
 from ._reference_builders import unreached
-from .errors import InvalidError, ShapeError
-from .space import Space1D
+from .basis import Basis1D, identity_table
+from .device import Device, Tensor
+from .encoded import ENCODED
+from .errors import DeviceMismatchError, InvalidError, ShapeError
+from .kernel import apply, wait_idle
+from .space import Space, Space1D
+from .validate import MAX_NDIM
 
-__all__ = ['AxisMatrix', 'prolongation', 'projection']
+__all__ = ['AxisMatrix', 'Kron', 'prolongation', 'projection']
 
 
 class AxisMatrix:
@@ -88,6 +97,12 @@ class AxisMatrix:
     @property
     def width(self) -> int:
         return self.cols.shape[1]
+
+    @property
+    def is_identity(self) -> bool:
+        n = self.shape[0]
+        return (n == self.n_in and self.width == 1 and (self.vals[:, 0] == 1).all()
+                and (self.cols[:, 0] == np.arange(n)).all())
 
     def _triplets(self):
         r, k = np.nonzero(self.vals)
@@ -200,6 +215,8 @@ def prolongation(coarse: Space1D, fine: Space1D) -> AxisMatrix:
     fine interval's coordinate, where it is active; 0 elsewhere); the
     residual decides whether the spaces are nested.
     """
+    if isinstance(coarse, Space) and isinstance(fine, Space):
+        return Kron([prolongation(c, f) for c, f in _pairs(coarse, fine, 'prolongation')])
     if not isinstance(coarse, Space1D) or not isinstance(fine, Space1D):
         raise TypeError('prolongation: two Space1D (or two Space, for a Kron)')
     kc, kf = coarse.kv, fine.kv
@@ -287,6 +304,8 @@ def projection(src: Space1D, dst: Space1D) -> AxisMatrix:
     - **Dead coefficients** (no interval sees them) stay 0.
     - The rows are dense, decaying away from the diagonal: :meth:`prune`.
     """
+    if isinstance(src, Space) and isinstance(dst, Space):
+        return Kron([projection(a, b) for a, b in _pairs(src, dst, 'projection')])
     if not isinstance(src, Space1D) or not isinstance(dst, Space1D):
         raise TypeError('projection: two Space1D (or two Space, for a Kron)')
     ks, kd = src.kv, dst.kv
@@ -333,3 +352,197 @@ def projection(src: Space1D, dst: Space1D) -> AxisMatrix:
         P = np.linalg.lstsq(G, Gs, rcond=None)[0]
     P[np.abs(P) <= 1e-14 * np.abs(P).max(initial=0.0)] = 0.0
     return AxisMatrix.from_dense(P)
+
+
+def _pairs(a: Space, b: Space, what: str):
+    if a.ndim != b.ndim:
+        raise ShapeError(f'{what}: {a.ndim} dims and {b.ndim}')
+    return zip(a.dims, b.dims)
+
+
+# ---- Kron: the tensor product on the GPU ----------------------------------
+
+_lock = threading.Lock()
+
+
+def _ident(dev: Device) -> Basis1D:
+    """The order-1 identity basis: address I (stride 1, table [[0]])."""
+    with _lock:
+        b = dev._grid_tensors.get(('ident',))
+        if b is None or not b._finalizer.alive:
+            b = dev._grid_tensors[('ident',)] = dev.tensor(np.ones((1, 1, 1), np.float32))
+            b.read_only = True
+    return Basis1D(b, 1, identity_table(dev, 1))
+
+
+def _axis_basis(dev: Device, M: AxisMatrix) -> Basis1D:
+    """M as a basis: row j's weights as constant pieces, its columns as the
+    table (absolute, stride 0)."""
+    with _lock:
+        e = dev._axis_uploads.get(M)
+        if e is None or not (e.coefficients._finalizer.alive and e.table._finalizer.alive):
+            pieces = dev.tensor(M.vals.astype(np.float32)[:, :, None])
+            table = dev.tensor(M.cols.astype(np.int32))
+            pieces.read_only = table.read_only = True
+            e = dev._axis_uploads[M] = Basis1D(pieces, 0, table)
+    return e
+
+
+def _grid(dev: Device, shape: tuple) -> Tensor:
+    """Every point of a grid as encoded positions: interval = index, frac 0."""
+    with _lock:
+        t = dev._grid_tensors.get(shape)
+        if t is None or not t._finalizer.alive:
+            idx = np.indices(shape).reshape(len(shape), -1).T
+            e = np.zeros(idx.shape, ENCODED)
+            e['interval'] = idx
+            t = dev._grid_tensors[shape] = dev.tensor(e)
+            t.read_only = True
+    return t
+
+
+class _Plan:
+    """A Kron's passes for one device, channel count and input shape: per
+    pass order, (axis, the input's view shape, the sample grid, the bases)
+    and an exactly sized buffer for each intermediate result."""
+
+    def __init__(self, kron: 'Kron', dev: Device, shape_in: tuple, n_ch: int):
+        self.dev, self.n_ch, self.shape_in = dev, n_ch, shape_in
+        mats = [m if m is not None else AxisMatrix.identity(n) for m, n in zip(kron.mats, shape_in)]
+        active = [d for d, m in enumerate(kron.mats) if m is not None and not m.is_identity] or [0]
+        self.mats = mats
+        self.shape_out = tuple(m.shape[0] for m in mats)
+        self.ident = _ident(dev)
+        self.bases = {d: _axis_basis(dev, mats[d]) for d in active}
+        orders = {'ascending': active} if len(active) == 1 else \
+            {'ascending': active, 'descending': active[::-1]}
+        self.passes = {k: self._passes(o) for k, o in orders.items()}
+        self.order = 'ascending'
+        self.measured = len(orders) == 1
+
+    def _passes(self, order):
+        out, shape = [], list(self.shape_in)
+        for k, d in enumerate(order):
+            s_in = tuple(shape)
+            shape[d] = self.mats[d].shape[0]
+            s_out = tuple(shape)
+            outer, rest = math.prod(s_in[:d]), s_in[d + 1:]
+            lead = (outer,) if outer > 1 else ()
+            primal = lead + (s_in[d],) + rest + (self.n_ch,)
+            grid = _grid(self.dev, lead + (s_out[d],) + rest)
+            bases = ([self.ident] if lead else []) + [self.bases[d]] + [self.ident] * len(rest)
+            n = math.prod(s_out)
+            buf = None if k == len(order) - 1 else self.dev.empty((n, self.n_ch))
+            out.append((primal, grid, bases, n, buf))
+        return out
+
+    def run(self, src: Tensor, dst: Tensor, accumulate: bool, order: str) -> None:
+        passes = self.passes[order]
+        cur = src
+        for k, (primal, grid, bases, n, buf) in enumerate(passes):
+            last = buf is None
+            out = dst.view((n, self.n_ch)) if last else buf
+            apply(bases, grid, cur.view(primal), out, accumulate=accumulate and last)
+            cur = out
+
+    def choose_order(self, src: Tensor) -> None:
+        """Both orders, interleaved, the fastest of three runs each, into a
+        scratch output; then the slower order's buffers are let go."""
+        trial = self.dev.empty(self.shape_out + (self.n_ch,))
+        best = {}
+        for _ in range(3):
+            for name in self.passes:
+                wait_idle(self.dev)
+                t0 = time.perf_counter()
+                self.run(src, trial, False, name)
+                wait_idle(self.dev)
+                dt = time.perf_counter() - t0
+                best[name] = min(best.get(name, dt), dt)
+        trial.free()
+        self.order = min(best, key=best.get)
+        self.passes = {self.order: self.passes[self.order]}
+        self.measured = True
+
+
+class Kron:
+    """``⊗_d M_d``: one :class:`AxisMatrix` per axis (``None`` for an
+    identity axis), applied to coefficient tensors ``(*shape_in, n_ch)`` ->
+    ``(*shape_out, n_ch)`` on the GPU (docs/TRANSFERS.md §4).
+
+    - ``K.apply(src, dst, accumulate=True)``; ``K @ src`` (a new tensor).
+    - ``K.T``: the transposes, in their own row form, so restriction gathers.
+    - One gsvk.apply per non-identity axis (``None``, or an identity
+      matrix, takes none): the axes before it merged into
+      one identity dimension, those after it identity dimensions, the
+      samples every point of the pass's output grid (positions cached per
+      device and shape). The passes chain through two scratch tensors.
+    - The pass order (from axis 0 up, or down) is measured once per device,
+      channel count and input shape, on the first apply outside a capture.
+      The first apply also uploads, so it must not be inside a capture.
+    """
+
+    __array_ufunc__ = None
+
+    def __init__(self, mats):
+        mats = list(mats)
+        if not 1 <= len(mats) <= MAX_NDIM:
+            raise ShapeError(f'Kron: 1 to MAX_NDIM={MAX_NDIM} axes, got {len(mats)}')
+        for m in mats:
+            if m is not None and not isinstance(m, AxisMatrix):
+                raise TypeError(f'Kron: AxisMatrix or None per axis, got {type(m).__name__}')
+        self.mats = tuple(mats)
+        self._t = None
+        self._plans = {}
+
+    @property
+    def ndim(self) -> int:
+        return len(self.mats)
+
+    @property
+    def T(self) -> 'Kron':
+        if self._t is None:
+            self._t = Kron([m.T if m is not None else None for m in self.mats])
+            self._t._t = self
+        return self._t
+
+    def _plan(self, src: Tensor) -> _Plan:
+        if not isinstance(src, Tensor):
+            raise TypeError(f'Kron: src must be a gsvk.Tensor, got {type(src).__name__}')
+        if src.dtype != np.float32 or src.ndim != self.ndim + 1:
+            raise ShapeError(f'Kron: src must be float32 (*shape_in, n_ch) with '
+                             f'{self.ndim} axes, got {src.dtype} {src.shape}')
+        shape_in, n_ch = src.shape[:-1], src.shape[-1]
+        for d, (m, n) in enumerate(zip(self.mats, shape_in)):
+            if m is not None and m.n_in != n:
+                raise ShapeError(f'Kron: axis {d} takes {m.n_in}, src has {n}')
+        key = (src.device, shape_in, n_ch)
+        plan = self._plans.get(key)
+        if plan is None:
+            plan = self._plans[key] = _Plan(self, src.device, shape_in, n_ch)
+        return plan
+
+    def apply(self, src: Tensor, dst: Tensor, accumulate: bool = True) -> None:
+        """``dst += (⊗ M_d) src`` (``dst = …`` with ``accumulate=False``)."""
+        plan = self._plan(src)
+        if not isinstance(dst, Tensor) or dst.shape != plan.shape_out + (plan.n_ch,) \
+                or dst.dtype != np.float32:
+            raise ShapeError(f'Kron: dst must be float32 {plan.shape_out + (plan.n_ch,)}, got '
+                             f'{getattr(dst, "dtype", None)} {getattr(dst, "shape", None)}')
+        if dst.device is not src.device:
+            raise DeviceMismatchError('Kron: src and dst are on different devices')
+        if dst._ver is src._ver:
+            raise InvalidError('Kron: dst is src (or a view of it); the passes would overwrite '
+                               'what they read')
+        if not plan.measured and getattr(src.device._tls, 'capture', None) is None:
+            plan.choose_order(src)
+        plan.run(src, dst, accumulate, plan.order)
+
+    def __matmul__(self, src) -> Tensor:
+        """``(⊗ M_d) src``: a new tensor."""
+        plan = self._plan(src)
+        out = src.device.empty(plan.shape_out + (plan.n_ch,))
+        self.apply(src, out, accumulate=False)
+        return out
+
+    def __repr__(self):
+        return 'Kron([' + ', '.join(repr(m) if m is not None else 'None' for m in self.mats) + '])'
