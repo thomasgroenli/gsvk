@@ -578,9 +578,9 @@ plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 
 **Later:**
 - **Sorting** behind `SpaceMatrix` (§3.4).
-- **Refinement and BPX transfers.** The solver's multigrid preconditioner
-  needs prolongation between nested spaces (knot insertion). That gets its
-  own design once this layer exists.
+- **Refinement and transfers:** docs/TRANSFERS.md (axis matrices, exact
+  prolongation and L2 projection between spaces, separable application,
+  `KnotVector.refine`). The multilevel solver itself is a client.
 
 ## 9. Decisions
 
