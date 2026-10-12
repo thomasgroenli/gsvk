@@ -5,14 +5,14 @@
 `kernel_fit_loss`, `reference.fit_term(loss=...)`, `tests/test_loss.py`, FIT.md
 and the README.
 
-A term's loss is ½ Σ r² today. Clients need other losses per residual:
+A plain term's loss is ½ Σ r². Clients need other losses per residual:
 - **vkjet's wrapped rows.** An aliased Doppler reading asserts r ≡ 0 (mod m),
   m = 2·venc. Its loss is the wrapped Gaussian at temperature τ (σ = τm,
   branches −1, 0, 1).
   - τ = 0.10 in the in vivo production runs, 0.25 in the phantom's wrapped
     recipe (vkflow `flow5_vkjet_video.py --venc`).
   - τ < 0 is the cosine loss.
-  - τ = 0 is a residual today: `ops.wrap(r, m)`.
+  - τ = 0 is a plain residual: `ops.wrap(r, m)`.
 - **Robust data terms** (Huber, Cauchy) and **one-sided penalties**
   (inequality constraints, which an ALM will need) have the same shape.
 
@@ -40,8 +40,8 @@ term = gsvk.Term([tpb], lambda E, p, k: [E[0][2] - p[0]], x,
 
 This ρ is vkjet's −σ² log Σ_b exp(−u_b²/2σ²) less its value at 0. Its
 Gauss–Newton weight is the default, 1 (§3).
-- **Checked:** traced by today's tracer, ρ is 40 forward instructions. On the
-  float64 host tapes it matches vkjet's `wrapped_half_sq` to 1.7e-16·m², and
+- **Checked:** ρ traces to 40 forward instructions. On the float64 host
+  tapes it matches vkjet's `wrapped_half_sq` to 1.7e-16·m², and
   the tracer's derivative matches `soft_unwrap` (vkjet's hand-written ψ) to
   1.2e-15 (τ = 0.1 and 0.25, 20k rows).
 - **Weights:** fold √w into the residual and the period, as vkjet does.
@@ -60,7 +60,7 @@ Residual m of a term at a sample is r_m. Its loss is ρ_m, by default ½r².
   Here W_m ≥ 0, per residual and sample, is the loss's Gauss–Newton weight
   (§3).
 - `residuals()` still reads r.
-- A masked sample adds nothing, as today, even where ψ(0) ≠ 0.
+- A masked sample adds nothing, as in a plain term, even where ψ(0) ≠ 0.
 - A NaN residual stays NaN in ρ, in ψ, in the loss and in the gradient.
 
 **The model.** Per residual, each Gauss–Newton step minimises
@@ -111,7 +111,7 @@ at least the model's predicted amount: actual ≥ predicted.
 
 ## 4. Why a primitive
 
-**τ = 0** is a residual today: `ops.wrap(r, m)`. Its loss is ½wrap(r)², and
+**τ = 0** is a plain residual: `ops.wrap(r, m)`. Its loss is ½wrap(r)², and
 the derivative of wrap is 1.
 
 **τ > 0 as a residual.** Write r̃ = sign(wrap(r))·√(2ρ), so that ½r̃² = ρ.
@@ -148,7 +148,7 @@ separately.
 ρ, ψ and W are copied into the existing tapes, with r read from the saved
 state:
 
-| Tape | Today | With a loss on residual m |
+| Tape | Plain term | With a loss on residual m |
 |---|---|---|
 | forward | saves r, then the jet entries the backward reads | also stores ρ for every residual of the term, after them |
 | backward (`gradient`) | seeds the reverse sweep with r_m | seeds it with ψ_m(r_m) |
@@ -159,7 +159,7 @@ state:
 | loss pass | ½ Σ r² | ½ Σ 2ρ over the ρ columns |
 
 The graph folds products by a literal 1. With W = 1, the tangent, hvp,
-jacobian and scaling tapes are therefore word for word today's. Such a loss
+jacobian and scaling tapes are therefore a plain term's, word for word. Such a loss
 costs ψ in the backward and one stored float per residual in the forward.
 
 **ρ for every residual.** A term with any loss stores ρ for all its
@@ -217,7 +217,7 @@ choice, not gsvk's.
 ```
 gsvk.Term(tpbs, program, x, payload=None, consts=None, loss=None)
 ```
-- **`loss=None`:** ½r² on every residual, as today.
+- **`loss=None`:** ½r² on every residual, a plain term.
 - **`loss=f`:** f on every residual.
 - **`loss=[f0, None, ...]`:** one entry per residual; `None` means ½r².
 - **`f(r, p, k)`** returns ρ, or `(ρ, W)`.
@@ -263,6 +263,11 @@ it through.
   into its tests), to float32 rounding.
 - The phantom with raw wrapped rows (`--venc 0.308 --tau 0.25`, no
   pre-unwrap): score parity with vkjet, then τ annealing.
+  - **Done (2026-10-09):** rowsolve puts 96.93% of the 12.7M lumen samples
+    on the correct wrap branch, vkjet 96.72%, and matches or beats vkjet's
+    correlations on every component but diastole's shell w (.140 against
+    .154), in about vkjet's time (rowsolve README). τ annealing waits for a
+    schedule hook in rowsolve's solve.
 
 **Measured** with warm clocks (RTX 3090): the CFD phantom's data term, 2M
 rows on the finest field (48, 54, 54, 86, 5), plain and with §1's wrapped
