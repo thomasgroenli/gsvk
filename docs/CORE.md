@@ -162,8 +162,30 @@ The Fit's passes, as the solver layer would issue them:
 
 ### 3.2 The rest of the surface
 
-- **`apply`:** unchanged in phase 1. Phase 2 measures whether it becomes
-  `Gather` / `Scatter` with the identity program (§7).
+- **`apply`:** unchanged in phase 1. In meaning it already is the
+  programmable pair with one tpb, K = 1 and B = n_channels:
+  - **forward** (`dual += A(x) primal`): `Gather` with `out = E[0][0]`, or
+    `out = d + E[0][0]` with the dual as a per-group input and the output
+    (as `Map` allows), when accumulating;
+  - **adjoint** (`primal += A(x)ᵀ dual`): `Scatter` with `G[(0, 0)] = d`,
+    the dual a per-group input, and the default linear tap.
+
+  The kernels differ.
+  - **What apply has and the fit pair lacks** (their spec lists; the fit
+    forward reuses the adjoint's):
+    - channel chunking with register and shared-memory tiers (the fit sets
+      the chunk to the channel count);
+    - ndim to 32;
+    - order-1 dims folded at load;
+    - the forward's `COMBO_SPLIT`, `DIM0_CACHE`, `COALESCE_DUAL` and
+      `OVERWRITE`;
+    - the chunk queue.
+  - **What the fit pair adds:** several tpbs in one walk with piece
+    variants, spliced programs, per-sample tensors, and the tap program
+    with merging.
+
+  Phase 2 closes the first list and measures whether `apply` can become
+  the identity program (§7).
 - **`Map`:** unchanged.
 - **`Capture`:** today it knows the Fit (`use_fit`, `lin`, a relinearise
   hook, the diagonal's merge check). It gets one generic hook instead:
@@ -283,7 +305,8 @@ measured equal.**
     on the NVIDIA cards;
   - on the 3090, A6000 and llvmpipe.
   At N = 1 the fit pair already costs 0.85–0.90× the tuned apply pair
-  (TUNING §9.1), but only at 2D 64² and 3D 16³ with one or two channels.
+  (TUNING §9.1), but only at 2D 64² and 3D 16³ with 4 channels, inside the
+  fit's limits.
 - **If every row is within noise or better,** `apply` becomes a thin call
   of the identity program and its 7 modules go. Otherwise `apply` stays,
   with the rows that keep it recorded.
