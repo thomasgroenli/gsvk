@@ -41,6 +41,16 @@ The least-squares part is all host code:
 - **the saved-state bookkeeping** and linearisation tracking;
 - **the Fit API.**
 
+The fit kernels also have narrower limits than `apply`: ndim ≤ 8 and
+≤ 16 channels, because they bake the channel count into spec constants
+(`max_cached_ch = C`). `apply` keeps it out of them on purpose: a channel
+count is unbounded and lives in the meta UBO, chunked at run time (TUNING
+§1.9), and ndim goes to 32. Measured on llvmpipe (2026-10-12): 1D
+interpolation along axis 0 of a 100×50×50×100 grid, the other three axes as
+250,000 channels, matches numpy to 5.4e-7, and the adjoint's dot test holds
+to 1.6e-8. The ceiling is the device's storage-buffer range (128 MB on
+llvmpipe, ~4 GB on the 3090s), not the channel count.
+
 Four things in the kernels exist only to serve those tapes:
 - an aux binding for the Gauss–Newton product's intermediate;
 - `FIT_NEEDX`, a per-sample input of absolute weight sums for the scaling bound;
@@ -54,7 +64,7 @@ Four things in the kernels exist only to serve those tapes:
 | Device, tensors (`view`, `fill_`, transfers, pool) | every kernel's substrate |
 | `encode`, `histogram`, `permute`, `sort_plan`, `order_stats` | the positions a gather reads and the order a scatter needs. The sort is row-major (last axis fastest), the primal's own layout |
 | `apply` | gather / scatter through one tpb |
-| **`Gather`, `Scatter`** (new public names, the fit kernels) | programmable gather / scatter through tpbs (§3) |
+| **`Gather`, `Scatter`** (new public names, from the fit kernels, with apply's channel model) | programmable gather / scatter through tpbs (§3) |
 | `Map` | the vector programs every client needs; without it, a client writes Vulkan (decision 4) |
 | `Capture` | recording and replay of the above, with a generic replay hook in place of the Fit's |
 | The program language: `ops`, the tracer's graph, tapes, SPIR-V emission | how the programmable kernels are programmed |
@@ -86,26 +96,45 @@ After the move:
 ### 3.1 `Gather` and `Scatter`
 
 ```python
-g = gsvk.Gather(fn, k=('nu',))
+g = gsvk.Gather(fn, components=4, k=('nu',))
 g(tpbs, x, primal, outs, ins=(), k=S, at={'nu': 0})
-# per sample s:  E[j][c] = (A_j primal_c)(x_s) for the (j, c) fn reads;
-#                outs[o][s] = fn(E, *[t[s] for t in ins], k)[o]
+# per sample s and channel group b:
+#     E[j][c] = (A_j primal[..., b*K + c])(x_s)    c < K, for the (j, c) fn reads
+#     outs[o][s, b] = fn(E, *[t[s] for t in ins], k)[o]
 
-s = gsvk.Scatter(fn, tap=None, k=())
+s = gsvk.Scatter(fn, components=4, tap=None, k=())
 s(tpbs, x, out, ins=(), k=S, at={}, accumulate=True)
-# per sample:    G = fn(*[t[s] for t in ins], k)          {(j, c): cotangent}
-# per tap i:     out_c[i] += tap(G, w, k)[c]              w[j]: tpb j's weight at the tap
-#                default tap: sum over (j, c) of G[(j, c)] * w[j]
+# per sample s and group b:   G = fn(*[t[s] for t in ins], k)     {(j, c): cotangent}
+# per tap i:                  out[i, b*K + c] += tap(G, w, k)[c]   w[j]: tpb j's weight
+#                             default tap: sum over j of G[(j, c)] * w[j]
 ```
+
+**Channels: K components, B groups.** A program couples a fixed set of K
+channels, its components: u, v, w, p and the indicator for the phantom's
+Navier–Stokes, K = 5. K is part of the program, ≤ 16, and sizes its
+registers. The kernel runs the program independently for each of B groups
+of K channels. The primal's channel axis is B·K long, components innermost,
+and B is a run-time value in the meta UBO, chunked over the grid's y
+dimension as `apply` chunks its channels (TUNING §1.9). Nothing about B
+reaches a spec constant or the pipeline key.
+
+| Use | K | B |
+|---|---|---|
+| `apply`: the identity program | 1 | n_channels |
+| 1D interpolation along axis 0 of a 100⁴ grid, the other axes as channels | 1 | 10⁶ |
+| The phantom's physics term | 5 | 1 |
+| A data fit of one field over many right-hand sides | 1 | many |
 
 - **Programs** are the program language (FIT §2): traced once, compiled to
   straight-line SPIR-V, and cached by content (as `Map`).
 - **tpbs:** a call's tpbs share their addressing in every dim and may
   differ in their pieces. They are passed per call, as for `apply`; the
   recording cache keys them.
-- **Per-sample tensors:** `ins` and `outs` are `(n, w)` float32 tensors, up
-  to 3 inputs and 2 outputs. With two outputs, `fn` returns a tuple of
-  lists.
+- **Per-sample tensors:** `ins` and `outs` are float32, up to 3 inputs and 2
+  outputs. An output holds w values per group, `(n, B·w)`. An input is
+  either shared by the groups, `(n, w)` (a payload), or per group,
+  `(n, B·w)` (a previous gather's output); the call says which (decision 3).
+  With two outputs, `fn` returns a tuple of lists.
 - **Masking:** a sample with a NaN fraction in x is masked. Its outputs are
   0, and the scatter skips it.
 - **Taps that share a coefficient.** When `tap` is not linear in `w`, taps
@@ -113,9 +142,11 @@ s(tpbs, x, out, ins=(), k=S, at={}, accumulate=True)
   their summed weight. The tracer decides the linearity; the tables decide
   which dims merge (`FIT_MERGE` today). For a linear `tap` the merge changes
   nothing and is skipped.
-- **Limits:** today's fit limits — ndim ≤ 8, ≤ 16 channels, ≤ 16 tpbs,
-  ≤ 4 variants per dim, a jet of ≤ 64 entries, tapes of ≤ 512
-  instructions.
+- **Limits:** apply's where apply has them: ndim ≤ 32 and a channel count
+  bounded only by the buffer range. A program's own limits: K ≤ 16
+  components, ≤ 16 tpbs, ≤ 4 variants per dim, a jet of ≤ 64 (tpb,
+  component) entries, tapes of ≤ 512 instructions. Today's fit kernels
+  meet the program limits but not apply's: ndim ≤ 8 and B = 1 (§7).
 
 The Fit's passes, as the solver layer would issue them:
 
@@ -185,7 +216,10 @@ test_loss does today.
 
 - **One programmable pair.** After phase 2, if `apply` folds into
   `Gather` / `Scatter`, the core has one gather kernel and one scatter
-  kernel (in its 6 adjoint variants) to tune.
+  kernel (in its 6 adjoint variants) to tune. Its channel loop is apply's:
+  the same chunk tiers (`MAX_CACHED_CH`, `MAX_REGISTER_CH`), the same
+  `CHUNK_SPLIT` and `COALESCE_DUAL`, with a chunk of channels becoming a
+  chunk of groups.
   - Every knob in TUNING §5 then applies to both directions of one pair,
     instead of to two pairs with different choices (TUNING §9.3).
   - `bench_apply` and `bench_fit` merge into one bench over
@@ -217,7 +251,9 @@ cardiacrows. With (A), "solver" is rowsolve with its spline layer inside.
 **Phase 1 — move, no kernel change.**
 1. On a gsvk branch:
    - expose `Gather` / `Scatter` over the fit kernels, with Map-style
-     scalars and the per-sample tensors of §3.1;
+     scalars and the per-sample tensors of §3.1. The API takes K and B from
+     the start, but phase 1 runs B = 1 and ndim ≤ 8 only, and raises
+     otherwise: the fit kernels' reach;
    - move the oracles into `reference`;
    - add the capture hook;
    - make the program IR public.
@@ -233,16 +269,21 @@ cardiacrows. With (A), "solver" is rowsolve with its spline layer inside.
      float atomics' noise;
    - their times, and `bench_fit`'s rows, stay within noise of today's.
 
-**Phase 2 — `apply` as the identity program, if measured equal.**
-- **Measure:** `Gather` / `Scatter` with one tpb and the identity program,
-  against `apply`, over `bench_apply`'s sweep:
-  - ndim 1–4, channels 4 and 32, spc 1–256, sync and async;
+**Phase 2 — apply's reach, then `apply` as the identity program if
+measured equal.**
+- **Give the programmable pair apply's channel loop and dims:** the B
+  groups chunked as apply chunks channels (`MAX_CACHED_CH`,
+  `MAX_REGISTER_CH`, `CHUNK_SPLIT`, `COALESCE_DUAL`), ndim to 32, and the
+  forward's `COMBO_SPLIT` and `DIM0_CACHE`. This is needed for `Gather` /
+  `Scatter` to reach B > 1 at all, whatever `apply`'s fate.
+- **Measure:** `Gather` / `Scatter` with one tpb and the identity program
+  (K = 1), against `apply`, over `bench_apply`'s sweep:
+  - ndim 1–4, channels 4, 32 and 256, spc 1–256, sync and async;
+  - many channels: 1D along axis 0 of a 100⁴ grid (10⁶ channels, 400 MB),
+    on the NVIDIA cards;
   - on the 3090, A6000 and llvmpipe.
   At N = 1 the fit pair already costs 0.85–0.90× the tuned apply pair
   (TUNING §9.1), but only at 2D 64² and 3D 16³ with one or two channels.
-- **First lift apply's wider limits into the programmable pair:** ndim to
-  32, channel chunking past 16 (`MAX_CACHED_CH`, `CHUNK_SPLIT`), the
-  forward's `COMBO_SPLIT`, `DIM0_CACHE` and `COALESCE_DUAL`.
 - **If every row is within noise or better,** `apply` becomes a thin call
   of the identity program and its 7 modules go. Otherwise `apply` stays,
   with the rows that keep it recorded.
@@ -282,7 +323,9 @@ runs as `Map` does now, at copy bandwidth (MAP §4).
    or scatter.
 3. **`Gather` / `Scatter` as named in §3.1:** classes compiled once and
    called with tensors, as `Map`; tpbs per call, as `apply`; scalars from a
-   GPU tensor (recommended).
+   GPU tensor; channels as K components (in the program) by B groups (run
+   time, unbounded); an input marked shared or per group at the call
+   (recommended).
 4. **`Map` stays in the core** (recommended): it is the only kernel that
    is not gather or scatter, but without it a client must write Vulkan.
 5. **`apply` folds into the programmable pair only if phase 2 measures it
