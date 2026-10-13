@@ -199,6 +199,32 @@ class CaptureReplay(unittest.TestCase):
         with self.assertRaisesRegex(InvalidError, 'share a coefficient'):
             cg.replay()
 
+    def test_replay_hooks(self):
+        """before_replay runs before each replay is queued, and a gsvk call it
+        issues runs ahead of the replayed commands; after_replay runs after.
+        Neither runs for the block's own run."""
+        dev = self.dev
+        add = gsvk.Map(lambda a, k: [a + k.s], k=('s',))
+        double = gsvk.Map(lambda a, k: [2.0 * a])
+        a = dev.tensor(np.zeros(5, np.float32))
+        S = dev.tensor(np.ones(1, np.float32))
+        log = []
+        with dev.capture() as cg:
+            double([a], [a])
+            cg.before_replay(lambda: (log.append('before'), add([a], [a], k=S, at={'s': 0})))
+            cg.after_replay(lambda: log.append('after'))
+        np.testing.assert_array_equal(a.numpy(), 0.0)
+        self.assertEqual(log, [])
+        cg.replay()
+        np.testing.assert_array_equal(a.numpy(), 2.0)          # (0 + 1) * 2
+        cg.replay()
+        np.testing.assert_array_equal(a.numpy(), 6.0)          # (2 + 1) * 2
+        self.assertEqual(log, ['before', 'after'] * 2)
+        with self.assertRaises(InvalidError):
+            cg.before_replay(None)
+        with self.assertRaises(InvalidError):
+            cg.after_replay(3)
+
     def test_refused(self):
         dev = self.dev
         w = build(dev, 6)

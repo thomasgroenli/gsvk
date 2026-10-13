@@ -70,6 +70,11 @@ It redoes their host-side work and runs the recorded commands:
   new primal.
 - **Effects.** Every write is counted again (versions), and each fit's
   linearisation point follows, so caches keyed on versions stay right.
+- **A client's own state.** Two hooks let a library on top keep its state
+  as re-issuing its calls would: `cg.before_replay(fn)` runs `fn()` before
+  each replay is queued, under the device lock (it may issue gsvk calls,
+  which run ahead of the replay), and `cg.after_replay(fn)` runs after.
+  Neither runs for the block's own run.
 - **First-run-only work.** Lazy setup belongs to the block's own run: a
   `step` on a fit with no `D` yet runs `scaling()` first. Re-issuing would
   not do it again, so it is recorded in a segment that replays skip.

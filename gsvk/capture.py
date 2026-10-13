@@ -28,6 +28,9 @@ it redoes their cheap host-side work and runs the recorded commands.
   that call would have done.
 - Every write is counted again (versions), and the fit's linearisation
   follows.
+- A client's own state follows through two hooks: ``cap.before_replay(fn)``
+  runs ``fn()`` before each replay is queued (it may issue gsvk calls,
+  which the replay then follows), ``cap.after_replay(fn)`` after it.
 - Scalars, payloads and every tensor's contents are read when the commands
   run, as always. A replay raises only where re-issuing would record
   something else: a tensor the capture uses was freed, the kernel was
@@ -180,6 +183,7 @@ class Capture:
         self.written: set = set()   # uids of the tensors written in the block
         self.tensors: dict = {}     # uid -> every tensor the commands bind
         self.hooks: list = []       # before each replay's submission, under the device lock
+        self.after: list = []       # after it, under the device lock
         self.checks: list = []      # (prepare outside the lock, verify under it: False = again)
         self.fits: dict = {}        # the fits the block called, in order (kept alive)
         self._check_keys: set = set()
@@ -264,7 +268,29 @@ class Capture:
                         e.version += 1
                     else:
                         e._lin = e._lin_state()
+                for h in self.after:
+                    h()
                 return
+
+    def before_replay(self, fn) -> None:
+        """Run ``fn()`` before each replay is queued, under the device lock,
+        after the replay's checks: a client's host work that re-issuing its
+        calls would redo. It may issue gsvk calls (not captured: they run
+        ahead of the replay, which follows them on the queue). Hooks run in
+        the order they were added; add them during the block or after it."""
+        if not callable(fn):
+            raise InvalidError(f'capture: before_replay takes a callable, not a '
+                               f'{type(fn).__name__}')
+        self.hooks.append(fn)
+
+    def after_replay(self, fn) -> None:
+        """Run ``fn()`` after each replay is queued, under the device lock: a
+        client's state that the captured calls change (a linearisation point,
+        say), set again as re-issuing them would set it."""
+        if not callable(fn):
+            raise InvalidError(f'capture: after_replay takes a callable, not a '
+                               f'{type(fn).__name__}')
+        self.after.append(fn)
 
     def _submit(self, op: str, first: bool) -> None:
         """Queue the segments: all of them on the block's own run, those that
