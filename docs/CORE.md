@@ -1,6 +1,6 @@
 # gsvk core — design
 
-**Status: design. Decisions 1–9 ruled (2026-10-13); A–G open (§9).**
+**Status: design; every decision ruled (2026-10-13, §9). Phase 1 under way.**
 
 The owner's rule (2026-10-12): gsvk's kernels are **programmable gather and
 scatter through tpbs**. Everything else belongs at a higher level. The aim
@@ -112,12 +112,12 @@ The layer's boundary is enforced, not assumed.
 
 What leaves the kernels:
 - **`kernel_fit_loss`:** a `Map` sum over the gather's ρ output does the
-  same double-float, deterministic reduction.
-- **`kernel_fit_update`:** a `Map` (`c -= ω g / D`, `g = 0`).
-- **`FIT_NEEDX`:** the scaling's X_e = Σ_k |w_e(k)| is a gather through
-  |pieces| of a primal of ones.
-- **The Fit's constants buffer:** scalars come from a GPU tensor, as in
-  `Map` (`k=S, at=`).
+  same double-float, deterministic reduction, writing the (hi, lo) pair
+  (decision A).
+- **`kernel_fit_update`, `FIT_NEEDX` and the X code:** they serve only
+  `step` and `scaling`, which go (decision D).
+- **The Fit's constants buffer:** scalars come from a GPU tensor through a
+  slot map, as in `Map` (`k=S, at=`; decision C).
 
 After the move:
 - **Public names:** `Fit` and `Term` out; `Gather`, `Scatter` and the
@@ -188,12 +188,12 @@ The Fit's passes, as rowsolve would issue them:
 | Fit pass | Core calls |
 |---|---|
 | forward (residuals, saved state, ρ) | `Gather(primal) → outs = [saved, rho]` |
-| `loss` | `Map` sum over `rho` |
+| `loss` | `Map` sum over `rho`, into a (hi, lo) pair |
 | `gradient` | `Scatter(ins = [saved, payload])`, seeded with ψ |
 | `hvp` | `Gather(v, ins = [saved, payload]) → y`, then `Scatter(ins = [saved, y, payload])`, seeded with W·y |
 | `diagonal` | `Scatter(ins = [saved, payload])`: √W·J entries, a tap program squaring each residual's sum |
-| `scaling` | `Gather(abs-pieces tpbs, ones) → X`, then `Scatter(ins = [saved, X, payload])` with tap \|w\| |
-| `step` | `Map`: `c -= ω g / D`, `g = 0` |
+
+`step` and `scaling` are not ported (decision D).
 
 ### 3.2 The rest of the core
 
@@ -221,12 +221,16 @@ The Fit's passes, as rowsolve would issue them:
 
   Phase 2 closes the first list and measures whether `apply` can become
   the identity program (§7).
-- **`Map`:** unchanged.
+- **`Map`:** a sum may name two scalars, `sum=('hi', 'lo')`, and then
+  writes the double-float pair (decision A).
 - **`Capture`:** today it knows the Fit (`use_fit`, `lin`, a relinearise
-  hook, the diagonal's merge check). It gets one generic hook instead:
-  `cap.before_replay(fn)`, a callable run under the device lock before each
-  replay, which may queue work. rowsolve registers its relinearisation
-  there. Replay semantics otherwise stay as CAPTURE.md has them.
+  hook, the diagonal's merge check). It gets two generic hooks instead
+  (decision E): `cap.before_replay(fn)`, run under the device lock before
+  each replay, which may queue work (rowsolve's relinearisation), and
+  `cap.after_replay(fn)`, run after its submission (rowsolve's
+  linearisation state follows). The merge check belongs to `Scatter`, which
+  decides the merge. Replay semantics otherwise stay as CAPTURE.md has
+  them.
 - **Encode axes:** unchanged. `upload_axis` takes a `KnotVector` or a
   breakpoint array, and `KnotVector.encode` stays the oracle.
 - **The program IR becomes public:** the graph, its leaves and ops, the
@@ -318,12 +322,15 @@ spline layer) → rowsolve → cardiacrows.
 
 ## 7. Migration
 
-**Phase 1 — move, no kernel change.**
+**Phase 1 — move; kernel interfaces only** (decision B).
 1. On a gsvk branch:
    - expose `Gather` / `Scatter` over the fit kernels, with Map-style
-     scalars and the per-sample tensors of §3.1. The API takes K and B from
-     the start, but phase 1 runs B = 1 and ndim ≤ 8 only, and raises
-     otherwise: the fit kernels' reach;
+     scalars and the per-sample tensors of §3.1. The kernels' interfaces
+     change (bindings, program stubs, metas: a second output and a third
+     input for the forward, the scalar slot map); their walks and the
+     scatter do not. The API takes K and B from the start, but phase 1 runs
+     B = 1 and ndim ≤ 8 only, and raises otherwise: the fit kernels' reach;
+   - `Map`'s (hi, lo) sum;
    - move the gather and scatter oracles into `reference`;
    - add the capture hook;
    - make the program IR public, and split `_trace.py`: differentiation
@@ -332,8 +339,8 @@ spline layer) → rowsolve → cardiacrows.
    - move the space-upload caches off `Device` into the spline layer, and
      add the import test.
 2. Port `Fit`, `Term` and the losses into rowsolve on those calls and on
-   gsvk's `vjp` and `jvp`. `Map` replaces the loss and update kernels, and
-   the |pieces| gather replaces `FIT_NEEDX` (both subject to A and D).
+   gsvk's `vjp` and `jvp`, without `step` and `scaling`. `Map` replaces the
+   loss kernel.
 3. Docs: FIT.md's least-squares half and LOSS.md go with `Fit`; FIT.md's
    kernel half becomes the `Gather` / `Scatter` doc, its program-language
    and derivative sections stay. The transfers stay where they are, in the
@@ -375,9 +382,9 @@ runs as `Map` does now, at copy bandwidth (MAP §4).
 
 - **Performance of the split passes.**
   - The loss as a `Map` over a separate ρ output adds one output stream
-    to the forward.
-  - The scaling's X becomes an extra gather. Only `step` uses `scaling`;
-    rowsolve does not.
+    to the forward, M floats a sample, for every term.
+  - Each pass is a call of its own (a submission outside a capture) where
+    the Fit recorded all its terms' passes in one.
   - Both are measured in phase 1's gate.
 - **Capture semantics.** The Fit's relinearisation-at-replay moves behind
   a generic hook. CAPTURE.md's guarantees stay; their test moves with the
@@ -421,36 +428,27 @@ runs as `Map` does now, at copy bandwidth (MAP §4).
    Gram and stiffness matrices, knot insertion at given positions, degree
    elevation.
 
-**Open** (found reading the kernels for phase 1; recommendations given):
-- **A. The loss's precision.** `Map`'s sum writes hi + lo rounded to
-  float32; `Fit.loss` keeps the double-float pair, and rowsolve's step
-  acceptance takes `loss − new`, which near convergence is below float32's
-  resolution of the loss. Recommended: a `Map` sum may name two scalars,
-  `sum=('hi', 'lo')`, and writes the pair (one more meta int). The
-  alternative, a loss kernel of its own, breaks the rule.
-- **B. Phase 1 changes kernel interfaces.** The fit forward has one output
-  and two inputs; the loss as a `Map` needs ρ in its own tensor (`Map`
-  cannot pick columns out of the saved rows, and `Tensor.view` has no
-  offset). Recommended: phase 1 may change bindings, program stubs and
-  metas, not the walk or the scatter. The forward gets a second output and
-  a third input (§3.1's 3 in, 2 out), and every term writes ρ (½ r² for a
-  plain residual): one more stream of M floats a sample, measured at the
+**Ruled (owner, 2026-10-13), found reading the kernels for phase 1:**
+- **A. The loss's precision.** A `Map` sum may name two scalars,
+  `sum=('hi', 'lo')`, and writes the double-float pair. `Map`'s sum wrote
+  hi + lo rounded to float32, and rowsolve's step acceptance takes
+  `loss − new`, which near convergence is below float32's resolution of
+  the loss.
+- **B. Phase 1 changes kernel interfaces,** not walks or scatters: the
+  forward gets a second output and a third input (§3.1's 3 in, 2 out), and
+  every term writes ρ (½ r² for a plain residual) in its own tensor, which
+  the loss's `Map` sums (`Map` cannot pick columns out of the saved rows,
+  and `Tensor.view` has no offset). The extra stream is measured at the
   gate.
-- **C. Scalars.** `Map` reads k through a slot map in its meta, so one
-  pipeline serves every `at=`; the fit kernels read the constants at fixed
-  indices. Recommended: the same slot map in the fit meta, over baking
-  `at` into the SPIR-V (a pipeline per assignment).
-- **D. `step` and `scaling`.** rowsolve uses neither (its
-  Levenberg–Marquardt uses `diagonal`). Recommended: drop them from the
-  port, with the update kernel, `FIT_NEEDX` and its in-kernel code, and the
-  |pieces| gather; a |w| tap stays expressible as a tap program.
-- **E. The replay hooks (6's form).** The Fit uses three capture internals:
-  relinearising before a replay, its linearisation following after one, and
-  the diagonal's merge check. The merge check belongs to `Scatter`, which
-  decides the merge, and stays in the core. Recommended: public
-  `before_replay(fn)` and `after_replay(fn)`.
+- **C. Scalars through a slot map** in the fit meta, as `Map`: one pipeline
+  serves every `at=`.
+- **D. `step` and `scaling` are not ported,** nor the update kernel,
+  `FIT_NEEDX` and its in-kernel code. rowsolve uses neither (its
+  Levenberg–Marquardt uses `diagonal`); a |w| tap stays expressible as a
+  tap program.
+- **E. Replay hooks:** public `before_replay(fn)` and `after_replay(fn)`;
+  the merge check stays in the core, with `Scatter`.
 - **F. Channel reductions** (map–reduce over a program's channels, for
-  coupling beyond K = 16). Recommended: not in any phase; a note for later
-  work.
-- **G. No compatibility shim.** Recommended: `gsvk.Fit` and `gsvk.Term`
-  leave without aliases; the vkjet-on-gsvk probe breaks (it is a probe).
+  coupling beyond K = 16): in no phase; a note for later work.
+- **G. No compatibility shim:** `gsvk.Fit` and `gsvk.Term` leave without
+  aliases; the vkjet-on-gsvk probe breaks (it is a probe).
