@@ -1795,7 +1795,8 @@ The final tree passed the following gates:
 
 ## 9. Fit kernels (`gsvk.fit`)
 
-The fit's design is in docs/FIT.md. This section keeps the measurements
+The fit kernels are gsvk.Gather / gsvk.Scatter's (docs/GATHER.md); the
+least-squares Fit moved to rowsolve (its docs/FIT.md). This section keeps the measurements
 behind it: RTX 3090 (595.91), 1e6 samples sorted by cell, a periodic uniform
 cubic with value / first / second-derivative variants, 4 channels. The
 prototypes are in the 2026-09-29/30 session scratchpad (`nop/`, `delayed/`).
@@ -1874,7 +1875,7 @@ only while the driver unrolled the loop, though:
 - **Two loops chosen by a specialisation constant** kept polynomial
   programs identical, but left programs with new operations interpreted.
 
-**The program spliced in as SPIR-V** (gsvk/_spirv.py, FIT.md §3). Each
+**The program spliced in as SPIR-V** (gsvk/_spirv.py, GATHER.md §4). Each
 tape becomes straight-line SSA code in place of a stub function, so the
 driver never decides about unrolling. Against the interpreter of 7c668ea,
 nine terms, all six pipelines each:

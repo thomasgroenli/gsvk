@@ -187,38 +187,29 @@ v = r.view((n, n_ch))                        # one allocation, another shape
   first apply, which must come before any capture. At 48³×80 with 3 channels
   a level transfers in 0.5–0.8 ms, about vkjet's `axis_csr`.
 
-### Fitting
+### Programmable gather and scatter
 
-`gsvk.Fit` fits a primal against terms with programmable residuals:
-data fits, linear PDEs with per-sample coefficients, boundary conditions,
-and polynomial nonlinear PDEs. A term's program is a Python function of its
-tpbs' values `E[j][c]`, per-sample payload `p[i]` and constants `k.name`,
-compiled into the kernels (docs/FIT.md):
+`gsvk.Gather` and `gsvk.Scatter` run a program per sample through tpbs
+(docs/GATHER.md). A program is a Python function of its tpbs' values
+`E[j][c]`, per-sample inputs `p[i]` and scalars `k.name`, compiled into the
+kernels as straight-line code:
 
 ```python
-pde = gsvk.Term([[Bxx, B], [B, Byy]], lambda E, p, k: [E[0][0] + E[1][0] - p[0]],
-                x_col, payload=f)
-fit = gsvk.Fit(primal, [gsvk.Term([[B, B]], lambda E, p, k: [E[0][0] - p[0]], x_data, y), pde])
-fit.gradient(g)                                        # the gradient, for your optimiser
-fit.hvp(v, Hv)                                         # and J^T J v, for Gauss-Newton CG
-fit.diagonal(d)                                        # and diag(J^T J): damping, preconditioning
+pde = gsvk.Gather(lambda E, p, k: [E[0][0] + E[1][0] - p[0]], components=1)
+pde([Bxx_tpb, Byy_tpb], x_col, primal, [r], ins=[f])        # r = u_xx + u_yy - f
+back = gsvk.Scatter(lambda r, k: {(0, 0): r[0], (1, 0): r[0]}, components=1)
+back([Bxx_tpb, Byy_tpb], x_col, g, ins=[r])                 # g += A^T r
 ```
 
-A term's N tpbs share one walk over the combos per pass: 0.32–0.33× the cost of
+A program's N tpbs share one walk over the combos: 0.32–0.33× the cost of
 N separate forward and adjoint applies at N = 4, and 0.23–0.25× for 3D
 Navier–Stokes (TUNING §9).
 
-A residual's loss is ½r² unless the term gives it another, ρ(r, p, k),
-in the same language (docs/LOSS.md): robust data terms, or an aliased
-reading's wrapped Gaussian. The gradient is Jᵀψ with ψ = ρ' derived by the
-tracer; `hvp` and `diagonal` use JᵀWJ, W the loss's Gauss–Newton weight
-(default 1):
-
-```python
-cauchy = lambda r, p, k: 0.5 * k.c2 * ops.log1p(r * r / k.c2)
-data = gsvk.Term([[B, B]], lambda E, p, k: [E[0][0] - p[0]], x_data, y,
-                 consts={'c2': 0.01}, loss=cauchy)    # or loss=[cauchy, None, ...]
-```
+**Differentiation** stays with the op set: `gsvk.vjp` and `gsvk.jvp` in any
+program, and `gsvk.Derivatives(fn)` for a gather program's derivatives in a
+later scatter that sees only what the gather stored (`D.saved`, the minimal
+state). Least squares with per-residual losses, Gauss–Newton and BPX are
+built on these in rowsolve (`rowsolve.Fit`; its docs/FIT.md and LOSS.md).
 
 ### Vector programs
 
@@ -346,12 +337,13 @@ gsvk/_perf.py      VK_KHR_performance_query (GS_VK_TUNED_PERF)
 gsvk/_abi.py       meta layouts, bindings, spec-constant order (checked by tests/test_abi.py)
 gsvk/_pool.py      caching tensor allocator
 gsvk/sortplan.py   sort_plan / SortPlan
-gsvk/fit.py        Fit / Term: least squares with programmable residuals (docs/FIT.md)
-gsvk/_trace.py     programs: tracer, tapes, float64 evaluators
-gsvk/_fitkernel.py fit pipelines per device
+gsvk/gather.py     Gather / Scatter: programmable gather and scatter through tpbs (docs/GATHER.md)
+gsvk/ad.py         vjp, jvp, Derivatives: differentiation of programs
+gsvk/_trace.py     programs: the graph, tapes, the float64 evaluator
+gsvk/_fitkernel.py gather / scatter pipelines and recordings per device
 gsvk/map.py        Map: traced programs over aligned tensors, with reductions (docs/MAP.md)
 gsvk/_mapkernel.py map pipelines, partials and recordings per device
-gsvk/_spirv.py     programs written into the fit and map modules as straight-line SPIR-V
+gsvk/_spirv.py     programs written into the gather, scatter and map modules as straight-line SPIR-V
 gsvk/ops.py        the program language's functions
 gsvk/capture.py    Capture: calls recorded into one command buffer and replayed (docs/CAPTURE.md)
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
@@ -371,7 +363,6 @@ scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG 
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
 bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)
 bench/bench_host.py        per-call host cost with the GPU stubbed out
-bench/bench_fit.py         gsvk.Fit against N separate applies (TUNING §9.1)
 bench/bench_map.py         gsvk.Map against vkCmdCopyBuffer (docs/MAP.md §4)
 bench/bench_capture.py     a CG solve issued call by call against replayed (docs/CAPTURE.md §4)
 tests/                     unittest suite; GSVK_TEST_DEVICE picks the device

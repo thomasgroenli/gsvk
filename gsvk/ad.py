@@ -37,12 +37,165 @@ import inspect
 
 import numpy as np
 
-from ._trace import _ARITH, Graph, Sym, _reverse_rule, _tangent_rule
+from ._trace import _ARITH, Graph, Sym
 from .errors import InvalidError
 
 __all__ = ['Derivatives', 'jvp', 'vjp']
 
 _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+
+
+# ---- each op's rules -------------------------------------------------------------------------
+# Reverse mode: _reverse_rule gives (operand, contribution) for each operand that
+# depends on a variable, from the node's adjoint g; val(j) is program node j's
+# value (the node itself: the rules build on the program's graph).
+# The products of the non-polynomial rules are MULZ (0 x anything = 0): where a
+# select drops a branch, that branch's adjoint is exactly 0, and its derivative
+# there may be NaN or inf (sqrt of a negative, log of 0), which a plain product
+# would carry into the gradient. So are a mul's products below a branch of a
+# select, min or max (`gated`), where the other factor may be NaN or inf. Forward
+# mode needs no MULZ: the select itself drops the dropped branch's tangent.
+
+def _reverse_rule(t: Graph, n: tuple, g: int, val, i: int, dep, gated) -> list:
+    op, args = n[0], n[1:]
+    a = args[0]
+    b = args[1] if len(args) > 1 else None
+    Z = lambda f: t.op('mulz', g, f)
+    y = lambda: val(i)
+    out = []
+
+    def put(j, v):
+        if dep[j]:
+            out.append((j, v))
+    if op == 'add':
+        put(a, g); put(b, g)
+    elif op == 'sub':
+        put(a, g); put(b, t.op('neg', g))
+    elif op == 'neg':
+        put(a, t.op('neg', g))
+    elif op == 'mul':
+        gm = lambda v: t.op('mulz' if gated[i] else 'mul', g, v)
+        if a == b:
+            put(a, t.op('mul', t.lit(2.0), gm(val(a))))
+        else:
+            if dep[a]: put(a, gm(val(b)))
+            if dep[b]: put(b, gm(val(a)))
+    elif op == 'div':
+        if dep[a]: put(a, Z(t.op('rcp', val(b))))
+        if dep[b]: put(b, t.op('neg', Z(t.op('div', y(), val(b)))))
+    elif op == 'rcp':
+        put(a, t.op('neg', Z(t.op('mul', y(), y()))))
+    elif op == 'sqrt':
+        put(a, Z(t.op('mul', t.lit(0.5), t.op('rcp', y()))))
+    elif op == 'rsqrt':
+        yy = y()
+        put(a, Z(t.op('mul', t.lit(-0.5), t.op('mul', yy, t.op('mul', yy, yy)))))
+    elif op == 'exp':
+        put(a, Z(y()))
+    elif op == 'expm1':
+        put(a, Z(t.op('add', y(), t.lit(1.0))))
+    elif op == 'log':
+        put(a, Z(t.op('rcp', val(a))))
+    elif op == 'log1p':
+        put(a, Z(t.op('rcp', t.op('add', val(a), t.lit(1.0)))))
+    elif op == 'sin':
+        put(a, Z(t.op('cos', val(a))))
+    elif op == 'cos':
+        put(a, Z(t.op('neg', t.op('sin', val(a)))))
+    elif op == 'tanh':
+        yy = y()
+        put(a, Z(t.op('sub', t.lit(1.0), t.op('mul', yy, yy))))
+    elif op == 'abs':
+        put(a, Z(t.op('sign', val(a))))
+    elif op == 'pow':                                    # y = a^b
+        if dep[a]: put(a, Z(t.op('div', t.op('mul', val(b), y()), val(a))))
+        if dep[b]: put(b, Z(t.op('mul', y(), t.op('log', val(a)))))
+    elif op == 'atan2':                                  # atan2(a, b), a the ordinate
+        r2 = t.op('add', t.op('mul', val(a), val(a)), t.op('mul', val(b), val(b)))
+        if dep[a]: put(a, Z(t.op('div', val(b), r2)))
+        if dep[b]: put(b, t.op('neg', Z(t.op('div', val(a), r2))))
+    elif op == 'wrap':                                   # a - b round(a / b)
+        put(a, g)
+        if dep[b]: put(b, t.op('neg', Z(t.op('round', t.op('div', val(a), val(b))))))
+    elif op in ('min', 'max'):                           # a where a < b (min) / a > b (max), else b
+        c = t.op('gt', val(b), val(a)) if op == 'min' else t.op('gt', val(a), val(b))
+        zero = t.lit(0.0)
+        put(a, t.op('sel', c, g, zero)); put(b, t.op('sel', c, zero, g))
+    elif op == 'sel':
+        c, x, yv = args
+        zero = t.lit(0.0)
+        cv = val(c)
+        put(x, t.op('sel', cv, g, zero)); put(yv, t.op('sel', cv, zero, g))
+    elif op in ('gt', 'ge', 'sign', 'round'):
+        pass                                             # zero derivative
+    else:
+        raise AssertionError(f'no reverse rule for {op}')
+    return out
+
+
+def _tangent_rule(t: Graph, n: tuple, ta, val, i: int, dep) -> int:
+    """Forward mode: the tangent of node i from its operands' tangents ta(j)
+    (literal 0 off the jet's paths)."""
+    op, args = n[0], n[1:]
+    a = args[0]
+    b = args[1] if len(args) > 1 else None
+    y = lambda: val(i)
+    m = lambda u, v: t.op('mul', u, v)
+    if op == 'add':
+        return t.op('add', ta(a), ta(b))
+    if op == 'sub':
+        return t.op('sub', ta(a), ta(b))
+    if op == 'neg':
+        return t.op('neg', ta(a))
+    if op == 'mul':
+        parts = []
+        if dep[a]: parts.append(m(ta(a), val(b)))
+        if dep[b]: parts.append(m(val(a), ta(b)))
+        return parts[0] if len(parts) == 1 else t.op('add', *parts)
+    if op == 'div':
+        return t.op('div', t.op('sub', ta(a), m(y(), ta(b))), val(b))
+    if op == 'rcp':
+        return t.op('neg', m(m(y(), y()), ta(a)))
+    if op == 'sqrt':
+        return t.op('div', m(t.lit(0.5), ta(a)), y())
+    if op == 'rsqrt':
+        yy = y()
+        return m(m(t.lit(-0.5), m(yy, m(yy, yy))), ta(a))
+    if op == 'exp':
+        return m(y(), ta(a))
+    if op == 'expm1':
+        return m(t.op('add', y(), t.lit(1.0)), ta(a))
+    if op == 'log':
+        return t.op('div', ta(a), val(a))
+    if op == 'log1p':
+        return t.op('div', ta(a), t.op('add', val(a), t.lit(1.0)))
+    if op == 'sin':
+        return m(t.op('cos', val(a)), ta(a))
+    if op == 'cos':
+        return t.op('neg', m(t.op('sin', val(a)), ta(a)))
+    if op == 'tanh':
+        yy = y()
+        return m(t.op('sub', t.lit(1.0), m(yy, yy)), ta(a))
+    if op == 'abs':
+        return m(t.op('sign', val(a)), ta(a))
+    if op == 'pow':
+        parts = []
+        if dep[a]: parts.append(t.op('div', m(m(val(b), y()), ta(a)), val(a)))
+        if dep[b]: parts.append(m(m(y(), t.op('log', val(a))), ta(b)))
+        return parts[0] if len(parts) == 1 else t.op('add', *parts)
+    if op == 'atan2':
+        r2 = t.op('add', m(val(a), val(a)), m(val(b), val(b)))
+        return t.op('div', t.op('sub', m(val(b), ta(a)), m(val(a), ta(b))), r2)
+    if op == 'wrap':
+        return t.op('sub', ta(a), m(t.op('round', t.op('div', val(a), val(b))), ta(b)))
+    if op in ('min', 'max'):
+        c = t.op('gt', val(b), val(a)) if op == 'min' else t.op('gt', val(a), val(b))
+        return t.op('sel', c, ta(a), ta(b))
+    if op == 'sel':
+        return t.op('sel', val(args[0]), ta(args[1]), ta(args[2]))
+    if op in ('gt', 'ge', 'sign', 'round'):
+        return t.lit(0.0)
+    raise AssertionError(f'no tangent rule for {op}')
 
 
 class _D:

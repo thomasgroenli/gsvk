@@ -1,10 +1,12 @@
-"""Device side of gsvk.fit: the fit pipelines and recycled recording slots,
-one FitKernel per device, owned by its Kernel (``Kernel.fit``).
+"""Device side of gsvk.Gather and gsvk.Scatter (gsvk/gather.py): the
+programmable kernels' pipelines (kernel_fit_fwd, the gather; kernel_fit_adj,
+the scatter) and their recording ring, one FitKernel per device, owned by
+its Kernel (``Kernel.fit``).
 
-The fit adjoint takes the same build as the apply adjoint (_grp, plain or
+The scatter takes the same build as the apply adjoint (_grp, plain or
 _nosg, with _af where float atomics exist): both scatter through
 kernel_apply_scatter*.glsl, so the device's subgroup support decides both
-alike. Fit pipelines use push descriptors only, like the encode family.
+alike. The pipelines use push descriptors only, like the encode family.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from __future__ import annotations
 import hashlib
 
 from . import _spirv
-from ._abi import _FIT_BINDINGS, APPLY_META_INTS, FIT_LOSS_SPEC_IDS, FIT_META_INTS, FIT_SPEC_IDS
+from ._abi import _FIT_BINDINGS, APPLY_META_INTS, FIT_META_INTS, FIT_SPEC_IDS
 from ._pipeline import PipelineSlot, _load_spv, pipeline_stats_fns, strip_nan_preserve
 from ._ring import RingSlot, _align_up
 from . import knobs
@@ -26,7 +28,8 @@ class FitKernel:
     def __init__(self, k):
         dev = k.dev
         if k.push_descriptor is None:
-            raise UnsupportedError(f'gsvk.fit needs VK_KHR_push_descriptor on {dev.name}')
+            raise UnsupportedError(f'gsvk.Gather / Scatter need VK_KHR_push_descriptor on '
+                                   f'{dev.name}')
         self.k, self.dev = k, dev
         suffix = k.adj_spv_name.split('kernel_apply_adj_tuned', 1)[1]   # '_af_grp', '', ...
         self.adj_spv_name = 'kernel_fit_adj' + suffix
@@ -43,11 +46,6 @@ class FitKernel:
         self.fwd = PipelineSlot(dev, 'kernel_fit_fwd', _FIT_BINDINGS, True, k.pipeline_cache,
                                 stats, spv=self.base['fwd'], spec_ids=FIT_SPEC_IDS)
         self.programs: dict[bytes, PipelineSlot] = {}
-        self.loss = PipelineSlot(dev, 'kernel_fit_loss', _FIT_BINDINGS, True, k.pipeline_cache,
-                                 stats, spec_ids=FIT_LOSS_SPEC_IDS, layout_of=self.fwd)
-        # Slots returned by dropped fits, by (meta ints, writes); each carries
-        # the timeline value after which the GPU no longer reads it.
-        self._spare: dict[tuple, list] = {}
         # Gather / Scatter recordings (a key-indexed LRU, as apply's). Each
         # slot's meta UBO holds the apply meta (binding 5) and, from
         # fmeta_off bytes on, the fit meta (binding 8).
@@ -76,37 +74,14 @@ class FitKernel:
                 spv=spv, spec_ids=FIT_SPEC_IDS, layout_of=self.fwd)
         return slot
 
-    def slot(self, meta_ints: int, n_writes: int, types, meta_binding: int) -> RingSlot:
-        spare = self._spare.get((meta_ints, n_writes))
-        if spare:
-            s = spare.pop()
-            if s.signal_value > self.dev.completed:
-                self.dev.wait_value(s.signal_value, 'fit: slot reuse')
-            s.key = None
-        else:
-            s = RingSlot(self.dev, self.k.cmd_pool, meta_ints, n_writes)
-        s.preset(types, meta_binding)
-        return s
-
-    def give_back(self, s: RingSlot, meta_ints: int, n_writes: int, signal: int) -> None:
-        """A dropped fit's slot; reusable once the timeline passes ``signal``.
-        Called from finalizers: no lock, no waiting."""
-        s.signal_value = max(s.signal_value, signal)
-        self._spare.setdefault((meta_ints, len(s.writes)), []).append(s)
-
     def release(self) -> None:
         for s in self.ring:
             s.destroy()
         self.index.clear()
         self.preps.clear()
-        for spare in self._spare.values():
-            for s in spare:
-                s.destroy()
-        self._spare.clear()
         for slot in self.programs.values():
             slot.destroy()          # share fwd's layouts: destroy them first
         self.programs.clear()
-        self.loss.destroy()
         self.fwd.destroy()
 
 

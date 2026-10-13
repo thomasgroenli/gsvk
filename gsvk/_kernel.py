@@ -340,7 +340,8 @@ class Kernel:
         self._concat_ids = itertools.count(1)
 
         # Reusable scratch for apply metas and recorded copy regions.
-        #: gsvk.fit's pipelines, made on first use (_fitkernel.fit_kernel_for).
+        #: gsvk.Gather / Scatter's pipelines and recordings, made on first use
+        #: (_fitkernel.fit_kernel_for).
         self.fit = None
         #: gsvk.Map's pipelines and recordings, made on first use (_mapkernel.map_kernel_for).
         self.map = None

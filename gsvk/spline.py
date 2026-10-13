@@ -9,8 +9,8 @@
 - ``M.T @ r``: ``Aᵀ(x) r``, a new ``(*A.shape, n_ch)`` tensor.
 
 ``@`` allocates and overwrites, as numpy does; a sample whose position is
-masked (NaN, or ±∞ on a periodic axis) reads NaN, as in
-:meth:`gsvk.Fit.residuals`, and adds nothing to ``Aᵀ(x) r``. In loops,
+masked (NaN, or ±∞ on a periodic axis) reads NaN and adds nothing to
+``Aᵀ(x) r``. In loops,
 ``M.apply`` / ``M.T.apply`` write into a given tensor with gsvk.apply's
 accumulate convention. The first version does not sort: both directions
 run over the positions in the caller's order.

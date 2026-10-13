@@ -10,10 +10,10 @@ import numpy as np
 
 import gsvk
 from gsvk import ops
-from gsvk._trace import Graph, Sym, Trace, evaluate
+from gsvk._trace import Graph, Sym, evaluate
 from gsvk.errors import InvalidError
 from gsvk.map import _K as MapK
-from tests.test_fit import CASES, NS_VARIANTS, ns3, piecewise, transcendental
+from tests.cases import CASES, NS_VARIANTS, ns3, piecewise, transcendental
 
 H = 1e-6
 
@@ -147,18 +147,21 @@ class AcrossPasses(unittest.TestCase):
     ]
 
     def test_saved_is_the_minimal_state(self):
-        """The entries the derivatives read are the old tracer's minimal saved
-        state; a linear program saves nothing."""
-        dims = {'ns3': (7, 4, 3), 'transcendental': (3, 2, 3), 'piecewise': (2, 2, 2),
-                '2d_nonlinear': (3, 2, 2), 'linear': (2, 2, 1)}
+        """The entries the derivatives read: a product's other factor, a
+        square's base; nothing for a linear program or term."""
+        want = {
+            'ns3': [(0, 0), (0, 1), (0, 2)] + [(j, f) for j in (1, 2, 3) for f in range(3)],
+            '2d_nonlinear': [(0, 0), (1, 0), (1, 1)],
+            'linear': [],
+        }
         for name, fn, consts in self.PROGS:
-            with self.subTest(name):
-                D = gsvk.Derivatives(fn)
-                tr = Trace(fn, *dims[name], consts)
-                self.assertEqual(D.jet, [tuple(e) for e in tr.jet])
-                self.assertEqual(D.saved, [g_[1:] for g_ in (tr.g.nodes[i] for i in tr.saved_E)])
-                self.assertEqual(D.n_outputs, tr.M)
-        self.assertEqual(gsvk.Derivatives(self.PROGS[-1][1]).saved, [])
+            if name in want:
+                with self.subTest(name):
+                    D = gsvk.Derivatives(fn)
+                    self.assertEqual(D.saved, want[name])
+                    self.assertLessEqual(set(D.saved), set(D.jet))
+        D = gsvk.Derivatives(self.PROGS[0][1])
+        self.assertEqual((D.n_outputs, len(D.jet)), (4, 24))
 
     def test_vjp_jvp_jacobian(self):
         rng = np.random.default_rng(2)

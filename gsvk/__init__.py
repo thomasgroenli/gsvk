@@ -19,7 +19,6 @@ from . import ops, reference
 from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, ShapeError,
                      UnsupportedError, VulkanError)
 from .kernel import apply, encode, flush, histogram, permute, release, wait_idle
-from .fit import Fit, Term
 from .ad import Derivatives, jvp, vjp
 from .gather import Gather, Scatter
 from .map import Map
@@ -35,8 +34,8 @@ from .validate import MAX_NDIM
 __version__ = '0.1.0'
 
 __all__ = [
-    'Axis', 'Basis1D', 'Capture', 'Derivatives', 'Device', 'ENCODED', 'Fit', 'Gather', 'Map',
-    'Scatter', 'Tensor', 'Term', 'jvp', 'vjp',
+    'Axis', 'Basis1D', 'Capture', 'Derivatives', 'Device', 'ENCODED', 'Gather', 'Map',
+    'Scatter', 'Tensor', 'jvp', 'vjp',
     'apply', 'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
     'identity_table', 'KnotVector', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
     'shutdown', 'SortPlan', 'Space', 'Space1D', 'SpaceMatrix', 'Spline', 'bspline',

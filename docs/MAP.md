@@ -51,7 +51,7 @@ step([r, z], [r, ap, d], k=S, at={'rz': 0, 'pap': 3, 'mu': 5, 'rzn': 1})
   - The call returns once the work is queued, like `apply`. Reading a
     tensor (`numpy()`) waits.
 
-The program language is the fit's (FIT.md §2): `+ - * /`, `**`, unary minus,
+The program language is the gather's (GATHER.md §2): `+ - * /`, `**`, unary minus,
 `abs`, `round`, comparisons for `ops.where`, and the functions of `gsvk.ops`.
 The semantics are the same too: IEEE NaN, hardware `sin`, `cos` and `log`.
 Python numbers are compiled in. Scalars are not, so one compiled program
@@ -87,13 +87,14 @@ serves every value and every slot assignment.
 - **Over no elements** a sum is 0, a max −inf and a min +inf. A call with
   no elements and no reduction does nothing.
 - **Versions.** Outputs' versions are bumped, and `k`'s with a reduction.
-  A Fit whose primal a Map writes sees the change, as after any gsvk write.
+  A client tracking versions (rowsolve's Fit, say) sees a Map's write, as
+  any gsvk write.
 
 ## 3. How a call runs
 
 `kernel_map.comp.glsl` is one module with a stub, `map_prog(i, K, red)`.
 gsvk/_spirv.py replaces the stub's body with the program's tape as
-straight-line SPIR-V, as for the fit (TUNING §9.2), for one assignment of
+straight-line SPIR-V, as for a gather (TUNING §9.2), for one assignment of
 the call's tensors to bindings (T0–T15). Modules are cached by content, so
 Maps with the same program share a pipeline. The reduction kind is a spec
 constant.
@@ -142,13 +143,13 @@ each tensor read or written once.
 | Tensors | float32, ≤ 16 distinct per call, each ≤ `maxStorageBufferRange` |
 | Scalars | ≤ 16 names per Map |
 | Reductions | one per Map: sum, max or min |
-| Tape | as the fit's: ≤ 512 instructions, ≤ 32 distinct literals, ≤ 256 registers |
+| Tape | as a gather's: ≤ 512 instructions, ≤ 32 distinct literals, ≤ 256 registers |
 | Device | needs `VK_KHR_push_descriptor` and 18 storage buffers per stage |
 
 ## 6. Design decisions
 
 - **A compiled object, `gsvk.Map(fn)`,** with positional inputs, then `k`,
-  as the fit's programs take `(E, p, k)`.
+  as a gather's programs take `(E, *ins, k)`.
 - **Scalars as named slots of one tensor, chosen per call (`at=`)**, not a
   tensor per scalar and not values compiled in. The solver keeps all its
   scalars in one small tensor and rotates slots between iterations (rz and

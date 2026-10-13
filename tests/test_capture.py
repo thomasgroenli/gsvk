@@ -1,7 +1,8 @@
 """gsvk capture: a captured block, run at the block's exit and replayed, gives
 what issuing the same calls again gives; replay redoes the calls' host-side
-work (relinearisation, concat refills, versions); what a capture refuses.
-Device under test: $GSVK_TEST_DEVICE (default 0)."""
+work (concat refills, versions, a nonlinear tap's merge check, the client's
+hooks); what a capture refuses. Device under test: $GSVK_TEST_DEVICE
+(default 0)."""
 
 from __future__ import annotations
 
@@ -13,26 +14,43 @@ import numpy as np
 
 import gsvk
 from gsvk.errors import InvalidError
+from tests.cases import CASES, make_case
 from tests.common import device_under_test, rel_err, transfer_lock_order
-from tests.test_fit import CASES, make_term, move
 
 TABLES = [np.array([[0, 1, 2, 3]], np.int32), np.array([[0, 1, 2]], np.int32)]
+_MOVE = gsvk.Map(lambda c, k: [0.9 * c + 0.01])
+
+
+def move(p):
+    _MOVE([p], [p])
 
 
 def build(dev, seed: int = 0):
     """Everything one body uses, identical for the same seed: a nonlinear
-    fit (tables that are not the identity), a Map moving its primal, a 2D
-    apply (concat), a sort (encode, histogram, permute) and copies."""
+    gather (tables that are not the identity), a scatter through the
+    default tap and one through a squaring tap (merged taps), a Map moving
+    the primal, a 2D apply (concat), a sort (encode, histogram, permute)
+    and copies."""
     rng = np.random.default_rng(seed)
     w = types.SimpleNamespace()
-    term, primal, _ = make_term(dev, rng, **dict(CASES['2d_nonlinear'], tables=TABLES))
-    w.term = term
-    w.P = dev.tensor(primal)
-    w.fit = gsvk.Fit(w.P, [term])
-    shape = primal.shape
-    w.g, w.hv, w.hv2, w.dg = (dev.zeros(shape) for _ in range(4))
-    w.v = dev.tensor(rng.standard_normal(shape).astype(np.float32))
-    w.L = dev.zeros((2,))
+    c = make_case(dev, rng, **dict(CASES['2d_nonlinear'], tables=TABLES))
+    w.case = c
+    prog = c.program
+    w.gather = gsvk.Gather(lambda E, p, k: (prog(E, p, k), [E[0][0] * E[1][1]]), components=2,
+                           k=('a',))
+    M = w.gather.widths[0]
+    jet = w.gather.jet
+    w.lin = gsvk.Scatter(lambda r, k: {e: r[i % M] for i, e in enumerate(jet)}, components=2)
+    w.square = gsvk.Scatter(lambda r, k: [r[i % M] for i in range(len(jet))], components=2,
+                            tap=lambda G, wt, k: {cc: sum((G[i] * wt[j] for i, (j, ce)
+                                                           in enumerate(jet) if ce == cc), 0.0)
+                                                  ** 2 for cc in range(2)})
+    w.K = dev.tensor(np.array([c.consts['a']], np.float32))
+    w.P = dev.tensor(c.primal)
+    shape = c.primal.shape
+    w.r, w.r2 = dev.zeros((c.n, M)), dev.zeros((c.n, M))
+    w.sq = dev.zeros((c.n, 1))
+    w.g, w.dg = dev.zeros(shape), dev.zeros(shape)
     w.S = dev.tensor(np.array([1e-6, 0, 0, 0], np.float32))
     w.upd = gsvk.Map(lambda p, g, k: [p - k.lr * g], k='lr')
     ext, order, n = (9, 8), 4, 3000
@@ -53,12 +71,12 @@ def build(dev, seed: int = 0):
 
 
 def body(w):
-    w.fit.gradient(w.g, accumulate=False)
-    w.fit.hvp(w.v, w.hv, accumulate=False)
-    w.fit.diagonal(w.dg, accumulate=False)
-    w.fit.loss(w.L)
-    w.upd([w.P], [w.P, w.g], k=w.S, at={'lr': 0})          # the primal moves:
-    w.fit.hvp(w.v, w.hv2, accumulate=False)                # relinearises in the block
+    c = w.case
+    w.gather(c.tpbs, c.x, w.P, [w.r, w.sq], ins=[c.payload], k=w.K, at={'a': 0})
+    w.lin(c.tpbs, c.x, w.g, ins=[w.r], accumulate=False)
+    w.square(c.tpbs, c.x, w.dg, ins=[w.r], accumulate=False)
+    w.upd([w.P], [w.P, w.g], k=w.S, at={'lr': 0})          # the primal moves
+    w.gather(c.tpbs, c.x, w.P, [w.r2, w.sq], ins=[c.payload], k=w.K, at={'a': 0})
     gsvk.apply(w.tpb, w.x, w.pa, w.da, accumulate=False)
     gsvk.apply(w.tpb, w.x, w.pb, w.da, adjoint=True, accumulate=False)
     gsvk.encode(w.axes, w.xw, w.xe)
@@ -68,7 +86,7 @@ def body(w):
     w.c.copy_(w.da)
 
 
-FLOATS = ('P', 'g', 'hv', 'hv2', 'dg', 'L', 'pb', 'da', 'c')
+FLOATS = ('P', 'r', 'r2', 'sq', 'g', 'dg', 'pb', 'da', 'c')
 
 
 class CaptureReplay(unittest.TestCase):
@@ -93,7 +111,6 @@ class CaptureReplay(unittest.TestCase):
             if isinstance(ta, gsvk.Tensor):
                 self.assertEqual(tb.version - b.v0[name], ta.version - a.v0[name],
                                  f'{what}{name}.version')
-        self.assertEqual(b.fit._lin == b.fit._lin_state(), a.fit._lin == a.fit._lin_state())
 
     @staticmethod
     def versions(w):
@@ -109,28 +126,10 @@ class CaptureReplay(unittest.TestCase):
             body(a)
         with self.dev.capture() as cg:
             body(b)
-        self.assertGreaterEqual(cg.n_ops, 13)
+        self.assertGreaterEqual(cg.n_ops, 12)
         cg.replay()
         cg.replay()
         self.assert_same(a, b)
-
-    def test_stale_at_replay(self):
-        """The block's first hvp took the saved state as current; the primal
-        moved before the replay (outside), so the replay runs the
-        forwards first, as an issued hvp would."""
-        a, b = build(self.dev, 1), build(self.dev, 1)
-        for w in (a, b):
-            w.fit.gradient(w.g, accumulate=False)
-        a.fit.hvp(a.v, a.hv, accumulate=False)
-        with self.dev.capture() as cg:
-            b.fit.hvp(b.v, b.hv, accumulate=False)
-        for w in (a, b):
-            move(w.P)
-            w.fit.set_consts(0, a=0.9)
-        a.fit.hvp(a.v, a.hv, accumulate=False)
-        cg.replay()
-        self.assertLess(rel_err(b.hv.numpy(), a.hv.numpy()), 2e-5)
-        self.assertEqual(b.fit._lin, b.fit._lin_state())
 
     def test_concat_refresh(self):
         """Bases written between replays reach the next replay (the concat is
@@ -183,14 +182,17 @@ class CaptureReplay(unittest.TestCase):
         np.testing.assert_array_equal(b.da.numpy(), a.da.numpy())
         np.testing.assert_array_equal(b.bo.numpy(), a.bo.numpy())
 
-    def test_diagonal_tables_changed(self):
-        """A table change that would pick another diagonal pipeline makes the
-        replay raise; one that would not is read and passes."""
+    def test_merge_tables_changed(self):
+        """A table change that would pick another pipeline for a nonlinear
+        tap (other dims merged) makes the replay raise; one that would not
+        is read and passes."""
         dev = self.dev
         w = build(dev, 5)
+        c = w.case
+        w.gather(c.tpbs, c.x, w.P, [w.r, w.sq], ins=[c.payload], k=w.K, at={'a': 0})
         with dev.capture() as cg:
-            w.fit.diagonal(w.dg, accumulate=False)
-        tb = w.term.tpbs[0][0].table
+            w.square(c.tpbs, c.x, w.dg, ins=[w.r], accumulate=False)
+        tb = c.tpbs[0][0].table
         tb.write(np.array([[1, 2, 3, 0]], np.int32))       # still no two taps alike
         cg.replay()
         tb.write(np.array([[0, 1, 1, 2]], np.int32))       # two taps on one coefficient
@@ -229,9 +231,7 @@ class CaptureReplay(unittest.TestCase):
         refused = [
             (lambda: w.g.numpy(), 'host transfer'),
             (lambda: w.g.write(np.zeros(w.g.shape, np.float32)), 'host transfer'),
-            (lambda: w.fit.residuals(), 'host transfer'),
-            (lambda: w.fit.loss(), 'pass out='),
-            (lambda: w.fit.set_consts(0, a=0.1), 'host transfer'),
+            (lambda: w.K.write(np.ones(1, np.float32)), 'host transfer'),
             (lambda: gsvk.order_stats(w.tpb, w.x, w.pa.shape, [64]), 'host transfer'),
             (lambda: dev.capture().__enter__(), 'do not nest'),
         ]
@@ -240,14 +240,14 @@ class CaptureReplay(unittest.TestCase):
                 with dev.capture():
                     f()
         with dev.capture() as cg:
-            w.fit.gradient(w.g)
+            move(w.P)
             with self.assertRaisesRegex(InvalidError, 'inside its own block'):
                 cg.replay()
         with self.assertRaisesRegex(InvalidError, 'the block raised'):
             cg2 = dev.capture()
             try:
                 with cg2:
-                    w.fit.gradient(w.g)
+                    move(w.P)
                     raise KeyError('x')
             except KeyError:
                 pass
@@ -309,7 +309,7 @@ class CaptureReplay(unittest.TestCase):
         with transfer_lock_order(dev, bad):
             with dev.capture() as cg:
                 body(w)
-            w.term.tpbs[0][0].table.write(np.array([[1, 2, 3, 0]], np.int32))
+            w.case.tpbs[0][0].table.write(np.array([[1, 2, 3, 0]], np.int32))
             move(w.P)
             cg.replay()
         self.assertEqual(bad, [], '\n'.join(bad))

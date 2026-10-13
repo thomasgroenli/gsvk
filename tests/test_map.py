@@ -93,7 +93,7 @@ class MapKernel(unittest.TestCase):
 
     def test_every_op(self):
         """Every op on the GPU against the float64 tape, n not a multiple of
-        the workgroup; hardware sin / cos / log (FIT.md §2: accuracy)."""
+        the workgroup; hardware sin / cos / log (GATHER.md §2: accuracy)."""
         rng = np.random.default_rng(1)
         n = 100_003
         a, b = (rng.standard_normal(n).astype(np.float32) for _ in range(2))

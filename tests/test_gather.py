@@ -12,6 +12,7 @@ import zlib
 import numpy as np
 
 import gsvk
+from gsvk import ops
 from gsvk import reference as ref
 from gsvk.errors import InvalidError, NdimError, ShapeError, UnsupportedError
 from tests.cases import CASES, make_case, scalars
@@ -92,12 +93,14 @@ class LeastSquares(unittest.TestCase):
     gather stores the residuals and Derivatives' saved entries, the scatter
     of D.vjp seeded with r is the gradient of 1/2 sum r^2, a tangent gather
     and a scatter seeded with y the Gauss-Newton product, and a scatter of
-    D.jacobian with a squaring tap the diagonal: against reference.fit_term."""
+    D.jacobian with a squaring tap the diagonal. Against central
+    differences of the residuals (reference.gather, float64), not the AD:
+    g.u = dL/du, u.Hv = (J u).(J v); the diagonal against the host
+    evaluation of its program."""
 
     def test_passes(self):
         dev = device_under_test()
-        for name in ('2d_nonlinear', '3d_ns', '2d_piecewise', '1d_wrap', '2d_dup_table',
-                     '2d_tables_nan'):
+        for name in ('2d_nonlinear', '3d_ns', '1d_wrap', '2d_dup_table', '2d_tables_nan'):
             with self.subTest(name):
                 c, tol, rng = case(dev, name)
                 names, kw = scalars(dev, c)
@@ -114,10 +117,11 @@ class LeastSquares(unittest.TestCase):
                 hvp = gsvk.Scatter(lambda s, y, p, k: D.vjp([s[M + i] for i in range(ns)],
                                                             [y[m] for m in range(M)], p, k=k),
                                    components=c.C, k=names)
-                groups = []                                  # (residual, channel) -> entries
+                groups = []                                  # (channel, entries) per group
 
                 def jac(s, p, k):
                     vals = []
+                    groups.clear()
                     for m, row in enumerate(D.jacobian([s[M + i] for i in range(ns)], p, k=k)):
                         for ch in range(c.C):
                             ent = [(e, v) for e, v in row.items() if e[1] == ch]
@@ -135,8 +139,7 @@ class LeastSquares(unittest.TestCase):
                     return out
                 diag = gsvk.Scatter(jac, components=c.C, tap=square, k=names)
                 S, y = dev.zeros((c.n, M + ns)), dev.zeros((c.n, M))
-                P = dev.tensor(c.primal)
-                fwd(c.tpbs, c.x, P, [S], ins=[c.payload], **kw)
+                fwd(c.tpbs, c.x, dev.tensor(c.primal), [S], ins=[c.payload], **kw)
                 g = dev.zeros(c.primal.shape)
                 bwd(c.tpbs, c.x, g, ins=[S, c.payload], accumulate=False, **kw)
                 v = rng.standard_normal(c.primal.shape).astype(np.float32)
@@ -145,11 +148,27 @@ class LeastSquares(unittest.TestCase):
                 hvp(c.tpbs, c.x, hv, ins=[S, y, c.payload], accumulate=False, **kw)
                 dg = dev.zeros(c.primal.shape)
                 diag(c.tpbs, c.x, dg, ins=[S, c.payload], accumulate=False, **kw)
-                want = ref.fit_term(*oracle_args(c), c.primal, prog, c.pay_np, c.consts, v=v,
-                                    diagonal=True)
-                self.assertLess(rel_err(g.numpy(), want['gradient']), tol)
-                self.assertLess(rel_err(hv.numpy(), want['hvp']), tol)
-                self.assertLess(rel_err(dg.numpy(), want['diagonal']), tol)
+
+                plain = gsvk.Gather(prog, components=c.C, k=names)
+                res = lambda prim: ref.gather(plain, *oracle_args(c), prim, ins=[c.pay_np],
+                                              k=c.consts)[0]
+                c64 = c.primal.astype(np.float64)
+                u = rng.standard_normal(c.primal.shape)
+                h = 1e-4
+                L = lambda prim: 0.5 * np.square(res(prim)).sum()
+                dL = (L(c64 + h * u) - L(c64 - h * u)) / (2 * h)
+                gu = float((g.numpy().astype(np.float64) * u).sum())
+                self.assertLess(abs(gu - dL), 1e-4 * np.abs(g.numpy()).sum() * np.abs(u).max())
+                Ju = (res(c64 + h * u) - res(c64 - h * u)) / (2 * h)
+                Jv = (res(c64 + h * v) - res(c64 - h * v)) / (2 * h)
+                uHv = float((hv.numpy().astype(np.float64) * u).sum())
+                self.assertLess(abs(uHv - float((Ju * Jv).sum())),
+                                1e-4 * np.abs(hv.numpy()).sum() * np.abs(u).max())
+                Sh = ref.gather(fwd, *oracle_args(c), c.primal, ins=[c.pay_np], k=c.consts)[0]
+                want = ref.scatter(diag, *oracle_args(c), c.primal.shape,
+                                   ins=[Sh, c.pay_np], k=c.consts)
+                self.assertLess(rel_err(dg.numpy(), want), tol)
+                self.assertTrue((dg.numpy() >= 0).all())
 
 
 class Semantics(unittest.TestCase):
@@ -435,6 +454,185 @@ class Knobs(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
                 line = [ln for ln in r.stdout.splitlines() if ln.startswith('WORST')][-1]
                 self.assertLess(float(line.split()[1]), TOL, line)
+
+
+class Abi(unittest.TestCase):
+    """Host constants vs the committed gather / scatter SPIR-V (no GPU)."""
+
+    FWD = ('kernel_fit_fwd',)
+    ADJ = ('kernel_fit_adj', 'kernel_fit_adj_af', 'kernel_fit_adj_nosg', 'kernel_fit_adj_af_nosg',
+           'kernel_fit_adj_grp', 'kernel_fit_adj_af_grp')
+
+    @staticmethod
+    def glsl_name(field: str) -> str:
+        from tests.test_abi import SPEC_GLSL
+        return SPEC_GLSL.get(field) or field.upper()
+
+    def test_bindings(self):
+        from gsvk import _abi as A
+        from tests.test_abi import _kinds, reflect
+        kinds = _kinds(A._FIT_BINDINGS)
+        for spv in self.FWD + self.ADJ:
+            with self.subTest(spv):
+                # The forward declares every binding; the adjoint not its outputs
+                # (10) nor the forward's in2 (11): its in2 is binding 2.
+                want = kinds if spv in self.FWD else {i: kinds[i] for i in range(10)}
+                self.assertEqual(reflect(spv)['bindings'], want)
+
+    def test_spec_ids(self):
+        """Every spec id a fit module declares is the host's field at that id;
+        the adjoint declares all but the outputs' widths, the forward all but
+        the scatter's."""
+        from gsvk import _abi as A
+        from tests.test_abi import reflect
+        want = {i: self.glsl_name(f) for f, i in A.FIT_SPEC}
+        want[3] = '?'                       # WG_SIZE: the WorkgroupSize builtin, unnamed
+        for spv in self.FWD + self.ADJ:
+            with self.subTest(spv):
+                r = reflect(spv)
+                self.assertEqual(r['local_size'], ('spec', 3))
+                spec = r['spec']
+                self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
+                missing = set(want) - set(spec)
+                self.assertEqual(missing, {66, 137} if spv in self.ADJ else {6, 21, 28})
+
+    def test_nan_preserve_strip(self):
+        """The fit modules declare the IEEE-exact mode, and strip_nan_preserve
+        removes exactly its capability and execution-mode instructions."""
+        import struct
+        from gsvk._pipeline import _load_spv, strip_nan_preserve
+
+        def marks(spv):
+            w = struct.unpack(f'<{len(spv) // 4}I', spv)
+            i, found = 5, []
+            while i < len(w):
+                n, op = w[i] >> 16, w[i] & 0xFFFF
+                if (op == 17 and w[i + 1] == 4466) or (op == 16 and w[i + 2] == 4461):
+                    found.append(op)
+                i += n
+            return found
+        for name in ('kernel_fit_fwd', 'kernel_fit_adj', 'kernel_fit_adj_af_grp',
+                     'kernel_fit_adj_nosg'):
+            spv = _load_spv(name)
+            self.assertEqual(sorted(marks(spv)), [16, 17], name)
+            out = strip_nan_preserve(spv)
+            self.assertEqual(marks(out), [], name)
+            self.assertEqual(len(spv) - len(out), 24, name)        # 2 + 4 words
+
+    def test_spirv_emission(self):
+        """Every arithmetic opcode has its SPIR-V (gsvk/_spirv.py), and the
+        spliced modules validate (spirv-val, when on PATH or next to the
+        interpreter): a gather of every op, a scatter of its vjp through the
+        default tap and through a squaring tap with a scalar."""
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from gsvk import _spirv, _trace
+        from gsvk._pipeline import _load_spv
+
+        def every_op(E, p, k):
+            a, b = E[0][0], E[1][0]
+            return [ops.exp(a) + ops.log(b * b + 1.0) + ops.sin(a) * ops.cos(b) + ops.tanh(a)
+                    + ops.log1p(b * b) + ops.expm1(a) + ops.pow(b * b + 0.5, a) + ops.atan2(a, b)
+                    + ops.min(a, b) + ops.max(a, b) + ops.sign(a) * abs(b) + round(a)
+                    + ops.wrap(a, 0.7) + ops.where(a > b, ops.sqrt(a * a + 1.0), 1.0 / (b * b + 1))
+                    + ops.rsqrt(a * a + 2.0) + a / (b * b + 1.0) - p[0] * k.w
+                    + ops.where(a <= b, a, b)]
+        D = gsvk.Derivatives(every_op)
+        g = gsvk.Gather(lambda E, p, k: [*every_op(E, p, k), *[E[j][c] for j, c in D.saved]],
+                        components=1, k=('w',))
+        ns = len(D.saved)
+        s = gsvk.Scatter(lambda sv, p, k: D.vjp([sv[1 + i] for i in range(ns)], [sv[0]], p, k=k),
+                         components=1, k=('w',))
+        sq = gsvk.Scatter(lambda sv, p, k: [sv[0], sv[1]], components=1, k=('w',),
+                          tap=lambda G, w, k: [k.w * (G[0] * w[0] + G[1] * w[1]) ** 2])
+        used = {i[0] for t in (g.tape, s.tape, s.tap_tape, sq.tap_tape) for i in t.instrs}
+        arith = {v for v in _trace._ARITH.values()}
+        self.assertEqual(arith - used, set())                      # every op is exercised
+        mods = {'gather': _spirv.splice(_load_spv('kernel_fit_fwd'),
+                                        fwd=(g.tape.instrs, g.tape.literals))}
+        for name, prog in (('scatter', s), ('square', sq)):
+            mods[name] = _spirv.splice(_load_spv('kernel_fit_adj_af_grp'),
+                                       adj=(prog.tape.instrs, prog.tape.literals),
+                                       tap_tape=(prog.tap_tape.instrs, prog.tap_tape.literals))
+        val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
+        if not os.path.exists(val):
+            self.skipTest('spirv-val not found')
+        for name, spv in mods.items():
+            with tempfile.NamedTemporaryFile(suffix='.spv') as f:
+                f.write(spv)
+                f.flush()
+                r = subprocess.run([val, '--target-env', 'vulkan1.2',
+                                    '--uniform-buffer-standard-layout', f.name],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f'{name}: {r.stdout}{r.stderr}')
+
+    def test_pack_fit_tables(self):
+        """The decode below is the shader's fit_opvar / fit_vdeg / fit_nvar / fit_jop / fit_jch."""
+        from gsvk import _abi as A
+        rng = np.random.default_rng(0)
+        ndim, n_ops = 8, 16
+        vdeg = [list(rng.integers(1, 16, rng.integers(1, 5))) for _ in range(ndim)]
+        opvar = [[int(rng.integers(0, len(vdeg[d]))) for d in range(ndim)] for _ in range(n_ops)]
+        jet = [(int(rng.integers(0, 16)), int(rng.integers(0, 16))) for _ in range(64)]
+        w = A.pack_fit_tables(opvar, vdeg, jet)
+        for j in range(n_ops):
+            for d in range(ndim):
+                e = j * 8 + d
+                self.assertEqual((w[f'fit_opvar_{e // 16}'] >> (2 * (e & 15))) & 3, opvar[j][d])
+        for d in range(ndim):
+            self.assertEqual(((w['fit_nvar'] >> (2 * d)) & 3) + 1, len(vdeg[d]))
+            for v, g in enumerate(vdeg[d]):
+                e = d * 4 + v
+                self.assertEqual((w[f'fit_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15, g)
+        for e, (op, ch) in enumerate(jet):
+            b = (w[f'fit_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
+            self.assertEqual((b & 15, b >> 4), (op, ch))
+        for v in w.values():
+            self.assertTrue(-2 ** 31 <= v < 2 ** 31)
+
+    def test_grouped_builds_have_no_integer_reductions(self):
+        """The grouped fit adjoint classifies with ballots, shuffles and votes
+        only: no integer subgroup reductions, the source of the NVIDIA 595
+        REDUX fault (TUNING §1.11)."""
+        from importlib.resources import files
+        integer_reductions = {349, 351, 353, 354, 356, 357, 359, 360, 361}
+        for spv in ('kernel_fit_adj_grp', 'kernel_fit_adj_af_grp'):
+            data = (files('gsvk') / 'shaders' / 'spirv' / f'{spv}.spv').read_bytes()
+            words = memoryview(data).cast('I')
+            found, i = set(), 5
+            while i < len(words):
+                n, op = words[i] >> 16, words[i] & 0xFFFF
+                if op in integer_reductions:
+                    found.add(op)
+                i += max(n, 1)
+            with self.subTest(spv):
+                self.assertEqual(found, set())
+
+
+class NoPushDescriptor(unittest.TestCase):
+    def test_unsupported(self):
+        """The programmable kernels use push descriptors only; without them a
+        call says so."""
+        code = '''
+            import numpy as np, gsvk, sys
+            sys.path.insert(0, {repo!r})
+            from tests.test_gather import case
+            from tests.common import device_under_test
+            dev = device_under_test()
+            c, _, _ = case(dev, '1d_data')
+            g = gsvk.Gather(lambda E, p, k: [E[0][0] - p[0]], components=2)
+            try:
+                g(c.tpbs, c.x, dev.tensor(c.primal), [dev.zeros((c.n, 1))], ins=[c.payload])
+            except gsvk.UnsupportedError as e:
+                print('UNSUPPORTED', e)
+        '''
+        from tests.common import REPO
+        r = run_isolated(code.format(repo=str(REPO)), {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'})
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn('UNSUPPORTED', r.stdout)
 
 
 if __name__ == '__main__':

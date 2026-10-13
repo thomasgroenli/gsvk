@@ -3,39 +3,36 @@ block exits, and replayed in one submission.
 
     with dev.capture() as cg:                  # one CG solve
         for _ in range(24):
-            fit.hvp(p, Ap, accumulate=False)
-            cg_update([r, z], [r, Ap, d], k=S, at=slots)
+            tangent(tpbs, x, p, [y], ins=[S, pay])     # gsvk.Gather
+            gn(tpbs, x, Ap, ins=[S, y, pay], accumulate=False)   # gsvk.Scatter
+            cg_update([r, z], [r, Ap, d], k=K, at=slots)         # gsvk.Map
             ...
     ...                                        # next Gauss-Newton step
-    fit.gradient(g, accumulate=False)
     cg.replay()                                # the same calls, one submit
 
 Inside the block every call is issued as usual: validated, its host state
-updated (versions, the fit's linearisation), its commands recorded. They go
-into the capture's command buffer instead of a submission of their own, with
-a barrier between calls, and that buffer is submitted when the block exits.
-Calls already return once queued, so code in the block cannot tell, except
-that a host transfer there would run out of order: ``Tensor.write``,
-``numpy``, ``Fit.set_consts``, ``Fit.residuals`` and ``Fit.loss()``
-returning a float raise. ``Tensor.zero`` and ``copy_`` are recorded.
+updated (versions), its commands recorded. They go into the capture's
+command buffer instead of a submission of their own, with a barrier between
+calls, and that buffer is submitted when the block exits. Calls already
+return once queued, so code in the block cannot tell, except that a host
+transfer there would run out of order: ``Tensor.write`` and ``numpy``
+raise. ``Tensor.zero`` and ``copy_`` are recorded.
 
 ``replay()`` acts as issuing the same calls, with the same arguments, again:
 it redoes their cheap host-side work and runs the recorded commands.
 - A basis whose pieces changed is copied into the concat buffer again.
-- A Fit whose first captured call took its saved state as current (an hvp,
-  diagonal or loss without the forwards) gets its forwards submitted first
-  if its primal, positions, bases, payload or constants moved since, as
-  that call would have done.
-- Every write is counted again (versions), and the fit's linearisation
-  follows.
+- Every write is counted again (versions).
 - A client's own state follows through two hooks: ``cap.before_replay(fn)``
   runs ``fn()`` before each replay is queued (it may issue gsvk calls,
-  which the replay then follows), ``cap.after_replay(fn)`` after it.
+  which the replay then follows), ``cap.after_replay(fn)`` after it. A
+  least-squares library relinearises in the first and records its
+  linearisation in the second (rowsolve's Fit).
 - Scalars, payloads and every tensor's contents are read when the commands
   run, as always. A replay raises only where re-issuing would record
   something else: a tensor the capture uses was freed, the kernel was
   released (``gsvk.release``, ``Device.close``), or a table changed which
-  taps of a sample can share a coefficient (the diagonal's pipeline).
+  taps of a sample can share a coefficient (a nonlinear tap's merge, so
+  another scatter pipeline).
 
 A capture belongs to the thread that records it: other threads' calls on the
 device run as usual meanwhile. Captures do not nest, and a replay inside a
@@ -44,7 +41,6 @@ block raises.
 
 from __future__ import annotations
 
-import contextlib
 import weakref
 
 import numpy as np
@@ -173,19 +169,16 @@ class Capture:
         self.state = 'new'          # recording, ready, failed (the block raised), dead
         self.k = None
         self.cmd = None             # the segment being recorded
-        self.segments: list = []    # (raw command buffer, first run only), in order
+        self.segments: list = []    # raw command buffers, in order
         self.n_ops = 0              # calls recorded
         self._seg_ops = 0           # in the current segment
-        self._first_only = False
-        self._fit_seen: set = set() # fits whose first replayed call has been seen
         self.signal_value = 0       # of the last run
-        self.effects: list = []     # in call order: a Tensor written, or a Fit linearised
+        self.effects: list = []     # in call order: the tensors written
         self.written: set = set()   # uids of the tensors written in the block
         self.tensors: dict = {}     # uid -> every tensor the commands bind
         self.hooks: list = []       # before each replay's submission, under the device lock
         self.after: list = []       # after it, under the device lock
         self.checks: list = []      # (prepare outside the lock, verify under it: False = again)
-        self.fits: dict = {}        # the fits the block called, in order (kept alive)
         self._check_keys: set = set()
         self._res = _Resources(dev)
         self._arena = self._res.arena
@@ -210,7 +203,7 @@ class Capture:
             if k.push_descriptor is None:
                 raise UnsupportedError(f'capture needs VK_KHR_push_descriptor on {dev.name}')
             self.k = self._res.k = k
-            self._open_segment(False)
+            self._open_segment()
             k._captures.add(self)
             self.state = 'recording'
             dev._tls.capture = self
@@ -263,11 +256,8 @@ class Capture:
                 for h in self.hooks:
                     h()
                 self._submit('capture.replay', False)
-                for e in self.effects:
-                    if e.__class__ is Tensor:
-                        e.version += 1
-                    else:
-                        e._lin = e._lin_state()
+                for t in self.effects:
+                    t.version += 1
                 for h in self.after:
                     h()
                 return
@@ -293,17 +283,13 @@ class Capture:
         self.after.append(fn)
 
     def _submit(self, op: str, first: bool) -> None:
-        """Queue the segments: all of them on the block's own run, those that
-        are not first-run-only on a replay (usually one submission)."""
+        """Queue the recorded commands (one submission)."""
         dev = self.dev
         wait = not knobs.async_dispatch()
         s = self.signal_value
-        for handle, first_only in self.segments:
-            if first or not first_only:
-                s = dev.enqueue(handle, op, undo=(self, self.signal_value), check_idle=not wait)
-                self.signal_value = self._res.signal = s
-        for fit in self.fits:
-            fit._note_signal(s)
+        for handle in self.segments:
+            s = dev.enqueue(handle, op, undo=(self, self.signal_value), check_idle=not wait)
+            self.signal_value = self._res.signal = s
         if wait:
             dev.wait_value(s, op)
 
@@ -312,34 +298,16 @@ class Capture:
         self.state = 'dead'
         self._res.cmds = []
 
-    def _open_segment(self, first_only: bool) -> None:
+    def _open_segment(self) -> None:
         self.cmd = self.k._capture_cmd()
         self._res.cmds.append(self.cmd)
         _begin(self.cmd, 'capture', _SIMULTANEOUS)
-        self._seg_ops, self._first_only = 0, first_only
+        self._seg_ops = 0
 
     def _close_segment(self) -> None:
         _end(self.cmd, 'capture', self.dev.uma)
         if self._seg_ops:
-            self.segments.append((self.cmd.value, self._first_only))
-
-    @contextlib.contextmanager
-    def first_only(self):
-        """Work the block's own run does but re-issuing its calls would not:
-        a call's lazy setup (step's first scaling). Recorded in a segment of
-        its own, which replays skip, and none of its effects are replayed."""
-        if self._first_only:
-            yield
-            return
-        with self.dev._lock:
-            self._close_segment()
-            self._open_segment(True)
-        try:
-            yield
-        finally:
-            with self.dev._lock:
-                self._close_segment()
-                self._open_segment(False)
+            self.segments.append(self.cmd.value)
 
     # ---- recording, for the ops ----------------------------------------------------------------
     def barrier(self) -> None:
@@ -358,19 +326,9 @@ class Capture:
             self.tensors[t.uid] = t
 
     def wrote(self, t: Tensor) -> None:
-        if not self._first_only:
-            self.effects.append(t)
+        self.effects.append(t)
         self.written.add(t.uid)
         self.tensors[t.uid] = t
-
-    def lin(self, fit) -> None:
-        if not self._first_only:
-            self.effects.append(fit)
-
-    def record(self, record_fn) -> None:
-        """A recording function of the caller's (the fit's)."""
-        self.barrier()
-        record_fn(self.cmd)
 
     def fill(self, t: Tensor, word: int = 0) -> None:
         self.barrier()
@@ -382,19 +340,6 @@ class Capture:
         region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=src.nbytes)
         _vkCmdCopyBuffer(self.cmd, src.buffer, dst.buffer, 1, region.ref)
         self.uses(src, dst)
-
-    def use_fit(self, fit, assumes_current: bool) -> None:
-        """A call of ``fit``. The first one decides what a replay checks: if it
-        took the saved state as current, a replay runs the forwards first
-        when the fit's inputs have moved."""
-        if fit not in self.fits:
-            self.fits[fit] = None
-            self.uses(fit.primal, *[t for p in fit.plans for t in p.tensors])
-        if self._first_only or fit in self._fit_seen:
-            return
-        self._fit_seen.add(fit)
-        if assumes_current:
-            self.hooks.append(fit._replay_relinearise)
 
     def use_concat(self, c, k, key, parts, nbytes: int) -> None:
         """A concat entry the commands bind: pinned (never evicted while the

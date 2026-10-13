@@ -89,7 +89,8 @@ void map_prog(uint i, float K[MAP_MAX_K], inout float red) {
 shared vec2 red_s[MAP_WG];
 shared bool red_last;
 
-/* (hi, lo) + b, renormalised (kernel_fit_loss.comp.glsl's df_add). */
+/* (hi, lo) + b, renormalised: TwoSum of the high parts, the low parts and
+ * the rounding error added after. */
 vec2 df_add(vec2 a, vec2 b) {
     precise float s  = a.x + b.x;
     precise float bb = s - a.x;

@@ -110,7 +110,8 @@ APPLY_QUEUE_ROWS = 16384
 # Encode-family DSL: 4 SSBO, meta UBO at 4, SSBO at 5 (unused slots dummy-bound).
 _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
 
-# ---- fit (gsvk.fit): kernel_fit_common.glsl (programs spliced in by gsvk/_spirv.py) ------
+# ---- gather / scatter (gsvk.Gather, gsvk.Scatter): kernel_fit_*.glsl (programs spliced in
+# by gsvk/_spirv.py) --------------------------------------------------------------------------
 
 FIT_MAX_NDIM, FIT_MAX_OPS, FIT_MAX_VAR, FIT_MAX_JET, FIT_MAX_CH, FIT_MAX_ORDER0 = 8, 16, 4, 64, 16, 16
 FIT_MAX_TAPE, FIT_MAX_LIT, FIT_MAX_K = 512, 32, 16
@@ -124,14 +125,6 @@ _FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO, _S
 FIT_META_TOTAL = FIT_MAX_NDIM * FIT_MAX_VAR
 FIT_META_KMAP = FIT_META_TOTAL + 1
 FIT_META_INTS = FIT_META_KMAP + FIT_MAX_K
-# Loss reduction (kernel_fit_loss): the fit layout's bindings 1 (out), 2
-# (saved) and 9 (partials); its own spec ids. LOSS_WG lanes a workgroup.
-FIT_LOSS_SPEC = (('loss_mode', 0), ('loss_n', 1), ('loss_nsave', 2), ('loss_m', 3),
-                 ('loss_part0', 4), ('loss_nparts', 5), ('loss_col0', 6), ('loss_rho', 7))
-FIT_LOSS_SPEC_FIELDS = tuple(f for f, _ in FIT_LOSS_SPEC)
-FIT_LOSS_SPEC_IDS = tuple(i for _, i in FIT_LOSS_SPEC)
-FIT_LOSS_WG = 256
-
 # ---- map (gsvk.Map): kernel_map.comp.glsl (programs spliced in by gsvk/_spirv.py) ------
 
 MAP_MAX_T, MAP_MAX_K = 16, 16      # distinct tensors a call binds; scalars a program reads

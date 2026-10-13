@@ -1,6 +1,6 @@
 # gsvk core — design
 
-**Status: design; every decision ruled (2026-10-13, §9). Phase 1 under way.**
+**Status: every decision ruled (2026-10-13, §9). Phase 1 built (§7.1); its gate is §7.2.**
 
 The owner's rule (2026-10-12): gsvk's kernels are **programmable gather and
 scatter through tpbs**. Everything else belongs at a higher level. The aim
@@ -357,6 +357,46 @@ spline layer) → rowsolve → cardiacrows.
    - the CFD phantom and the wrapped phantom keep their scores, to the
      float atomics' noise;
    - their times, and `bench_fit`'s rows, stay within noise of today's.
+
+### 7.1 Phase 1 as built (2026-10-13)
+
+gsvk branch `phase1`, rowsolve branch `phase1`.
+
+- **The core's new surface:** `Gather`, `Scatter` (docs/GATHER.md),
+  `Derivatives`, `vjp`, `jvp` (`gsvk/ad.py`, the rules moved there from
+  the tracer); `Map`'s `sum=('hi', 'lo')`; `Capture.before_replay` /
+  `after_replay`; and four small accessors a layer on the core needed in
+  place of internals: `Tensor.alive`, `Tensor.aliases`, `Device.capturing`,
+  `Device.current_capture`. Public names 50 → 53 (`Fit`, `Term` out).
+- **The program IR stays internal** (`Graph`, `Tape`, `evaluate` in
+  `gsvk/_trace.py`). §3.2 made it public so rowsolve could build its
+  derivative programs; with differentiation kept in gsvk (decision 2),
+  rowsolve needs only `Derivatives` and `vjp`, and a public IR would be
+  contract without a user. The float64 evaluator is public through
+  `reference.gather` / `scatter`.
+- **Kernels:** the interface changes of decision B (in0 / in1 / in2,
+  out0 / out1, the slot map, `FIT_NK`); `kernel_fit_loss`,
+  `kernel_fit_update` and `FIT_NEEDX`'s X code gone; SPIR-V modules
+  29 → 27. The walks and the scatter are as they were.
+- **Gone from gsvk:** `fit.py` (986 lines), the tracer's least-squares
+  graphs (about 530 lines; the rules moved to `ad.py`),
+  `reference.fit_term`, `Capture.first_only` and its Fit internals,
+  `bench_fit.py` (now rowsolve's), FIT.md and LOSS.md (now rowsolve's
+  docs).
+- **The spline layer:** its caches moved off `Device`; `upload_axis` takes
+  any array-like (`KnotVector.__array__`); `tests/test_layers.py` holds the
+  line.
+- **rowsolve:** `rowsolve.Fit` and `rowsolve.fit.Term`, every pass a gsvk
+  call (rowsolve docs/FIT.md); data errors surface at the first pass, where
+  gsvk checks the call. Its tests moved with it, against a float64 oracle
+  on gsvk's public API that equals the former `reference.fit_term` to
+  3e-16.
+- **Not done in phase 1:** the kernels and `_fitkernel.py` keep their
+  `fit` names; a rename (`kernel_gather`, `kernel_scatter`) is mechanical
+  and waits for phase 2, which rewrites them. Per-call host cost: a
+  `Gather` / `Scatter` call validates every argument in Python, about
+  25 µs a call where `Fit` recorded several passes in one; inside a
+  capture it does not matter (CAPTURE §4).
 
 **Phase 2 — apply's reach, then `apply` as the identity program if
 measured equal.**

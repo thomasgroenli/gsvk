@@ -53,6 +53,7 @@ from __future__ import annotations
 import inspect
 import itertools
 import math
+import weakref
 
 import numpy as np
 
@@ -90,7 +91,7 @@ from ._ring import (
     _vkCmdDispatch,
     _vkCmdFillBuffer,
 )
-from ._trace import _ARITH, MAX_JAC, OP_LDA, OP_LDE, Graph, Sym, Tape
+from ._trace import _ARITH, MAX_G, OP_LDA, OP_LDE, Graph, Sym, Tape
 from .device import Tensor, _bump, _writable
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError, UnsupportedError
@@ -335,7 +336,7 @@ class Gather:
         leafmap = {('E',) + e: (OP_LDE, i) for i, e in enumerate(self.jet)}
         self.tape = Tape(g, outs, 'gather', leafmap)
         self._uid = next(_uids)
-        self._slots: dict = {}           # FitKernel -> its pipeline slot
+        self._slots = weakref.WeakKeyDictionary()   # FitKernel -> its pipeline slot
 
     def __repr__(self):
         return (f'<gsvk.Gather K={self.K} jet {len(self.jet)}, {self.n_in} in, '
@@ -422,8 +423,8 @@ class Scatter:
                     raise InvalidError(f'tap program: {len(Dv)} values for {self.K} components')
             else:
                 raise InvalidError('tap program: return a list of K values or a dict {c: value}')
-        if len(vals) > MAX_JAC:
-            raise InvalidError(f'scatter program: G has {len(vals)} values, at most {MAX_JAC}')
+        if len(vals) > MAX_G:
+            raise InvalidError(f'scatter program: G has {len(vals)} values, at most {MAX_G}')
         gouts = [('stg', i, _node(g, v, f'scatter program: G[{i}]')) for i, v in enumerate(vals)]
         self.in_cols = _in_cols(g.nodes, _live(g.nodes, [o[2] for o in gouts]), self.n_in)
         dn = [_node(tg, v, f'tap program: component {c}') for c, v in enumerate(Dv)]
@@ -440,7 +441,7 @@ class Scatter:
         self.tap_tape = Tape(tg, touts, 'tap', {('w', j): (OP_LDA, opmap[j]) for j in self.ops})
         self.jet = []
         self._uid = next(_uids)
-        self._slots: dict = {}
+        self._slots = weakref.WeakKeyDictionary()
 
     def __repr__(self):
         return (f'<gsvk.Scatter K={self.K} G {self.n_g}, tpbs {self.ops}, {self.n_in} in, '

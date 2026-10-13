@@ -305,35 +305,6 @@ def _tape_body(m: _Module, instrs, literals, phase: str, params) -> list:
     return b.out
 
 
-def _tap_body(m: _Module, instrs, params) -> list:
-    """The per-tap phase (fit_prog_tap: G, W, K, D): operands name U registers,
-    then G (x - TAP_U), then the tap's weights (x - TAP_G); ACC adds into D."""
-    b = _Body(m)
-    G, W, _, D = params
-    zero = m.fconst(0.0)
-    reg, cache = {}, {}
-
-    def val(x):
-        if x < T.TAP_U:
-            return reg.get(x, zero)
-        if x not in cache:
-            cache[x] = (b.load('fn_float', G, m.const('int', x - T.TAP_U)) if x < T.TAP_G
-                        else b.load('fn_float', W, m.const('int', x - T.TAP_G)))
-        return cache[x]
-    for op, dst, a, bb in instrs:
-        if op == T.OP_ACC:
-            old = b.load('fn_float', D, m.const('int', dst))
-            b.store('fn_float', D, m.const('int', dst),
-                    value=b.fop(_OpFAdd, old, b.fop(_OpFMul, val(a), val(bb))))
-        elif op == T.OP_MAD:
-            reg[dst] = b.fop(_OpFAdd, reg.get(dst, zero), b.fop(_OpFMul, val(a), val(bb)))
-        elif op == T.OP_MOV:
-            reg[dst] = val(a)
-        else:
-            reg[dst] = b.arith(op, val(a), val(bb), reg.get(dst, zero))
-    return b.out
-
-
 def _tap_tape_body(m: _Module, instrs, literals, params) -> list:
     """A traced tap program (fit_prog_tap: G, W, K, D): LDE a loads G[a], LDA
     a the tap's weight in op a (W[a]), LDK a the scalar K[a]; STS c adds the
@@ -401,11 +372,10 @@ def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
     return m.bytes()
 
 
-def splice(spv: bytes, fwd=None, adj=None, tap=None, tap_tape=None) -> bytes:
-    """The module with its program stubs replaced: fwd / adj are (instrs,
-    literals) of a Tape (gsvk/_trace.py), tap the per-tap instructions
-    (_trace.tap_phase), or tap_tape a traced tap program's (instrs,
-    literals)."""
+def splice(spv: bytes, fwd=None, adj=None, tap_tape=None) -> bytes:
+    """The module with its program stubs replaced: fwd / adj / tap_tape are
+    the (instrs, literals) of a Tape (gsvk/_trace.py): a gather's program, a
+    scatter's per-sample program and its tap program."""
     m = _Module(spv)
     if tap_tape is not None:
         m.replace_body(_STUBS['tap'], lambda p: _tap_tape_body(m, tap_tape[0], tap_tape[1], p))
@@ -413,6 +383,4 @@ def splice(spv: bytes, fwd=None, adj=None, tap=None, tap_tape=None) -> bytes:
         m.replace_body(_STUBS['fwd'], lambda p: _tape_body(m, fwd[0], fwd[1], 'fwd', p))
     if adj is not None:
         m.replace_body(_STUBS['adj'], lambda p: _tape_body(m, adj[0], adj[1], 'adj', p))
-    if tap is not None:
-        m.replace_body(_STUBS['tap'], lambda p: _tap_body(m, tap, p))
     return m.bytes()
