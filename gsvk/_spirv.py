@@ -334,6 +334,34 @@ def _tap_body(m: _Module, instrs, params) -> list:
     return b.out
 
 
+def _tap_tape_body(m: _Module, instrs, literals, params) -> list:
+    """A traced tap program (fit_prog_tap: G, W, K, D): LDE a loads G[a], LDA
+    a the tap's weight in op a (W[a]), LDK a the scalar K[a]; STS c adds the
+    value to D[c], the tap's scatter value for channel c."""
+    b = _Body(m)
+    G, W, K, D = params
+    reg = {}
+    zero = m.fconst(0.0)
+    for op, dst, a, bb in instrs:
+        if op == T.OP_STS:
+            idx = m.const('int', a)
+            old = b.load('fn_float', D, idx)
+            b.store('fn_float', D, idx, value=b.fop(_OpFAdd, old, reg[bb]))
+        elif op == T.OP_LDE:
+            reg[dst] = b.load('fn_float', G, m.const('int', a))
+        elif op == T.OP_LDA:
+            reg[dst] = b.load('fn_float', W, m.const('int', a))
+        elif op == T.OP_LDK:
+            reg[dst] = b.load('fn_float', K, m.const('int', a))
+        elif op == T.OP_LIT:
+            reg[dst] = m.const('float', literals[a] & 0xFFFFFFFF)
+        elif op == T.OP_MOV:
+            reg[dst] = reg[a]
+        else:
+            reg[dst] = b.arith(op, reg.get(a, zero), reg.get(bb, zero), reg.get(dst, zero))
+    return b.out
+
+
 def _map_body(m: _Module, instrs, literals, slots_in, slots_out, params) -> list:
     """A map program (kernel_map's map_prog: i, K, red): LDP j loads input j
     at element i from its tensor's binding (slots_in[j]), LDK j the scalar
@@ -373,11 +401,14 @@ def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
     return m.bytes()
 
 
-def splice(spv: bytes, fwd=None, adj=None, tap=None) -> bytes:
+def splice(spv: bytes, fwd=None, adj=None, tap=None, tap_tape=None) -> bytes:
     """The module with its program stubs replaced: fwd / adj are (instrs,
     literals) of a Tape (gsvk/_trace.py), tap the per-tap instructions
-    (_trace.tap_phase)."""
+    (_trace.tap_phase), or tap_tape a traced tap program's (instrs,
+    literals)."""
     m = _Module(spv)
+    if tap_tape is not None:
+        m.replace_body(_STUBS['tap'], lambda p: _tap_tape_body(m, tap_tape[0], tap_tape[1], p))
     if fwd is not None:
         m.replace_body(_STUBS['fwd'], lambda p: _tape_body(m, fwd[0], fwd[1], 'fwd', p))
     if adj is not None:

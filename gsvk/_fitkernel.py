@@ -12,11 +12,14 @@ from __future__ import annotations
 import hashlib
 
 from . import _spirv
-from ._abi import _FIT_BINDINGS, FIT_LOSS_SPEC_IDS, FIT_SPEC_IDS
+from ._abi import _FIT_BINDINGS, APPLY_META_INTS, FIT_LOSS_SPEC_IDS, FIT_META_INTS, FIT_SPEC_IDS
 from ._pipeline import PipelineSlot, _load_spv, pipeline_stats_fns, strip_nan_preserve
-from ._ring import RingSlot
+from ._ring import RingSlot, _align_up
 from . import knobs
 from .errors import UnsupportedError
+
+
+GS_RECORDINGS = 16     # Gather / Scatter recordings kept (key-indexed LRU)
 
 
 class FitKernel:
@@ -45,6 +48,19 @@ class FitKernel:
         # Slots returned by dropped fits, by (meta ints, writes); each carries
         # the timeline value after which the GPU no longer reads it.
         self._spare: dict[tuple, list] = {}
+        # Gather / Scatter recordings (a key-indexed LRU, as apply's). Each
+        # slot's meta UBO holds the apply meta (binding 5) and, from
+        # fmeta_off bytes on, the fit meta (binding 8).
+        align = max(16, int(dev.props.limits.minUniformBufferOffsetAlignment))
+        self.fmeta_off = _align_up(4 * APPLY_META_INTS, align)
+        self.meta_ints = self.fmeta_off // 4 + FIT_META_INTS
+        self.ring = [RingSlot(dev, k.cmd_pool, self.meta_ints, len(_FIT_BINDINGS), i)
+                     for i in range(GS_RECORDINGS)]
+        for s in self.ring:
+            s.preset(_FIT_BINDINGS, 5)
+        self.index: dict = {}
+        #: Validated-call cache of Gather / Scatter (call identity -> prep).
+        self.preps: dict = {}
 
     def program(self, kind: str, **tapes) -> PipelineSlot:
         """The pipeline slot of a program: module ``kind`` ('fwd' or 'adj')
@@ -79,6 +95,10 @@ class FitKernel:
         self._spare.setdefault((meta_ints, len(s.writes)), []).append(s)
 
     def release(self) -> None:
+        for s in self.ring:
+            s.destroy()
+        self.index.clear()
+        self.preps.clear()
         for spare in self._spare.values():
             for s in spare:
                 s.destroy()

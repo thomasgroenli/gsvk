@@ -1021,12 +1021,15 @@ class Trace:
 class Tape:
     """A graph compiled to shader instructions: live nodes in creation order
     (operands first), linear-scan registers, literals deduplicated, then the
-    outputs from instruction ``out0`` on. Outputs: ('sts' | 'stg', index,
-    node); ('stj', nz, node, e), an STG with e in the dst field; ('stq',
-    channel, None), the end of a jacobian group."""
+    outputs from instruction ``out0`` on. Outputs: ('sts' | 'st1' | 'stg',
+    index, node); ('stj', nz, node, e), an STG with e in the dst field;
+    ('stq', channel, None), the end of a jacobian group. ``leafmap`` gives
+    the instruction (opcode, operand) of leaves other than the tracer's own
+    (a program's E[j][c], say); any other leaf is refused."""
 
-    def __init__(self, g: Graph, outs, name: str):
+    def __init__(self, g: Graph, outs, name: str, leafmap: dict | None = None):
         self.g, self.outs, self.name = g, outs, name
+        leafmap = leafmap or {}
         nodes = g.nodes
         live, stack = set(), [o[2] for o in outs if o[2] is not None]
         while stack:
@@ -1067,8 +1070,15 @@ class Tape:
                 bits = struct.unpack('<i', struct.pack('<f', n[1]))[0]
                 a = lits.setdefault(bits, len(lits))
                 instrs.append((OP_LIT, r, a, 0))
+            elif n in leafmap:
+                op_, a_ = leafmap[n]
+                instrs.append((op_, r, a_, 0))
             elif n[0] in _LEAVES:
                 instrs.append((_LEAVES[n[0]], r, n[1], 0))
+            elif n[0] not in _ARITH:
+                raise InvalidError(f'{g.what}: the {name} tape reads {n}, which no input '
+                                   'provides' + (' (a gather\'s entry that Derivatives did not '
+                                                 'save)' if n[0] == 'unsaved' else ''))
             elif n[0] == 'sel':
                 if r != ops[0]:
                     instrs.append((OP_MOV, r, ops[0], 0))
@@ -1085,8 +1095,8 @@ class Tape:
             if kind == 'stq':
                 instrs.append((OP_STQ, 0, idx, 0))
             else:
-                instrs.append((OP_STS if kind == 'sts' else OP_STG, o[3] if kind == 'stj' else 0,
-                               idx, reg[i]))
+                code = {'sts': OP_STS, 'st1': OP_ST1}.get(kind, OP_STG)
+                instrs.append((code, o[3] if kind == 'stj' else 0, idx, reg[i]))
         if len(instrs) > MAX_TAPE:
             raise InvalidError(f'{g.what}: the {name} tape has {len(instrs)} instructions, '
                                f'more than {MAX_TAPE}')

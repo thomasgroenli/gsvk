@@ -810,6 +810,13 @@ class Device:
         (inside a ``with dev.capture()`` block)."""
         return getattr(self._tls, 'capture', None) is not None
 
+    @property
+    def current_capture(self) -> 'Capture | None':
+        """The capture the calling thread is recording on this device, or
+        None: a library called inside a block registers its replay hooks on
+        it (Capture.before_replay, after_replay)."""
+        return getattr(self._tls, 'capture', None)
+
     def capture(self) -> 'Capture':
         """Record the gsvk calls this thread makes in a ``with`` block into
         one command buffer, which runs when the block exits; ``replay()``

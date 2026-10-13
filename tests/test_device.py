@@ -321,9 +321,12 @@ class PublicState(unittest.TestCase):
         self.assertTrue(a.aliases(v) and v.aliases(a) and a.aliases(a))
         self.assertFalse(a.aliases(b) or a.aliases(None))
         self.assertFalse(dev.capturing)
-        with dev.capture():
+        self.assertIsNone(dev.current_capture)
+        with dev.capture() as cg:
             self.assertTrue(dev.capturing)
+            self.assertIs(dev.current_capture, cg)
         self.assertFalse(dev.capturing)
+        self.assertIsNone(dev.current_capture)
         v.free()
         self.assertFalse(a.alive or v.alive)
 
