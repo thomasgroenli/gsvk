@@ -1,6 +1,6 @@
 # gsvk core — design
 
-**Status: every decision ruled (2026-10-13, §9). Phase 1 built (§7.1); its gate is §7.2.**
+**Status: every decision ruled (2026-10-13, §9). Phase 1 built (§7.1) and through its gate (§7.2); not merged.**
 
 The owner's rule (2026-10-12): gsvk's kernels are **programmable gather and
 scatter through tpbs**. Everything else belongs at a higher level. The aim
@@ -397,6 +397,42 @@ gsvk branch `phase1`, rowsolve branch `phase1`.
   `Gather` / `Scatter` call validates every argument in Python, about
   25 µs a call where `Fit` recorded several passes in one; inside a
   capture it does not matter (CAPTURE §4).
+
+### 7.2 Phase 1's gate (2026-10-13): passed
+
+- **Suites:** gsvk 350 tests and rowsolve 58 pass on devices 0–3 (3090,
+  A6000, 3090, llvmpipe).
+- **The passes against `main`:** on the CFD phantom's terms (a 3-level
+  grid, one random primal), the old `gsvk.Fit` and `rowsolve.Fit` give the
+  same loss to the last bit, and gradient, diagonal and Gauss–Newton product
+  within 3e-7 relative (the float atomics' order).
+- **The phantoms** (rowsolve's `examples/cfd_phantom.py`, 105 steps, RTX
+  3090, device 2 for both):
+
+  | | `main` | phase 1 |
+  |---|---|---|
+  | CFD: solve | 602 s | **511 s** |
+  | CFD: loss | 273.97 (a second run: 278.15) | 279.93 |
+  | CFD: diastole u/v/w, shell | .942/.874/.996, .641/.486/.977 | .943/.875/.996, .643/.487/.978 |
+  | CFD: systole u/v/w, shell | .921/.917/.989, .881/.853/.969 | .921/.917/.989, .881/.854/.970 |
+  | Wrapped: solve | 648 s | **543 s** |
+  | Wrapped: loss | 622.263 | 622.183 |
+  | Wrapped: scores, branch | as below, 96.926% | the same to 3 digits, 96.927% |
+
+  The CFD loss differs within `main`'s own spread: its two runs end 1.5%
+  apart, the trajectories parting after a few steps from the atomics'
+  rounding. Wrapped scores: diastole .591/.386/.444, shell .365/.096/.140;
+  systole .225/.054/.184, shell .093/−.039/−.038, for both.
+- **The step is 13–16% faster** (4.8 s against 5.5 s on the CFD phantom).
+  On the 3-level problem the Gauss–Newton product is 8% faster (17.5 →
+  16.1 ms on the A6000), gradient and diagonal the same, loss 0.09 →
+  0.11 ms. The program tapes are the same length (the forward is 15
+  instructions longer, for ρ); the product's cause is not isolated yet.
+- **`bench_fit` rows** (ms per call, 1e6 samples, 3090; rowsolve's bench
+  now): GPU-bound rows within ±10% (ns3 3D: gradient 1.03 → 0.98, hvp 0.91
+  → 0.88, diagonal 0.59 → 0.63). Small rows pay about 20 µs per pass for
+  the second submission (data 2D 64²: gradient 0.159 → 0.184, loss 0.032 →
+  0.052). Inside a capture, where the solver's CG runs, that cost is gone.
 
 **Phase 2 — apply's reach, then `apply` as the identity program if
 measured equal.**
