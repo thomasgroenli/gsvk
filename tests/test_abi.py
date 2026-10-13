@@ -280,7 +280,7 @@ class ShaderAbi(unittest.TestCase):
         binding, fields = r['meta']
         self.assertEqual(binding, A._MAP_BINDINGS.index(A._UBO))
         self.assertEqual([(n, o, c) for n, o, c, _ in fields],
-                         [('n', 0, 1), ('nk', 4, 1), ('red_slot', 8, 1), ('pad', 12, 1),
+                         [('n', 0, 1), ('nk', 4, 1), ('red_slot', 8, 1), ('red_lo', 12, 1),
                           ('kmap', 16, A.MAP_MAX_K)])
         self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.MAP_META_INTS)
         self.assertEqual(r['spec'], {i: 'MAP_RED' for i in A.MAP_SPEC_IDS})
