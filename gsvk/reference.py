@@ -149,9 +149,8 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
     payload : (n, P) or None;  consts : {name: value};  loss : as gsvk.Term's
 
     Returns a dict: ``residuals`` (n, M), ``saved`` (the forward's saved state),
-    ``loss`` (sum rho(r) over unmasked rows), ``gradient`` (its d/d primal,
-    J^T psi) and ``scaling`` (the absolute row sums of the Gauss-Newton matrix
-    J^T W J, gsvk.Fit.scaling's D), the last two shaped like primal. With
+    ``loss`` (sum rho(r) over unmasked rows) and ``gradient`` (its d/d primal,
+    J^T psi, shaped like primal). With
     ``v`` (primal's shape), also ``hvp``: J^T W J v, the Gauss-Newton matrix
     times v. With ``diagonal``, also ``diagonal``: diag(J^T W J), each
     sample's sqrt(W) dr/dc_i summed over the taps that reach c_i before the
@@ -204,23 +203,17 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
         return out
     S = tr.host_saved(jet(pflat), Pm[rows], K)
     G = tr.host_backward(S, Pm[rows], K)
-    X = np.ones((len(rows), tr.J))
-    for e, (j, c) in enumerate(tr.jet):
-        for d in range(ndim):
-            X[:, e] *= sum(np.abs(weight(tpbs[j][d], i, d)) for i in range(orders[d]))
-    Gh = tr.host_scaling(S, Pm[rows], K, X)
-    grad, D = np.zeros_like(pflat), np.zeros_like(pflat)
+    grad = np.zeros_like(pflat)
     for prim, w in combos:
         for e, (j, c) in enumerate(tr.jet):
             np.add.at(grad[:, c], prim, w[j] * G[:, e])
-            np.add.at(D[:, c], prim, np.abs(w[j]) * Gh[:, e])
     saved = np.zeros((n, tr.n_saved))
     saved[rows] = S
     residuals = np.full((n, tr.M), np.nan)
     residuals[rows] = S[:, :tr.M]
     rho = S[:, tr.rho0:tr.rho0 + tr.M] if tr.has_loss else 0.5 * S[:, :tr.M] ** 2
     out = dict(residuals=residuals, saved=saved, loss=float(rho.sum()),
-               gradient=grad.reshape(primal.shape), scaling=D.reshape(primal.shape))
+               gradient=grad.reshape(primal.shape))
     if v is not None:
         Y = tr.host_tangent(S, jet(np.asarray(v, np.float64).reshape(-1, C)), Pm[rows], K)
         Gv = tr.host_hvp(S, Y, Pm[rows], K)

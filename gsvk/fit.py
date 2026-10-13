@@ -8,8 +8,8 @@ per-sample payload and a residual program::
 
     term = gsvk.Term([tpb_xx, tpb_yy], pde, x_col, payload=f)
     fit = gsvk.Fit(primal, [data_term, term])
-    for _ in range(steps):
-        fit.step(omega=1.5)               # primal -= omega * D^-1 * grad(1/2 sum r^2)
+    fit.gradient(g)                       # g += grad(sum rho(r))
+    fit.hvp(v, hv)                        # hv += J^T W J v
 
 The program language (``gsvk._trace``): ``E[j][c]``, ``p[i]``, ``k.name``,
 ``+ - *``, unary minus, positive integer powers, division by a Python number;
@@ -42,7 +42,6 @@ to 512 instructions per tape. Needs VK_KHR_push_descriptor.
 
 from __future__ import annotations
 
-import contextlib
 import math
 import weakref
 
@@ -53,7 +52,6 @@ from . import knobs
 from ._abi import (
     _AM,
     _FIT_BINDINGS,
-    _FIT_UPDATE_BINDINGS,
     APPLY_META_INTS,
     FIT_LOSS_SPEC_FIELDS,
     FIT_LOSS_WG,
@@ -63,11 +61,11 @@ from ._abi import (
     FIT_MAX_OPS,
     FIT_MAX_ORDER0,
     FIT_MAX_VAR,
+    FIT_MAX_K,
     FIT_META_INTS,
+    FIT_META_KMAP,
     FIT_META_TOTAL,
     FIT_SPEC_FIELDS,
-    FIT_UPDATE_LOCAL_SIZE,
-    FIT_UPDATE_META_INTS,
     INT32_MAX,
     pack_degp1,
     pack_fit_tables,
@@ -126,7 +124,7 @@ class Term:
               or a list with one per residual (None for 1/2 r^2). r is the
               residual (traced), p and k are the program's; the language is
               the program's. The gradient is J^T psi with psi = rho'(r), which
-              the tracer derives; hvp, diagonal and scaling use J^T W J. W >= 0
+              the tracer derives; hvp and diagonal use J^T W J. W >= 0
               is the loss's Gauss-Newton weight, by default 1: exact for
               1/2 r^2, and an upper bound on rho'' for losses normalised to
               1/2 r^2 at 0 (robust, wrapped), so a step that lowers the model
@@ -208,6 +206,9 @@ class _Plan:
 
         tr = self.trace = Trace(term.program, len(tpbs), C, P, term.consts, term.loss)
         self.const_names = tr.const_names
+        if len(tr.const_names) > FIT_MAX_K:
+            raise InvalidError(f'{what}: the program reads {len(tr.const_names)} constants, '
+                               f'more than {FIT_MAX_K}')
         if tr.J > FIT_MAX_JET:
             raise InvalidError(f'{what}: the program reads {tr.J} (tpb, channel) pairs, '
                                f'more than {FIT_MAX_JET}')
@@ -250,6 +251,7 @@ class _Plan:
                 parts.append((c, 4 * nc))
                 nc += c.nbytes // 4
         var_off[FIT_META_TOTAL] = nc
+        var_off[FIT_META_KMAP:FIT_META_KMAP + len(tr.const_names)] = range(len(tr.const_names))
         table_base = -(-4 * nc // k.ssbo_align) * k.ssbo_align
         tables = [tpbs[0][d].table for d in perm]
         table_offs, nt = [], 0
@@ -305,8 +307,9 @@ class _Plan:
                     identity_mask=pack_identity_mask(tpbs[0][d].table.identity for d in perm),
                     dim0_cache=0, nact=ndim, cluster_add=cluster_add, queue=0,
                     **pack_degp1([g[0] for g in vdeg]),
-                    **pack_x_col(perm), fit_nops=len(ops), fit_jet=len(jet), fit_nsave=tr.n_saved,
-                    fit_npay=max(P, 1), fit_order0=orders[0],
+                    **pack_x_col(perm), fit_nops=len(ops), fit_jet=len(jet),
+                    fit_nout0=tr.n_saved, fit_nout1=0, fit_nin0=max(P, 1),
+                    fit_nin2=tr.n_saved, fit_nk=len(tr.const_names), fit_order0=orders[0],
                     **pack_fit_tables(opvar, vdeg, jet))
         base['sg_full'] = knobs.full_subgroups(wg_a, k.subgroup_size, cluster_add, fk.group_reduce)
 
@@ -315,9 +318,8 @@ class _Plan:
             program spliced in (gsvk/_spirv.py), then specialised. tap: the
             adjoint's per-tap phase (_trace.tap_phase), None for a forward."""
             tp = tr.tape(tape_name)
-            needx = int(any(i[0] == _trace.OP_LDX for i in tp.instrs))
-            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_needx=needx, fit_naux=1,
-                     fit_ng=tr.J, fit_merge=0)
+            v = dict(base, wg_size=wg, tile_k=tk, runs=runs, fit_nin1=1, fit_ng=tr.J,
+                     fit_merge=0)
             v.update(fields)
             if tap is None:
                 slot = fk.program('fwd', fwd=(tp.instrs, tp.literals))
@@ -329,8 +331,7 @@ class _Plan:
         self.variant = dict(base, tile_k_fwd=tk_f, tile_k_adj=tk_a, wg_fwd=wg_f, wg_adj=wg_a,
                             runs=runs)
         self.pipe_fwd = pipeline('forward', None, wg_f, tk_f)
-        self.pipe_adj = (pipeline('backward', 'linear', wg_a, tk_a, runs),
-                         pipeline('scaling', 'abs', wg_a, tk_a, runs))
+        self.pipe_adj = {'gradient': pipeline('backward', 'linear', wg_a, tk_a, runs)}
         # hvp's and the diagonal's pipelines, and J v's buffer: on first use.
         self._pipeline, self._hvp_args = pipeline, (wg_f, tk_f, wg_a, tk_a, runs)
         self.pipe_tan, self.jv = None, None
@@ -368,7 +369,7 @@ class _Plan:
         raw[:4 * FIT_META_INTS].view(np.int32)[:] = var_off
         items = self.slot.dbi_items
         for i, tt in ((0, x), (2, self.saved), (6, self.payload), (7, self.consts),
-                      (9, self.saved)):
+                      (9, self.saved), (10, self.saved), (11, self.saved)):
             items[i].buffer, items[i].offset, items[i].range = tt.buffer, 0, _WHOLE
         items[8].buffer, items[8].offset, items[8].range = self.fmeta_buf, 0, 4 * FIT_META_INTS
         self.term = term
@@ -394,10 +395,10 @@ class _Plan:
             # for NaN-skipped samples).
             self.jv = fit.dev.empty((max(self.n, 1), tr.M))
             self.tensors.append(self.jv)
-        if len(self.pipe_adj) == 2:
-            self.pipe_adj += (self._pipeline('hvp', 'linear', wg_a, tk_a, runs, fit_naux=tr.M),)
-        self.pipe_tan = self._pipeline('tangent', None, wg_f, tk_f, fit_nsave=tr.M,
-                                       fit_naux=tr.n_saved)
+        if 'hvp' not in self.pipe_adj:
+            self.pipe_adj['hvp'] = self._pipeline('hvp', 'linear', wg_a, tk_a, runs, fit_nin1=tr.M)
+        self.pipe_tan = self._pipeline('tangent', None, wg_f, tk_f, fit_nout0=tr.M,
+                                       fit_nin1=tr.n_saved)
 
     def _tables(self) -> list:
         return [self.term.tpbs[0][d].table for d in self.perm]
@@ -526,13 +527,7 @@ class Fit:
                 self._loss_groups = [min(-(-p.n // (FIT_LOSS_WG * 8)), 256) for p in self.plans]
                 self._loss_parts = None              # partials buffer, made on first use
                 self._loss_out = None                # loss()'s (hi, lo) when out is None
-                self._grad = None                    # step's gradient buffer
-                self._D = None                       # step's scaling
-                self._omega = None
                 self._recs: dict[str, object] = {}
-                self._upd = fk.slot(FIT_UPDATE_META_INTS, len(_FIT_UPDATE_BINDINGS),
-                                    _FIT_UPDATE_BINDINGS, 3)
-                self._slots.append((self._upd, FIT_UPDATE_META_INTS))
             finally:
                 self._finalizer = weakref.finalize(self, _release, fk, dev, self._slots,
                                                    self._fmeta)
@@ -649,90 +644,11 @@ class Fit:
             def rec(cmd):
                 self._rec_forwards(cmd, fill)
                 _rw_barrier(cmd)
-                self._rec_adjoints(cmd, out, 0)
+                self._rec_adjoints(cmd, out, 'gradient')
             self._submit('gradient', (out.uid, bool(accumulate)), rec)
             self._set_lin()
             _bump(out)
         return out
-
-    def scaling(self, out: Tensor | None = None) -> Tensor:
-        """The Jacobi scaling D: per coefficient, the absolute row sum of the
-        loss's Gauss-Newton matrix J^T W J at the current primal (so step's
-        omega < 2 is stable for a linear program and 1/2 r^2 losses; with
-        rho'' <= W, omega <= 1 lowers the loss). Into ``out`` (the primal's
-        shape), or the fit's own D, which step uses."""
-        with self.dev._lock:
-            if out is None:
-                if self._D is None:                     # the recording fills it
-                    self._D = self.dev.empty(self.primal.shape)
-                out = self._D
-            self._check_out(out, 'out')
-            self._check_alive(out)
-            self._captured(False, out)
-
-            def rec(cmd):
-                self._rec_forwards(cmd, out)
-                _rw_barrier(cmd)
-                self._rec_adjoints(cmd, out, 1)
-            self._submit('scaling', (out.uid,), rec)
-            self._set_lin()
-            _bump(out)
-        return out
-
-    def step(self, omega: float = 1.0) -> None:
-        """One Jacobi-scaled gradient step: ``primal -= omega * grad / D``, D
-        from the last ``scaling()`` (made now if there is none). For a linear
-        program omega in (0, 2) is stable; for a nonlinear one, refresh D with
-        ``scaling()`` as the primal moves."""
-        omega = float(omega)
-        if self._D is None or self._grad is None:
-            # Setup of the first step: a capture's replay would not redo it.
-            cap = getattr(self.dev._tls, 'capture', None)
-            with cap.first_only() if cap is not None else contextlib.nullcontext():
-                if self._D is None:
-                    self.scaling()
-                if self._grad is None:
-                    # Zero before the first step (the update re-zeroes it after
-                    # each): a transfer, so made outside the device lock.
-                    g = self.dev.zeros(self.primal.shape)
-                    with self.dev._lock:
-                        if self._grad is None:
-                            self._grad, g = g, None
-                    if g is not None:
-                        g.free()
-        with self.dev._lock:
-            self._check_alive()
-            dev = self.dev
-            n = int(np.prod(self.primal.shape))
-            omega_bits = int(np.array([omega], np.float32).view(np.int32)[0])
-            cap = self._captured(False, self._grad, self._D)
-            if cap is not None:
-                # Its own (n, omega) in the capture: a later step may use another.
-                upd = cap.slot_like(self._upd)
-                upd.write_meta(np.array([n, omega_bits, 0, 0], np.int32))
-            else:
-                upd = self._upd
-                if omega != self._omega:
-                    if upd.signal_value > dev.completed:   # a queued step still reads it
-                        dev.wait_value(upd.signal_value, 'fit.step: omega')
-                    upd.meta_view[0] = n
-                    upd.meta_view[1] = omega_bits
-                    self._omega = omega
-
-            def rec(cmd):
-                self._rec_forwards(cmd)
-                _rw_barrier(cmd)
-                self._rec_adjoints(cmd, self._grad, 0)
-                _rw_barrier(cmd)
-                items = upd.dbi_items
-                for i, tt in enumerate((self.primal, self._grad, self._D)):
-                    items[i].buffer, items[i].offset, items[i].range = tt.buffer, 0, _WHOLE
-                _vkCmdBindPipeline(cmd, _COMPUTE, self.fk.upd.get())
-                self.k.push_descriptor(cmd, _COMPUTE, self.fk.upd.pll, 0, 4, upd.writes)
-                _vkCmdDispatch(cmd, -(-n // FIT_UPDATE_LOCAL_SIZE), 1, 1)
-            self._submit('step', (self._grad.uid, self._D.uid), rec, slot=self._upd)
-            self._set_lin()                          # the forward's primal; stale below
-            _bump(self.primal)
 
     def hvp(self, v: Tensor, out: Tensor, accumulate: bool = True) -> Tensor:
         """``out (+)= J^T W J v``: the loss's Gauss-Newton matrix times v, J the
@@ -740,10 +656,10 @@ class Fit:
         weight (1 for 1/2 r^2); v and out have its shape.
 
         J is taken at the primal of the last forward pass (``residuals``,
-        ``loss``, ``gradient``, ``scaling``), as a CG solve inside a
-        Gauss-Newton step wants: a call then walks v once and scatters once
-        per term. If the primal, a term's positions or a basis has changed
-        since (``step`` included), the call runs the forwards first. A
+        ``loss``, ``gradient``), as a CG solve inside a Gauss-Newton step
+        wants: a call then walks v once and scatters once per term. If the
+        primal, a term's positions or a basis has changed since, the call
+        runs the forwards first. A
         linear program's J is constant and needs no forward, unless a loss's
         W depends on r."""
         with self.dev._lock:
@@ -765,7 +681,7 @@ class Fit:
                     _rw_barrier(cmd)
                 self._rec_forwards(cmd, fill, v)
                 _rw_barrier(cmd)
-                self._rec_adjoints(cmd, out, 2)
+                self._rec_adjoints(cmd, out, 'hvp')
             self._submit('hvp+forward' if relin else 'hvp', (v.uid, out.uid, bool(accumulate)),
                          rec)
             if relin:
@@ -776,8 +692,8 @@ class Fit:
     def diagonal(self, out: Tensor, accumulate: bool = True) -> Tensor:
         """``out (+)= diag(J^T W J)``: per coefficient, the sum over samples
         and residuals of W (dr/dc_i)^2, the Gauss-Newton matrix's diagonal (for
-        Marquardt damping and Jacobi preconditioning; ``scaling`` is a bound
-        on its row sums instead). J is the last forward's, as for ``hvp``;
+        Marquardt damping and Jacobi preconditioning). J is the last
+        forward's, as for ``hvp``;
         one adjoint pass, after the forwards only if the primal, a term's x
         or a basis has changed since."""
         while True:
@@ -804,7 +720,7 @@ class Fit:
                     if relin:
                         self._rec_forwards(cmd)
                         _rw_barrier(cmd)
-                    self._rec_adjoints(cmd, out, 3)
+                    self._rec_adjoints(cmd, out, 'diagonal')
                 self._submit('diagonal+forward' if relin else 'diagonal',
                              (out.uid, bool(accumulate), masks), rec)
                 if relin:
@@ -848,19 +764,20 @@ class Fit:
                                    p.slot.writes)
             _vkCmdDispatch(cmd, p.groups_fwd, 1, 1)
 
-    def _rec_adjoints(self, cmd, out: Tensor, mode: int) -> None:
-        """Every term's adjoint into out: mode 0 gradient, 1 scaling, 2 hvp,
-        3 diagonal."""
+    def _rec_adjoints(self, cmd, out: Tensor, mode: str) -> None:
+        """Every term's adjoint into out: mode 'gradient', 'hvp' or
+        'diagonal'."""
         for p in self.plans:
             if p.n == 0:
                 continue
             items = p.slot.dbi_items
             items[1].buffer, items[2].buffer = out.buffer, p.saved.buffer
-            items[9].buffer = p.jv.buffer if mode == 2 else p.saved.buffer
-            _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe_diag if mode == 3 else p.pipe_adj[mode])
+            items[9].buffer = p.jv.buffer if mode == 'hvp' else p.saved.buffer
+            _vkCmdBindPipeline(cmd, _COMPUTE,
+                               p.pipe_diag if mode == 'diagonal' else p.pipe_adj[mode])
             self.k.push_descriptor(cmd, _COMPUTE, self.fk.fwd.pll, 0, len(_FIT_BINDINGS),
                                    p.slot.writes)
-            _vkCmdDispatch(cmd, p.groups_diag if mode == 3 else p.groups_adj, 1, 1)
+            _vkCmdDispatch(cmd, p.groups_diag if mode == 'diagonal' else p.groups_adj, 1, 1)
 
     def _rec_loss(self, cmd, out: Tensor) -> None:
         """Each term's partial sums, then the final pass into out."""
@@ -965,8 +882,7 @@ class Fit:
         epoch = self.dev.free_epoch
         tensors = list(extra)
         if epoch != self._epoch:
-            tensors += [self.primal] + [t for p in self.plans for t in p.tensors] \
-                + [t for t in (self._grad, self._D) if t is not None]
+            tensors += [self.primal] + [t for p in self.plans for t in p.tensors]
         for t in tensors:
             if not t._finalizer.alive:
                 raise InvalidError('fit: a tensor it uses has been freed')

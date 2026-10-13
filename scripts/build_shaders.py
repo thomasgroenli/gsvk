@@ -22,14 +22,14 @@ grouped scatter, which also needs subgroup shuffle and ballot). The host
 loads the first of _grp, plain, _nosg whose declared subgroup operations
 the device supports.
 
-Fit (gsvk.fit) is three modules. The fit forward shares the apply includes
+Fit (gsvk.fit) is two modules and a reduction. The fit forward shares the apply includes
 plus kernel_fit_common.glsl and has one build; its program stubs are
 replaced at pipeline creation (gsvk/_spirv.py). The
 fit adjoint also includes the apply adjoint's scatter
 (kernel_apply_scatter_head.glsl, kernel_apply_scatter.glsl,
 kernel_apply_classify.glsl) and builds in the same six variants, chosen the
-same way. kernel_fit_update is the elementwise Jacobi step, kernel_fit_loss
-the loss reduction (no subgroup or atomic capability, one build).
+same way. kernel_fit_loss is the loss reduction (no subgroup or atomic
+capability, one build).
 
 kernel_map (gsvk.Map) has one build; its program stub is replaced at
 pipeline creation, as the fit's.
@@ -64,7 +64,6 @@ VARIANTS = [
     ('kernel_fit_adj',           'kernel_fit_adj_af_nosg',   ['-DUSE_ATOMIC_FLOAT', '-DNO_SUBGROUP']),
     ('kernel_fit_adj',           'kernel_fit_adj_grp',       ['-DSG_GROUP']),
     ('kernel_fit_adj',           'kernel_fit_adj_af_grp',    ['-DUSE_ATOMIC_FLOAT', '-DSG_GROUP']),
-    ('kernel_fit_update',        'kernel_fit_update',        []),
     ('kernel_fit_loss',          'kernel_fit_loss',          []),
     ('kernel_map',               'kernel_map',               []),
     ('kernel_encode_tuned',      'kernel_encode_tuned',      []),

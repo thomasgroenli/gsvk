@@ -18,7 +18,7 @@ from gsvk import reference as ref
 from gsvk._trace import Trace
 from gsvk.errors import InvalidError
 from tests.common import device_under_test, rel_err
-from tests.test_fit import CASES, make_term, ns3
+from tests.test_fit import CASES, make_term, move, ns3
 
 TOL = 5e-6
 
@@ -98,7 +98,7 @@ class Tracer(unittest.TestCase):
     """The loss's graphs on the host's float64 tapes."""
 
     def test_default_weight_keeps_the_gauss_newton_tapes(self):
-        """W = 1: the tangent, hvp, jacobian and scaling tapes are a plain
+        """W = 1: the tangent, hvp and jacobian tapes are a plain
         term's, word for word; the saved row gains rho per residual."""
         for fn, args, consts in ((ns3, (7, 4, 3), {'nu': 0.3, 'c2': 2.0}),
                                  (CASES['2d_nonlinear']['program'], (3, 2, 2),
@@ -106,7 +106,7 @@ class Tracer(unittest.TestCase):
             plain = Trace(fn, *args, consts)
             for loss in (cauchy, [cauchy] + [None] * (plain.M - 1), half_square):
                 tr = Trace(fn, *args, consts, loss)
-                for name in ('tangent', 'hvp', 'jacobian', 'scaling'):
+                for name in ('tangent', 'hvp', 'jacobian'):
                     self.assertEqual(tr.tape(name).words, plain.tape(name).words, name)
                 self.assertEqual(tr.n_saved, plain.n_saved + plain.M)
                 self.assertEqual(tr.rho0, plain.n_saved)
@@ -142,8 +142,8 @@ class Tracer(unittest.TestCase):
                     np.testing.assert_allclose(G, want_psi, atol=1e-13)
 
     def test_weight(self):
-        """A weight W(r): the hvp seeds W y, the jacobian and scaling carry
-        sqrt(W) J; a nonlinear residual next to a plain one."""
+        """A weight W(r): the hvp seeds W y, the jacobian carries sqrt(W) J;
+        a nonlinear residual next to a plain one."""
         rng = np.random.default_rng(2)
         n = 2000
         prog = lambda E, p, k: [E[0][0] * E[0][0] - p[0], E[0][0] - p[1]]
@@ -158,9 +158,6 @@ class Tracer(unittest.TestCase):
         JN = tr.host_jacobian(S, P, K)
         self.assertEqual(tr.jac_entries, [(0, 0), (1, 0)])
         np.testing.assert_allclose(JN[:, 0], np.sqrt(W0) * J0, rtol=1e-12)
-        X = np.abs(rng.standard_normal((n, 1)))
-        Gh = tr.host_scaling(S, P, K, X)[:, 0]
-        np.testing.assert_allclose(Gh, (W0 * J0 * J0 + 1) * X[:, 0], rtol=1e-12)
         np.testing.assert_allclose(tr.host_backward(S, P, K)[:, 0],
                                    r0 * W0 * J0 + S[:, 1], rtol=1e-12)
 
@@ -241,11 +238,9 @@ class FitLoss(unittest.TestCase):
         want = ref.fit_term(*o[:4], primal, *o[4:], v=v, diagonal=True, loss=loss)
         dev = self.dev
         g = fit.gradient(dev.zeros(primal.shape), accumulate=False).numpy()
-        D = fit.scaling().numpy()
         h = fit.hvp(dev.tensor(v), dev.zeros(primal.shape), accumulate=False).numpy()
         dg = fit.diagonal(dev.zeros(primal.shape), accumulate=False).numpy()
         self.assertLess(rel_err(g, want['gradient']), tol)
-        self.assertLess(rel_err(D, want['scaling']), tol)
         self.assertLess(rel_err(h, want['hvp']), tol)
         self.assertLess(rel_err(dg, want['diagonal']), tol)
         self.assertLess(abs(fit.loss() / want['loss'] - 1), 1e-6)
@@ -261,7 +256,7 @@ class FitLoss(unittest.TestCase):
                       CASES[case].get('P', 0), dict(CASES[case].get('consts') or {})).M
             variants = [('cauchy', cauchy), ('irls', cauchy_irls),
                         ('list', [cauchy_irls if m % 2 == 0 else None for m in range(M)])]
-            if M > 8:                       # W(r) on 16 residuals: 546 scaling instructions
+            if M > 8:                       # W(r) on 16 residuals: the tapes' limits
                 variants = [variants[0], ('list', [cauchy_irls] + [None] * (M - 1))]
             for name, loss in variants:
                 with self.subTest(case=case, loss=name):
@@ -273,7 +268,7 @@ class FitLoss(unittest.TestCase):
         """Independent of the tapes: J by central differences of the oracle's
         residuals, rho, W and psi (central differences) from the loss on
         numpy. gradient = J^T psi, hvp = J^T W J v, diagonal = diag(J^T W J),
-        loss = sum rho, and scaling bounds J^T W J's absolute row sums."""
+        loss = sum rho."""
         dev = self.dev
         for case, loss in (('2d_nonlinear', [cauchy_irls, cosine]), ('1d_data', wrapped)):
             with self.subTest(case):
@@ -310,16 +305,14 @@ class FitLoss(unittest.TestCase):
                 hv = fit.hvp(dev.tensor(v.reshape(primal.shape).astype(np.float32)),
                              dev.zeros(primal.shape), accumulate=False).numpy().ravel()
                 dg = fit.diagonal(dev.zeros(primal.shape), accumulate=False).numpy().ravel()
-                D = fit.scaling().numpy().ravel()
                 # The GPU's sin and exp: as test_fit's 2d_transcendental.
                 self.assertLess(rel_err(g, J.T @ psi.ravel()), 5e-5)
                 self.assertLess(rel_err(hv, H @ v), 5e-5)
                 self.assertLess(rel_err(dg, np.diag(H)), 5e-5)
                 self.assertLess(abs(fit.loss() / rho.sum() - 1), 1e-6)
-                self.assertTrue((D >= np.abs(H).sum(1) * (1 - 1e-5)).all())
 
     def test_default_weight_is_the_plain_gauss_newton(self):
-        """A W = 1 loss: hvp, diagonal and scaling are the plain term's (the
+        """A W = 1 loss: hvp and diagonal are the plain term's (the
         same tapes, at the same r); an explicit 1/2 r^2 loss gives the plain
         loss bit for bit and its gradient."""
         dev = self.dev
@@ -331,12 +324,11 @@ class FitLoss(unittest.TestCase):
             z = lambda: dev.zeros(primal.shape)
             out[name] = dict(g=fit.gradient(z(), accumulate=False).numpy(),
                              h=fit.hvp(v, z(), accumulate=False).numpy(),
-                             d=fit.diagonal(z(), accumulate=False).numpy(),
-                             D=fit.scaling().numpy(), L=fit.loss())
+                             d=fit.diagonal(z(), accumulate=False).numpy(), L=fit.loss())
         # The tapes are the same (Tracer checks the words); the scatter's
         # float atomics are not ordered (llvmpipe: 1.2e-6 on the diagonal).
         for name in ('cauchy', 'half'):
-            for q in ('h', 'd', 'D'):
+            for q in ('h', 'd'):
                 self.assertLess(rel_err(out[name][q], out['plain'][q]), 2e-5, (name, q))
         self.assertEqual(out['half']['L'], out['plain']['L'])
         self.assertLess(rel_err(out['half']['g'], out['plain']['g']), 2e-5)
@@ -395,7 +387,7 @@ class FitLoss(unittest.TestCase):
 
     def test_capture_relinearises_a_weight_of_r(self):
         """A captured hvp of a linear program with W(r) took the saved state
-        as current; after a step outside, the replay runs the forwards first,
+        as current; after the primal moves outside, the replay runs the forwards first,
         as an issued hvp would."""
         dev = self.dev
         ws = []
@@ -412,33 +404,11 @@ class FitLoss(unittest.TestCase):
         with dev.capture() as cg:
             b.fit.hvp(b.v, b.hv, accumulate=False)
         for w in ws:
-            w.fit.step(0.5)
+            move(w.fit.primal)
         a.fit.hvp(a.v, a.hv, accumulate=False)
         cg.replay()
         self.assertLess(rel_err(b.hv.numpy(), a.hv.numpy()), 2e-5)
         self.assertEqual(b.fit._lin, b.fit._lin_state())
-
-    def test_step_decreases_a_robust_loss(self):
-        """Cauchy with W = 1 bounds rho'' (<= 1), so a Jacobi step with
-        omega <= 1 lowers the loss every time, outliers included."""
-        dev = self.dev
-        rng = np.random.default_rng(9)
-        term, primal, o = make_term(dev, rng, **dict(CASES['1d_data'], n=3000,
-                                                     consts={'c2': 0.05}))
-        P = dev.tensor(np.zeros_like(primal))
-        y = ref.fit_term(*o[:4], primal, *o[4:])['residuals'] + o[5]    # the truth's values
-        pay = y.astype(np.float32)
-        out = rng.random(len(pay)) < 0.2
-        pay[out] += rng.choice([-5.0, 5.0], (out.sum(), pay.shape[1])).astype(np.float32)
-        term.payload.write(pay)
-        term.loss = cauchy
-        fit = gsvk.Fit(P, [term])
-        L = [fit.loss()]
-        for _ in range(40):
-            fit.step(1.0)
-            L.append(fit.loss())
-        self.assertTrue(all(b <= a * (1 + 1e-6) for a, b in zip(L, L[1:])), L)
-        self.assertLess(L[-1], 0.9 * L[0])
 
 
 if __name__ == '__main__':

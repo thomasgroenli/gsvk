@@ -14,7 +14,7 @@ import numpy as np
 import gsvk
 from gsvk.errors import InvalidError
 from tests.common import device_under_test, rel_err, transfer_lock_order
-from tests.test_fit import CASES, make_term
+from tests.test_fit import CASES, make_term, move
 
 TABLES = [np.array([[0, 1, 2, 3]], np.int32), np.array([[0, 1, 2]], np.int32)]
 
@@ -30,7 +30,7 @@ def build(dev, seed: int = 0):
     w.P = dev.tensor(primal)
     w.fit = gsvk.Fit(w.P, [term])
     shape = primal.shape
-    w.g, w.hv, w.hv2, w.dg, w.D = (dev.zeros(shape) for _ in range(5))
+    w.g, w.hv, w.hv2, w.dg = (dev.zeros(shape) for _ in range(4))
     w.v = dev.tensor(rng.standard_normal(shape).astype(np.float32))
     w.L = dev.zeros((2,))
     w.S = dev.tensor(np.array([1e-6, 0, 0, 0], np.float32))
@@ -59,8 +59,6 @@ def body(w):
     w.fit.loss(w.L)
     w.upd([w.P], [w.P, w.g], k=w.S, at={'lr': 0})          # the primal moves:
     w.fit.hvp(w.v, w.hv2, accumulate=False)                # relinearises in the block
-    w.fit.scaling(w.D)
-    w.fit.step(0.05)
     gsvk.apply(w.tpb, w.x, w.pa, w.da, accumulate=False)
     gsvk.apply(w.tpb, w.x, w.pb, w.da, adjoint=True, accumulate=False)
     gsvk.encode(w.axes, w.xw, w.xe)
@@ -70,7 +68,7 @@ def body(w):
     w.c.copy_(w.da)
 
 
-FLOATS = ('P', 'g', 'hv', 'hv2', 'dg', 'D', 'L', 'pb', 'da', 'c')
+FLOATS = ('P', 'g', 'hv', 'hv2', 'dg', 'L', 'pb', 'da', 'c')
 
 
 class CaptureReplay(unittest.TestCase):
@@ -111,14 +109,14 @@ class CaptureReplay(unittest.TestCase):
             body(a)
         with self.dev.capture() as cg:
             body(b)
-        self.assertGreater(cg.n_ops, 15)
+        self.assertGreaterEqual(cg.n_ops, 13)
         cg.replay()
         cg.replay()
         self.assert_same(a, b)
 
     def test_stale_at_replay(self):
         """The block's first hvp took the saved state as current; the primal
-        moved before the replay (a step outside), so the replay runs the
+        moved before the replay (outside), so the replay runs the
         forwards first, as an issued hvp would."""
         a, b = build(self.dev, 1), build(self.dev, 1)
         for w in (a, b):
@@ -127,7 +125,7 @@ class CaptureReplay(unittest.TestCase):
         with self.dev.capture() as cg:
             b.fit.hvp(b.v, b.hv, accumulate=False)
         for w in (a, b):
-            w.fit.step(0.5)
+            move(w.P)
             w.fit.set_consts(0, a=0.9)
         a.fit.hvp(a.v, a.hv, accumulate=False)
         cg.replay()
@@ -312,7 +310,7 @@ class CaptureReplay(unittest.TestCase):
             with dev.capture() as cg:
                 body(w)
             w.term.tpbs[0][0].table.write(np.array([[1, 2, 3, 0]], np.int32))
-            w.fit.step(0.1)
+            move(w.P)
             cg.replay()
         self.assertEqual(bad, [], '\n'.join(bad))
 

@@ -38,7 +38,8 @@ _RoundEven, _FAbs, _FSign, _Sin, _Cos, _Atan2, _Pow, _Exp, _Log = 2, 4, 6, 13, 1
 _Sqrt, _InverseSqrt, _FMin, _FMax = 31, 32, 37, 40
 
 _STUBS = {'fwd': 'fit_prog(', 'adj': 'fit_prog_adj(', 'tap': 'fit_prog_tap(', 'map': 'map_prog('}
-_BUFFERS = {'saved': 'SavedBuffer', 'pay': 'PayBuffer', 'kc': 'ConstBuffer', 'aux': 'AuxBuffer'}
+_BUFFERS = {'in0': 'In0Buffer', 'in1': 'In1Buffer', 'in2': 'In2Buffer', 'out0': 'Out0Buffer',
+            'out1': 'Out1Buffer'}
 
 
 def _string(words) -> str:
@@ -260,31 +261,41 @@ class _Body:
 
 
 def _tape_body(m: _Module, instrs, literals, phase: str, params) -> list:
-    """The per-sample phase: 'fwd' (fit_prog: E, row, prow, arow) or 'adj'
-    (fit_prog_adj: X, row, prow, arow, G)."""
+    """The per-sample phase: 'fwd' (fit_prog: E, K, i0, i1, i2, o0, o1) or
+    'adj' (fit_prog_adj: K, i0, i1, i2, G). LDP / LDA / LDS a load column a of
+    the sample's row in input 0 / 1 / 2, STS / ST1 a store column a of
+    output 0 / 1, STG a writes G[a], LDK a reads the scalar K[a]."""
     b = _Body(m)
     u = m.ty['uint']
-    jet, row_p, prow_p, arow_p = params[:4]
-    row, prow, arow = (b.emit(_OpLoad, u, x) for x in (row_p, prow_p, arow_p))
+    if phase == 'fwd':
+        jet, K = params[:2]
+        rows = [b.emit(_OpLoad, u, x) for x in params[2:7]]
+        G = None
+    else:
+        jet, K, G = None, params[0], params[4]
+        rows = [b.emit(_OpLoad, u, x) for x in params[1:4]] + [None, None]
+    i0, i1, i2, o0, o1 = rows
     reg = {}
     zero = m.fconst(0.0)
     for op, dst, a, bb in instrs:
         if op == T.OP_STS:
-            b.store('sb_float', *b.buf('saved', row, a), value=reg[bb])
+            b.store('sb_float', *b.buf('out0', o0, a), value=reg[bb])
+        elif op == T.OP_ST1:
+            b.store('sb_float', *b.buf('out1', o1, a), value=reg[bb])
         elif op == T.OP_STG:
-            b.store('fn_float', params[4], m.const('int', a), value=reg[bb])
+            b.store('fn_float', G, m.const('int', a), value=reg[bb])
         elif op == T.OP_STQ:
             pass
-        elif op in (T.OP_LDE, T.OP_LDX):
+        elif op == T.OP_LDE:
             reg[dst] = b.load('fn_float', jet, m.const('int', a))
-        elif op == T.OP_LDS:
-            reg[dst] = b.load('sb_float', *b.buf('saved', row, a))
         elif op == T.OP_LDP:
-            reg[dst] = b.load('sb_float', *b.buf('pay', prow, a))
+            reg[dst] = b.load('sb_float', *b.buf('in0', i0, a))
         elif op == T.OP_LDA:
-            reg[dst] = b.load('sb_float', *b.buf('aux', arow, a))
+            reg[dst] = b.load('sb_float', *b.buf('in1', i1, a))
+        elif op == T.OP_LDS:
+            reg[dst] = b.load('sb_float', *b.buf('in2', i2, a))
         elif op == T.OP_LDK:
-            reg[dst] = b.load('sb_float', m.buffers['kc'], m.const('int', 0), m.const('int', a))
+            reg[dst] = b.load('fn_float', K, m.const('int', a))
         elif op == T.OP_LIT:
             reg[dst] = m.const('float', literals[a] & 0xFFFFFFFF)
         elif op == T.OP_MOV:
@@ -295,10 +306,10 @@ def _tape_body(m: _Module, instrs, literals, phase: str, params) -> list:
 
 
 def _tap_body(m: _Module, instrs, params) -> list:
-    """The per-tap phase (fit_prog_tap: G, W, D): operands name U registers,
+    """The per-tap phase (fit_prog_tap: G, W, K, D): operands name U registers,
     then G (x - TAP_U), then the tap's weights (x - TAP_G); ACC adds into D."""
     b = _Body(m)
-    G, W, D = params
+    G, W, _, D = params
     zero = m.fconst(0.0)
     reg, cache = {}, {}
 

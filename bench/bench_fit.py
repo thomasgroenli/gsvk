@@ -3,8 +3,8 @@
 A periodic uniform cubic with value / first / second-derivative variants,
 samples sorted by cell, 4 channels. Per term: ``Fit.gradient``, ``Fit.hvp``,
 ``Fit.diagonal`` and ``Fit.loss(out)`` (at a linearised primal, as inside a
-Gauss-Newton step; the loss then only reduces) and ``Fit.step`` (ms per call, the minimum over repeats of a timed loop drained
-at the end) against the sum over its tpbs of one tuned forward and one tuned
+Gauss-Newton step; the loss then only reduces), ms per call, the minimum over
+repeats of a timed loop drained at the end, against the sum over its tpbs of one tuned forward and one tuned
 adjoint apply, each timed on its own.
 
     python bench/bench_fit.py --device 0
@@ -118,7 +118,6 @@ def main():
         td = timed(lambda: fit.diagonal(hv), dev, args.iters, args.reps)
         lout = dev.zeros((2,))
         tl = timed(lambda: fit.loss(lout), dev, args.iters, args.reps)
-        ts = timed(lambda: fit.step(1.0), dev, args.iters, args.reps)
         term = fit.terms[0]
         dual = dev.zeros((args.n_samples, 4))
         ta = 0.0
@@ -130,7 +129,6 @@ def main():
         p = fit.plans[0]
         print(f'{spec:14s} tpbs {len(term.tpbs)} jet {p.trace.J:2d} saved {p.trace.n_saved:2d} | '
               f'gradient {tg:7.3f} ms  hvp {th:7.3f}  diagonal {td:7.3f}  loss {tl:6.3f}  '
-              f'step {ts:7.3f} | '
               f'N x (fwd + adj) {ta:7.3f} ms | '
               f'ratio {tg / ta:.2f}')
 

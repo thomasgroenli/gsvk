@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 
 from . import _spirv
-from ._abi import _FIT_BINDINGS, _FIT_UPDATE_BINDINGS, FIT_LOSS_SPEC_IDS, FIT_SPEC_IDS
+from ._abi import _FIT_BINDINGS, FIT_LOSS_SPEC_IDS, FIT_SPEC_IDS
 from ._pipeline import PipelineSlot, _load_spv, pipeline_stats_fns, strip_nan_preserve
 from ._ring import RingSlot
 from . import knobs
@@ -40,8 +40,6 @@ class FitKernel:
         self.fwd = PipelineSlot(dev, 'kernel_fit_fwd', _FIT_BINDINGS, True, k.pipeline_cache,
                                 stats, spv=self.base['fwd'], spec_ids=FIT_SPEC_IDS)
         self.programs: dict[bytes, PipelineSlot] = {}
-        self.upd = PipelineSlot(dev, 'kernel_fit_update', _FIT_UPDATE_BINDINGS, True,
-                                k.pipeline_cache, stats)
         self.loss = PipelineSlot(dev, 'kernel_fit_loss', _FIT_BINDINGS, True, k.pipeline_cache,
                                  stats, spec_ids=FIT_LOSS_SPEC_IDS, layout_of=self.fwd)
         # Slots returned by dropped fits, by (meta ints, writes); each carries
@@ -90,7 +88,6 @@ class FitKernel:
         self.programs.clear()
         self.loss.destroy()
         self.fwd.destroy()
-        self.upd.destroy()
 
 
 def fit_kernel_for(k) -> FitKernel:

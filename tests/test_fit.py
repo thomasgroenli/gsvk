@@ -1,5 +1,5 @@
 """gsvk.fit: the tracer, the fit kernels against the float64 oracle
-(gsvk.reference.fit_term), the Jacobi step, validation and the forced-knob
+(gsvk.reference.fit_term), validation and the forced-knob
 builds. Device under test: $GSVK_TEST_DEVICE (default 0)."""
 
 from __future__ import annotations
@@ -18,6 +18,12 @@ from gsvk.errors import InvalidError, NdimError, ShapeError
 from tests.common import device_under_test, rel_err, run_isolated, transfer_lock_order
 
 TOL = 5e-6
+_MOVE = gsvk.Map(lambda c, k: [0.9 * c + 0.01])
+
+
+def move(p):
+    """Move a primal on the GPU (a write a fit sees through its version)."""
+    _MOVE([p], [p])
 
 
 def ns3(E, p, k):
@@ -156,11 +162,6 @@ class Tracer(unittest.TestCase):
                         for e in range(tr.J)], 2)
         R = S[:, :tr.M]
         np.testing.assert_allclose(G, np.einsum('nm,nme->ne', R, Jfd), rtol=1e-6, atol=1e-7)
-        X = rng.uniform(0.5, 2, (n, tr.J))
-        absJ = np.abs(Jfd)
-        Gh = tr.host_scaling(S, Pm, K, X)
-        want = np.einsum('nme,nm->ne', absJ, np.einsum('nme,ne->nm', absJ, X))
-        np.testing.assert_allclose(Gh, want, rtol=1e-6, atol=1e-7)
         Ev = rng.standard_normal((n, tr.J))
         Y = tr.host_tangent(S, Ev, Pm, K)
         np.testing.assert_allclose(Y, np.einsum('nme,ne->nm', Jfd, Ev), rtol=1e-6, atol=1e-7)
@@ -221,8 +222,7 @@ class Tracer(unittest.TestCase):
         self.assertTrue(np.isfinite(S).all())
         for G in (tr.host_backward(S, P, []), tr.host_jacobian(S, P, []),
                   tr.host_tangent(S, np.ones((2, tr.J)), P, []),
-                  tr.host_hvp(S, np.ones((2, tr.M)), P, []),
-                  tr.host_scaling(S, P, [], np.ones((2, tr.J)))):
+                  tr.host_hvp(S, np.ones((2, tr.M)), P, [])):
             self.assertTrue(np.isfinite(G).all())
 
     def test_exact_values(self):
@@ -327,7 +327,7 @@ class Tracer(unittest.TestCase):
 
 
 class FitOracle(unittest.TestCase):
-    """Residuals, gradient and scaling against the float64 oracle."""
+    """Residuals, gradient, hvp, diagonal and loss against the float64 oracle."""
 
     @classmethod
     def setUpClass(cls):
@@ -344,16 +344,13 @@ class FitOracle(unittest.TestCase):
         fit = gsvk.Fit(self.dev.tensor(primal), [term])
         r = fit.residuals()[0]
         g = fit.gradient(self.dev.zeros(primal.shape), accumulate=False).numpy()
-        D = fit.scaling().numpy()
         h = fit.hvp(self.dev.tensor(v), self.dev.zeros(primal.shape), accumulate=False).numpy()
         dg = fit.diagonal(self.dev.zeros(primal.shape), accumulate=False).numpy()
         self.assertLess(rel_err(r, want['residuals']), tol)
         self.assertLess(rel_err(g, want['gradient']), tol)
-        self.assertLess(rel_err(D, want['scaling']), tol)
         self.assertLess(rel_err(h, want['hvp']), tol)
         self.assertLess(rel_err(dg, want['diagonal']), tol)
         self.assertTrue((dg >= 0).all())
-        self.assertTrue((D >= 0).all())
         self.assertLess(abs(fit.loss() / (0.5 * np.nansum(np.square(want['residuals']))) - 1),
                         loss_tol)
         return fit, want
@@ -388,7 +385,7 @@ class FitOracle(unittest.TestCase):
 
     def test_where_drops_a_product_gpu(self):
         """On the GPU: a product in the dropped branch of a where or min with
-        an inf factor leaves the gradient, scaling, hvp and diagonal finite
+        an inf factor leaves the gradient, hvp and diagonal finite
         and equal to the oracle's."""
         prog = lambda E, p, k: [ops.where(p[1] > 0.0, E[0][0] * p[0], E[0][0]) - 0.5,
                                 ops.min(1.0, abs(E[0][0]) * p[0])]
@@ -403,7 +400,6 @@ class FitOracle(unittest.TestCase):
         fit = gsvk.Fit(self.dev.tensor(primal), [term])
         z = lambda: self.dev.zeros(primal.shape)
         got = {'gradient': fit.gradient(z(), accumulate=False).numpy(),
-               'scaling': fit.scaling().numpy(),
                'hvp': fit.hvp(self.dev.tensor(v), z(), accumulate=False).numpy(),
                'diagonal': fit.diagonal(z(), accumulate=False).numpy()}
         for name, g in got.items():
@@ -464,12 +460,10 @@ class FitOracle(unittest.TestCase):
         empty, _, _ = make_term(self.dev, rng, **dict(spec, n=0))
         fit = gsvk.Fit(self.dev.tensor(primal), [t1, empty, t2])
         g = fit.gradient(self.dev.zeros(primal.shape), accumulate=False).numpy()
-        D = fit.scaling().numpy()
         v = rng.standard_normal(primal.shape).astype(np.float32)
         h = fit.hvp(self.dev.tensor(v), self.dev.zeros(primal.shape), accumulate=False).numpy()
         w1, w2 = oracle(o1, primal, v), oracle(o2, primal, v)
         self.assertLess(rel_err(g, w1['gradient'] + w2['gradient']), TOL)
-        self.assertLess(rel_err(D, w1['scaling'] + w2['scaling']), TOL)
         self.assertLess(rel_err(h, w1['hvp'] + w2['hvp']), TOL)
         r = fit.residuals()
         self.assertEqual([a.shape for a in r], [(900, 2), (0, 2), (2000, 2)])
@@ -560,7 +554,7 @@ class FitOracle(unittest.TestCase):
         fit.gradient(dev.zeros(primal.shape))
         check(primal, o)
         self.assertNotIn('loss+forward', fit._recs)            # the gradient's residuals
-        fit.step(0.1)
+        move(p)
         check(p.numpy(), o)
         pay2 = rng.standard_normal(term.payload.shape).astype(np.float32)
         term.payload.write(pay2)
@@ -582,11 +576,11 @@ class FitOracle(unittest.TestCase):
         self.assertLess(rel_err(out.numpy(), oracle(o, primal, v)['hvp']), TOL)
         fit.hvp(vt, out)                                    # accumulates
         self.assertLess(rel_err(out.numpy(), 2 * oracle(o, primal, v)['hvp']), TOL)
-        fit.step(0.1)                                       # the primal moved
+        move(p)                                             # the primal moved
         moved = p.numpy()
         fit.diagonal(out, accumulate=False)
         self.assertLess(rel_err(out.numpy(), oracle(o, moved, diagonal=True)['diagonal']), TOL)
-        fit.step(0.1)
+        move(p)
         moved = p.numpy()
         fit.hvp(vt, out, accumulate=False)
         self.assertLess(rel_err(out.numpy(), oracle(o, moved, v)['hvp']), TOL)
@@ -664,56 +658,6 @@ class FitOracle(unittest.TestCase):
             self.assertEqual(fit.plans[0]._merge[1], int(len(set(np.mod(row[0], 3))) < 3
                                                           or len(set(np.mod(row[1], 3))) < 3))
 
-    def test_step_reaches_least_squares(self):
-        """A linear data fit: Jacobi steps with omega < 2 converge to the
-        least-squares coefficients."""
-        dev, rng = self.dev, np.random.default_rng(5)
-        extents, n = (10, 8), 4000
-        cubic = np.array([[[1, -3, 3, -1], [4, 0, -6, 3], [1, 3, 3, -3], [0, 0, 0, 1]]],
-                         np.float32) / 6
-        term, primal, o = make_term(dev, rng, extents=extents, orders=(4, 4), C=1, n=n,
-                                    variants=[[0, 0]], P=1,
-                                    program=lambda E, p, k: [E[0][0] - p[0]])
-        term.tpbs = [[gsvk.Basis1D(dev.tensor(cubic), 1, gsvk.identity_table(dev, 4))] * 2]
-        coefs, strides, tabs, x, *_ = o
-        coefs = [[cubic, cubic]]
-        # the design matrix column by column, through the oracle's gradient
-        N = int(np.prod(extents))
-        A = np.stack([ref.fit_term(coefs, strides, tabs, x, np.eye(N)[i].reshape(*extents, 1),
-                                   lambda E, p, k: [E[0][0]], None)['residuals'][:, 0]
-                      for i in range(N)], 1)
-        # a smooth periodic target (noise would sit in the slowest, checkerboard
-        # modes of the B-spline Gram matrix)
-        xs = gsvk.unpack_encoded(x) / np.array(extents)
-        y = np.sin(2 * np.pi * xs[:, 0]) * np.cos(2 * np.pi * xs[:, 1]) + 0.3 * np.sin(
-            4 * np.pi * (xs[:, 0] + xs[:, 1]))
-        term.payload.write(y[:, None].astype(np.float32))
-        c_ls = np.linalg.lstsq(A, y, rcond=None)[0]
-        fit = gsvk.Fit(dev.zeros((*extents, 1)), [term])
-        losses = []
-        for i in range(300):
-            fit.step(1.5)
-            if i % 50 == 49:
-                losses.append(fit.loss())
-        c = fit.primal.numpy().reshape(-1).astype(np.float64)
-        self.assertTrue(all(b <= a * (1 + 1e-6) for a, b in zip(losses, losses[1:])))
-        best = 0.5 * np.square(A @ c_ls - y).sum()
-        self.assertLess(losses[-1] / best - 1, 1e-3)
-        self.assertLess(np.abs(A @ (c - c_ls)).max() / np.abs(y).max(), 1e-3)
-
-    def test_step_nonlinear_decreases(self):
-        dev, rng = self.dev, np.random.default_rng(9)
-        term, primal, _ = make_term(dev, rng, **CASES['2d_unsorted'])
-        fit = gsvk.Fit(dev.tensor(primal * 0.2), [term])
-        prev = fit.loss()
-        for _ in range(5):
-            fit.scaling()
-            for _ in range(10):
-                fit.step(0.5)
-            cur = fit.loss()
-            self.assertLess(cur, prev)
-            prev = cur
-
 
 class FitLockOrder(unittest.TestCase):
     def test_no_transfer_under_device_lock(self):
@@ -732,8 +676,6 @@ class FitLockOrder(unittest.TestCase):
             fit.set_consts(0, a=0.5)
             fit.residuals()
             fit.loss()
-            fit.scaling()
-            fit.step(0.5)
             fit.gradient(out)
             fit.hvp(v, out)
             fit.diagonal(out)
@@ -859,11 +801,10 @@ class FitKnobs(unittest.TestCase):
             want = oracle(o, primal, v)
             fit = gsvk.Fit(dev.tensor(primal), [term])
             g = fit.gradient(dev.zeros(primal.shape), accumulate=False).numpy()
-            D = fit.scaling().numpy()
             h = fit.hvp(dev.tensor(v), dev.zeros(primal.shape), accumulate=False).numpy()
             dg = fit.diagonal(dev.zeros(primal.shape), accumulate=False).numpy()
             dw = oracle(o, primal, diagonal=True)['diagonal']
-            worst = max(worst, rel_err(g, want['gradient']), rel_err(D, want['scaling']),
+            worst = max(worst, rel_err(g, want['gradient']),
                         rel_err(h, want['hvp']), rel_err(dg, dw),
                         rel_err(fit.residuals()[0], want['residuals']))
         print('WORST', worst, fit.fk.adj_spv_name)
@@ -910,15 +851,18 @@ class FitAbi(unittest.TestCase):
     def test_bindings(self):
         from gsvk import _abi as A
         from tests.test_abi import _kinds, reflect
+        kinds = _kinds(A._FIT_BINDINGS)
         for spv in self.FWD + self.ADJ:
             with self.subTest(spv):
-                self.assertEqual(reflect(spv)['bindings'], _kinds(A._FIT_BINDINGS))
-        self.assertEqual(reflect('kernel_fit_update')['bindings'], _kinds(A._FIT_UPDATE_BINDINGS))
-        self.assertEqual(reflect('kernel_fit_update')['local_size'], A.FIT_UPDATE_LOCAL_SIZE)
+                # The forward declares every binding; the adjoint not its outputs
+                # (10) nor the forward's in2 (11): its in2 is binding 2.
+                want = kinds if spv in self.FWD else {i: kinds[i] for i in range(10)}
+                self.assertEqual(reflect(spv)['bindings'], want)
 
     def test_spec_ids(self):
         """Every spec id a fit module declares is the host's field at that id;
-        the adjoint declares all of them, the forward all but the scatter's."""
+        the adjoint declares all but the outputs' widths, the forward all but
+        the scatter's."""
         from gsvk import _abi as A
         from tests.test_abi import reflect
         want = {i: self.glsl_name(f) for f, i in A.FIT_SPEC}
@@ -930,7 +874,7 @@ class FitAbi(unittest.TestCase):
                 spec = r['spec']
                 self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
                 missing = set(want) - set(spec)
-                self.assertEqual(missing, set() if spv in self.ADJ else {6, 21, 28})
+                self.assertEqual(missing, {66, 137} if spv in self.ADJ else {6, 21, 28})
 
     def test_loss_module(self):
         """kernel_fit_loss: bindings 1, 2, 9 of the fit layout, its own spec ids."""
@@ -987,14 +931,14 @@ class FitAbi(unittest.TestCase):
                     + ops.where(a <= b, a, b)]
         tr = _trace.Trace(every_op, 2, 1, 1, ['w'])
         used = set()
-        for name in ('forward', 'backward', 'tangent', 'hvp', 'scaling', 'jacobian'):
+        for name in ('forward', 'backward', 'tangent', 'hvp', 'jacobian'):
             used |= {i[0] for i in tr.tape(name).instrs}
         arith = {v for v in _trace._ARITH.values()}
         self.assertEqual(arith - used, set())                      # every op is exercised
         jet = [(0, 0), (1, 0)]
         mods = {'fwd': _spirv.splice(_load_spv('kernel_fit_fwd'),
                                      fwd=(tr.tape('forward').instrs, tr.tape('forward').literals))}
-        for name, kind in (('backward', 'linear'), ('scaling', 'abs'), ('jacobian', 'square')):
+        for name, kind in (('backward', 'linear'), ('jacobian', 'square')):
             tp = tr.tape(name)
             mods[name] = _spirv.splice(_load_spv('kernel_fit_adj_af_grp'),
                                        adj=(tp.instrs, tp.literals),

@@ -1,8 +1,7 @@
 /* gsvk fit, forward: per sample, the jet E[e] = (A_op(e) c_ch(e))(x) for the
- * term's FIT_NOPS tpbs, then the program tape, which writes the sample's
- * saved state (its residuals and the jet entries the backward needs). As the
- * tangent forward, binding 1 is v and the tangent tape writes y = J_R v,
- * reading the saved state from the aux binding.
+ * term's FIT_NOPS tpbs, then the program tape, which reads the jet, the
+ * sample's input rows and the scalars, and writes its output rows (out0,
+ * out1). A masked sample's output rows are written as zeros.
  * Declarations shared with the fit adjoint are in kernel_fit_common.glsl.
  * No subgroup or atomic capability: one build for every device. */
 #version 460
@@ -10,15 +9,22 @@
 #include "kernel_apply_common.glsl"
 #include "kernel_fit_common.glsl"
 
-layout(set = 0, binding = 1, std430) readonly buffer PrimalBuffer { float primal[]; };
-layout(set = 0, binding = 2, std430) writeonly buffer SavedBuffer { float saved[]; };
+layout(constant_id = 66)  const int FIT_NOUT0 = 1;   /* out0's row width */
+layout(constant_id = 137) const int FIT_NOUT1 = 0;   /* out1's row width (0: none) */
 
-/* The program's forward (or tangent) tape. gsvk/_spirv.py replaces this body
- * at pipeline creation with the tape as straight-line code: E the sample's
- * jet, row / prow / arow its rows in the saved state (written), the payload
- * and the aux buffer. This body only fixes the interface. */
-void fit_prog(float E[FIT_JET], uint row, uint prow, uint arow) {
-    saved[row] = E[0] + pay[prow] + kc[0] + aux[arow];
+layout(set = 0, binding = 1,  std430) readonly buffer PrimalBuffer { float primal[]; };
+layout(set = 0, binding = 2,  std430) writeonly buffer Out0Buffer { float out0[]; };
+layout(set = 0, binding = 10, std430) writeonly buffer Out1Buffer { float out1[]; };
+layout(set = 0, binding = 11, std430) readonly buffer In2Buffer { float in2[]; };
+
+/* The program's tape. gsvk/_spirv.py replaces this body at pipeline
+ * creation with the tape as straight-line code: E the sample's jet, K the
+ * scalars, i0 / i1 / i2 its rows in the inputs, o0 / o1 in the outputs.
+ * This body only fixes the interface (and keeps every binding). */
+void fit_prog(float E[FIT_JET], float K[FIT_MAX_K], uint i0, uint i1, uint i2, uint o0,
+              uint o1) {
+    out0[o0] = E[0] + in0[i0] + in1[i1] + in2[i2] + K[0];
+    out1[o1] = E[0];
 }
 
 /* One invocation per sample; a lane's TILE_K samples a workgroup apart. */
@@ -31,6 +37,8 @@ void main() {
     const uint grid_stride = gl_NumWorkGroups.x * chunk_size;
     const uint tid         = gl_LocalInvocationID.x;
     fit_stage_coefs(tid);
+    float K[FIT_MAX_K];
+    fit_load_k(K);
 
   for (uint chunk_base = gl_WorkGroupID.x * chunk_size;
        chunk_base < uint(meta.n_samples);
@@ -98,17 +106,18 @@ void main() {
         }
     }
 
-    /* The program: jet -> saved state. A NaN-skipped row is written as zeros. */
+    /* The program: jet and inputs -> outputs. A masked row is written as zeros. */
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
         if (!in_range[k]) continue;
-        uint row = sn_k[k] * uint(FIT_NSAVE);
+        uint o0 = sn_k[k] * uint(FIT_NOUT0);
+        uint o1 = sn_k[k] * uint(FIT_NOUT1);
         if (!valid[k]) {
-            [[unroll]] for (int s = 0; s < FIT_NSAVE; s++) saved[row + uint(s)] = 0.0;
+            [[unroll]] for (int s = 0; s < FIT_NOUT0; s++) out0[o0 + uint(s)] = 0.0;
+            [[unroll]] for (int s = 0; s < FIT_NOUT1; s++) out1[o1 + uint(s)] = 0.0;
             continue;
         }
-        uint prow = sn_k[k] * uint(FIT_NPAY);
-        uint arow = sn_k[k] * uint(FIT_NAUX);
-        fit_prog(acc[k], row, prow, arow);
+        fit_prog(acc[k], K, sn_k[k] * uint(FIT_NIN0), sn_k[k] * uint(FIT_NIN1),
+                 sn_k[k] * uint(FIT_NIN2), o0, o1);
     }
   } /* end grid-stride for */
 }

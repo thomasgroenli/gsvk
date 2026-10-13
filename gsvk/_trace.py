@@ -29,11 +29,10 @@ From the trace:
              then, with a loss, each residual's rho (the loss pass sums them)
     losses   per residual: psi = rho' (the reverse sweep over the loss's
              graph), which seeds the backward, and the Gauss-Newton weight W
-             (default 1), which scales the hvp's seeds and the jacobian's and
-             scaling's J by sqrt(W); both recomputed from the saved r
+             (default 1), which scales the hvp's seeds and the jacobian's J
+             by sqrt(W); both recomputed from the saved r
     tapes    forward (jet -> saved), backward (saved -> G = J_R^T psi),
-             scaling (saved, X -> the absolute-row-sum cotangents behind the
-             Jacobi D), and the Gauss-Newton product's two halves: tangent
+             and the Gauss-Newton product's two halves: tangent
              (saved, jet of v -> y = J_R v) and hvp (saved, y -> G = J_R^T W y);
              jacobian (saved -> the nonzero dr_m/dE_e, grouped by residual and
              channel: the Gauss-Newton diagonal's); register-allocated
@@ -55,7 +54,7 @@ import numpy as np
 from .errors import InvalidError
 
 # Tape opcodes (gsvk/_spirv.py writes each as SPIR-V).
-OP_LDE, OP_LDS, OP_LDP, OP_LDK, OP_LIT, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_ABS, OP_LDX, \
+OP_LDE, OP_LDS, OP_LDP, OP_LDK, OP_LIT, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_ABS, OP_ST1, \
     OP_STS, OP_STG, OP_LDA, OP_STQ, OP_ACC, OP_MAD = range(1, 18)
 OP_DIV, OP_RCP, OP_SQRT, OP_RSQRT, OP_EXP, OP_LOG, OP_SIN, OP_COS, OP_TANH, OP_LOG1P, \
     OP_EXPM1, OP_POW, OP_ATAN2, OP_MIN, OP_MAX, OP_SIGN, OP_ROUND, OP_WRAP, OP_GT, OP_GE, \
@@ -64,7 +63,7 @@ TAP_U, TAP_G = 64, 192   # tap-phase operands: U[0, 64), G[x - 64], then the tap
 MAX_TAPE, MAX_LIT, MAX_REG = 512, 32, 256
 MAX_JAC = 128           # nonzero dr_m/dE_e a jacobian tape may store (registers)
 _LEAVES = {'lde': OP_LDE, 'lds': OP_LDS, 'ldp': OP_LDP, 'ldk': OP_LDK, 'lit': OP_LIT,
-           'ldx': OP_LDX, 'lda': OP_LDA}
+           'lda': OP_LDA}
 _BINARY = {'add': OP_ADD, 'sub': OP_SUB, 'mul': OP_MUL, 'div': OP_DIV, 'pow': OP_POW,
            'atan2': OP_ATAN2, 'min': OP_MIN, 'max': OP_MAX, 'wrap': OP_WRAP, 'gt': OP_GT,
            'ge': OP_GE, 'mulz': OP_MULZ}
@@ -110,16 +109,12 @@ def encode(instrs) -> list[int]:
 
 def tap_phase(tape: 'Tape', kind: str, jet, n_ops: int) -> list:
     """The per-tap phase of an adjoint tape (kernel_fit_adj's fit_prog_tap): per tap,
-    ``linear`` adds G[e] w_op(e) to e's channel, ``abs`` the same with |w|,
-    ``square`` each jacobian group's (sum J[nz] w_op(e))^2 to the group's
-    channel."""
+    ``linear`` adds G[e] w_op(e) to e's channel, ``square`` each jacobian
+    group's (sum J[nz] w_op(e))^2 to the group's channel."""
     G = lambda i: TAP_U + i
     W = lambda j: TAP_G + j
     if kind == 'linear':
         return [(OP_ACC, ch, G(e), W(op)) for e, (op, ch) in enumerate(jet)]
-    if kind == 'abs':
-        return [(OP_ABS, j, W(j), 0) for j in range(n_ops)] \
-            + [(OP_ACC, ch, G(e), op) for e, (op, ch) in enumerate(jet)]
     ins, first = [], True
     for o in tape.outs:
         if o[0] == 'stj':
@@ -222,6 +217,38 @@ class Graph:
             if lb == -1.0: return self.op('neg', a)
             a, b = min(a, b), max(a, b)
         return self.node((name, a, b))
+
+
+def evaluate(g: Graph, outs, leaf, n: int) -> list:
+    """Float64 values of graph nodes ``outs`` over n samples: ``leaf(node)``
+    gives a leaf's (n,) values (a literal is its value). The reference
+    semantics of every op (_EVAL); the shaders match them."""
+    nodes, val, stack = g.nodes, {}, list(outs)
+    order, seen = [], set()
+    while stack:
+        i = stack[-1]
+        if i in seen:
+            stack.pop()
+            continue
+        n_ = nodes[i]
+        if n_[0] in _ARITH:
+            pending = [a for a in n_[1:] if a not in seen]
+            if pending:
+                stack.extend(pending)
+                continue
+        seen.add(i)
+        order.append(i)
+        stack.pop()
+    for i in order:
+        t = nodes[i]
+        if t[0] == 'lit':
+            val[i] = np.full(n, t[1])
+        elif t[0] in _ARITH:
+            with np.errstate(all='ignore'):
+                val[i] = np.broadcast_to(_EVAL[t[0]](*(val[a] for a in t[1:])), (n,))
+        else:
+            val[i] = np.broadcast_to(np.asarray(leaf(t), np.float64), (n,))
+    return [val[i] for i in outs]
 
 
 # ---- tracing ------------------------------------------------------------------------------
@@ -692,7 +719,7 @@ class Trace:
         # residual's rho, which the loss pass sums.
         self.rho0 = self.M + len(self.saved_E)
         self.n_saved = self.rho0 + (self.M if self.has_loss else 0)
-        # Whether hvp, diagonal and scaling read the saved state: jet entries
+        # Whether hvp and diagonal read the saved state: jet entries
         # (a nonlinear program) or r (a weight W(r)). If not, J and W are
         # constant and those passes need no current forward.
         self.reads_lin = bool(self.saved_E) or any(
@@ -946,41 +973,12 @@ class Trace:
                                f'dr/dE, more than {MAX_JAC} (diagonal)')
         return t, outs
 
-    def scaling_graph(self):
-        """(saved, X) -> Ghat_e = sum_m |J_me| a_m, a_m = sum_e |J_me| X_e, where
-        J_me = dr_m/dE_e and X_e is the absolute row sum of entry e's weights.
-        Scattered with |w|, this is the absolute row sum of the term's
-        Gauss-Newton matrix: a D for which omega < 2 is stable."""
-        t, memo = Graph(exact=False), {}
-        leaf = self._saved_leaf(t)
-        val = lambda i: self._copy(t, i, leaf, memo)
-        rows = []
-        for m, r in enumerate(self.R):                   # |sqrt(W_m) J_me|: J^T W J's
-            J = self._reverse(t, {r: self._weight(t, m, val, memo, root=True)}, val) \
-                if self.dep[r] else {}
-            rows.append({e: t.op('abs', v) for e, v in J.items()})
-        a = []
-        for row in rows:
-            s = t.lit(0.0)
-            for e, v in sorted(row.items()):
-                s = t.op('add', s, t.op('mul', v, t.node(('ldx', e))))
-            a.append(s)
-        outs = []
-        for e in range(self.J):
-            s = t.lit(0.0)
-            for m, row in enumerate(rows):
-                if e in row:
-                    s = t.op('add', s, t.op('mul', row[e], a[m]))
-            if t.litval(s) != 0.0:
-                outs.append(('stg', e, s))
-        return t, outs
-
     # ---- compile ------------------------------------------------------------------------------
     def tape(self, which: str) -> 'Tape':
         tp = self._tapes.get(which)
         if tp is None:
             graph, outs = {'forward': self.forward_graph, 'backward': self.backward_graph,
-                           'scaling': self.scaling_graph, 'tangent': self.tangent_graph,
+                           'tangent': self.tangent_graph,
                            'hvp': lambda: self.backward_graph('lda'),
                            'jacobian': self.jacobian_graph}[which]()
             tp = self._tapes[which] = Tape(graph, outs, which)
@@ -992,10 +990,6 @@ class Trace:
 
     def host_backward(self, S, P, K):
         return self.tape('backward').run(n=S.shape[0], lds=S, ldp=P, ldk=K, out_width=self.J)['stg']
-
-    def host_scaling(self, S, P, K, X):
-        return self.tape('scaling').run(n=S.shape[0], lds=S, ldp=P, ldk=K, ldx=X,
-                                        out_width=self.J)['stg']
 
     def host_tangent(self, S, Ev, P, K):
         """y = J_R v per residual, from the saved state and v's jet."""
@@ -1013,7 +1007,7 @@ class Trace:
         return tp.run(n=S.shape[0], lds=S, ldp=P, ldk=K, out_width=len(self.jac_entries))['stg']
 
     def summary(self) -> str:
-        names = ('forward', 'backward', 'scaling', 'tangent', 'hvp', 'jacobian')
+        names = ('forward', 'backward', 'tangent', 'hvp', 'jacobian')
         tapes = [self.tape(w) for w in names]
         n_loss = sum(r is not None for r in self.loss_rho)
         return (f'{self.n_tpbs} tpbs x {self.n_channels} ch, {self.n_payload} payload, '
@@ -1108,7 +1102,7 @@ class Tape:
 
     def run(self, n: int, out_width: int | None = None, **inputs):
         """Evaluate the graph in float64 over n samples. inputs: lde / lds / lda
-        / ldp / ldx as (n, w) arrays, ldk as a sequence of floats."""
+        / ldp as (n, w) arrays, ldk as a sequence of floats."""
         nodes, val = self.g.nodes, {}
         live = sorted({i for i in range(len(nodes))} & self._reach())
         for i in live:

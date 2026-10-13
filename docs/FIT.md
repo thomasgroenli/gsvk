@@ -22,12 +22,9 @@ pde = gsvk.Term([[Bxx, B], [B, Byy]],                        # tpb 0 = d2/dx2, t
                 x_col, payload=f, consts={'w': 0.1})         # weight: scale the residual
 
 fit = gsvk.Fit(primal, [data, pde])
-fit.scaling()                             # D: the Jacobi scaling (once per positions / payload)
-for _ in range(500):
-    fit.step(omega=1.5)                   # primal -= omega * grad / D, on the GPU
 print(fit.loss())                         # sum of every residual's loss: 1/2 r^2 here (GPU)
 
-fit.gradient(g)                           # or: g += d loss / d primal, for your own optimiser
+fit.gradient(g)                           # g += d loss / d primal, for your own optimiser
 fit.hvp(v, Hv)                            # Hv += J^T W J v at that gradient's primal (CG)
 fit.diagonal(d)                           # d += diag(J^T W J) there (Marquardt, Jacobi)
 fit.set_consts(1, w=0.5)                  # constants change without recompiling
@@ -42,7 +39,7 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
     callable `loss(r, p, k) -> rho` or `-> (rho, W)` for every residual, or
     a list with one per residual (`None` for ½r²), written in the program
     language. The gradient is Jᵀψ with ψ = ρ'(r), which the tracer derives.
-    `hvp`, `diagonal` and `scaling` use JᵀWJ, W the loss's Gauss–Newton
+    `hvp` and `diagonal` use JᵀWJ, W the loss's Gauss–Newton
     weight, by default 1.
 - **`Fit(primal, terms)`** traces every program and builds the pipelines.
   Calls record their passes once and resubmit them, like `apply`; they return
@@ -70,15 +67,16 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
 - **`hvp(v, out, accumulate=True)`**: `out (+)= JᵀWJ v`, the loss's
   Gauss–Newton matrix times v, with J (every residual's Jacobian in the
   primal) and W (each residual's loss weight, 1 for ½r²) at the primal of
-  the last forward pass: `residuals`, `loss`, `gradient` or `scaling`. If
-  the primal, a term's `x` or a basis has changed since (`step` included),
-  the call runs the forwards first. See §3.
+  the last forward pass: `residuals`, `loss` or `gradient`. If the primal,
+  a term's `x` or a basis has changed since, the call runs the forwards
+  first. See §3.
 - **`diagonal(out, accumulate=True)`**: `out (+)= diag(JᵀWJ)`, per
   coefficient Σ over samples and residuals of W (∂r/∂c_i)², at the same J as
   `hvp` (and with the same rule for running the forwards). This is the
-  diagonal Marquardt damping and a Jacobi preconditioner need. `scaling`
-  is a bound on the matrix's absolute row sums, not its diagonal.
-- **`scaling(out=None)`**: D, see §4. **`step(omega)`**: one Jacobi step, see §4.
+  diagonal Marquardt damping and a Jacobi preconditioner need.
+- `step` and `scaling` (a Jacobi-scaled gradient step and its row-sum
+  bound D) were removed (docs/CORE.md decision D): a solver steps with
+  `gradient`, `hvp` and `diagonal`.
 - **`gsvk.reference.fit_term`** is the float64 oracle of one term.
 
 Sorted positions (by cell, `gsvk.sort_plan`) matter as much as for
@@ -171,10 +169,9 @@ The tracer (`gsvk/_trace.py`) derives:
 - **the saved state:** every residual, then the jet entries that the
   backward reads. This is the minimal state: for linear programs, only the
   residuals;
-- **three tapes:**
+- **two tapes:**
   - forward: jet → saved state;
-  - backward: saved state → G = J_Rᵀ R per jet entry;
-  - scaling: see §4.
+  - backward: saved state → G = J_Rᵀ R per jet entry.
 
 Each tape is a hash-consed graph (common subexpressions merged, literals
 folded), register-allocated and encoded one word per instruction. `hvp`
@@ -191,18 +188,17 @@ program's graph, with a leaf for r:
   plain ones), after the saved jet entries;
 - the backward seeds the reverse sweep with ψ = ρ'(r) instead of r: the
   loss's own reverse sweep, on the saved r;
-- the hvp seeds it with W·y; the jacobian and scaling tapes seed it with
-  √W, so their J is √W·J. W is recomputed from the saved r.
+- the hvp seeds it with W·y; the jacobian tape seeds it with √W, so its
+  J is √W·J. W is recomputed from the saved r.
 
-With the default W = 1 the products by 1 fold, and the tangent, hvp,
-jacobian and scaling tapes are word for word a plain term's. A linear
+With the default W = 1 the products by 1 fold, and the tangent, hvp and
+jacobian tapes are word for word a plain term's. A linear
 program needs no forward before `hvp` or `diagonal` unless a W depends on r.
 
 Every adjoint tape also has a **per-tap phase**: instructions that run once
 per tap and turn G and the tap's weight in each tpb into the values
 scattered per channel. The tracer writes it (`_trace.tap_phase`):
 - the gradient and `hvp`: `Σ_e G[e]·w_op(e)` per channel;
-- `scaling`: the same with |w|;
 - `diagonal`: each jacobian group's `(Σ J_me·w_e)²`, into the group's
   channel.
 
@@ -239,8 +235,7 @@ Per call, every term's forward runs before any adjoint:
     merges those taps: the first carries their summed weight and the rest
     carry 0. Without merging, a 1D extent-3 cubic is off by 35%.
   - The gradient and `hvp` are linear in the weights, so they need no
-    merging. `scaling` takes |w| and does not merge either: D only has to
-    be an upper bound, and |w_a| + |w_b| ≥ |w_a + w_b|.
+    merging.
 
 **Programs as straight-line SPIR-V.** The fit kernels call stub
 functions where the program runs:
@@ -263,36 +258,7 @@ straight-line code only while the driver chose to unroll it, and on NVIDIA
 that stopped past ~150-200 instructions, or past ~50 with the full
 instruction set (TUNING §9.2).
 
-## 4. The step and the scaling D
-
-`step(omega)` is one Jacobi-scaled gradient step:
-`primal -= omega · g / D`. It runs every forward, then every adjoint
-scattering into a gradient buffer g, then `kernel_fit_update`. Gathering g
-first matters: scattering straight into the primal stalls once each
-atomic's increment falls below half an ulp of the coefficient, near 1e-6
-relative (TUNING §9).
-
-**D** bounds the absolute row sums of the loss's Gauss–Newton matrix. It is
-computed by the scaling tape and an adjoint pass with absolute weights:
-
-```
-D_i = Σ_s Σ_m ( Σ_e |J_me| |w_e(i)| ) · ( Σ_e |J_me| Σ_k |w_e(k)| )
-      J_me = ∂r_m/∂E_e at the sample,  w_e(i) = jet entry e's weight on coefficient i
-```
-
-Each factor bounds |∂r_m/∂c_i| and Σ_k |∂r_m/∂c_k| by the triangle
-inequality, and is exact when one jet entry reaches the coefficient. With a
-loss, residual m's product carries its weight W_m (J is √W_m·J in both
-factors), so D bounds JᵀWJ.
-
-- **Why this D:** by Gershgorin, the eigenvalues of D⁻¹JᵀJ are at most 1,
-  so omega in (0, 2) is stable for a linear program with any signs: data
-  terms, derivatives and coupled residuals alike. With a loss whose
-  ρ'' ≤ W (LOSS §3), omega ≤ 1 lowers the loss at every step.
-- **How it is computed:** the per-entry row sums `Σ_k |w_e(k)|` are exact
-  products of per-dim sums of |pieces|, computed on the GPU.
-- **Nonlinear programs:** D depends on the primal, so call `scaling()`
-  again as the fit moves.
+## 4. The loss
 
 **The loss** (`kernel_fit_loss`) is two passes. Up to 256 workgroups per
 term sum r² over their samples, then one workgroup sums the partials.
@@ -308,14 +274,6 @@ term sum r² over their samples, then one workgroup sums the partials.
 - **Reproducible:** the order of every addition follows from the sizes, with
   no atomics, so the same residuals give the same bits. An LM gain ratio or
   a stopping test then compares two losses with no reduction-order noise.
-
-Jacobi-scaled gradient descent reduces smooth error quickly and oscillatory
-error slowly. The rate is set by the conditioning of the Gauss–Newton
-matrix. For B-spline data fits that is mild; a second-derivative operator
-is conditioned about h⁻⁴. For a PDE on a fine grid, solve the Gauss–Newton
-system with `gradient()` and `hvp()` inside a Krylov method (with a
-preconditioner, such as multigrid), and keep `step` for data fits or as a
-smoother.
 
 ## 5. Limits of this version
 
@@ -399,7 +357,6 @@ are in TUNING §9.
 | `gsvk/ops.py` | the program language's functions (`ops.exp`, `ops.where`, ...) |
 | `gsvk/shaders/kernel_fit_fwd.comp.glsl` | forward |
 | `gsvk/shaders/kernel_fit_adj.comp.glsl` | adjoint, six builds as apply's |
-| `gsvk/shaders/kernel_fit_update.comp.glsl` | Jacobi step |
 | `gsvk/shaders/kernel_fit_loss.comp.glsl` | the loss reduction |
 | `gsvk/shaders/kernel_apply_scatter_head.glsl`, `kernel_apply_scatter.glsl`, `kernel_apply_classify.glsl` | the apply adjoint's scatter, shared (apply's SPIR-V is unchanged) |
-| `tests/test_fit.py` | tracer, oracle, step, validation, knob grid, ABI |
+| `tests/test_fit.py` | tracer, oracle, validation, knob grid, ABI |

@@ -113,14 +113,17 @@ _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
 # ---- fit (gsvk.fit): kernel_fit_common.glsl (programs spliced in by gsvk/_spirv.py) ------
 
 FIT_MAX_NDIM, FIT_MAX_OPS, FIT_MAX_VAR, FIT_MAX_JET, FIT_MAX_CH, FIT_MAX_ORDER0 = 8, 16, 4, 64, 16, 16
-FIT_MAX_TAPE, FIT_MAX_LIT = 512, 32
-# Fit DSL: x, primal (forward) / output (adjoint), saved state, coefs, table
-# (SSBO), apply meta (UBO), payload, constants (SSBO), fit meta (UBO), aux
-# (SSBO: the tangent forward's saved state, the hvp adjoint's J v).
-_FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO, _SSBO)
-# Fit meta UBO (binding 8): var_off[FIT_MAX_NDIM * FIT_MAX_VAR], total_coef_floats.
-FIT_META_INTS = FIT_MAX_NDIM * FIT_MAX_VAR + 1
+FIT_MAX_TAPE, FIT_MAX_LIT, FIT_MAX_K = 512, 32, 16
+# Fit DSL: x, primal (forward) / output (adjoint), out0 (forward) / in2
+# (adjoint), coefs, table (SSBO), apply meta (UBO), in0, the scalars (SSBO),
+# fit meta (UBO), in1, out1 (forward), in2 (forward) (SSBO). A binding a
+# module does not declare is bound to any buffer.
+_FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _SSBO)
+# Fit meta UBO (binding 8): var_off[FIT_MAX_NDIM * FIT_MAX_VAR],
+# total_coef_floats, kmap[FIT_MAX_K] (the scalars' elements of binding 7).
 FIT_META_TOTAL = FIT_MAX_NDIM * FIT_MAX_VAR
+FIT_META_KMAP = FIT_META_TOTAL + 1
+FIT_META_INTS = FIT_META_KMAP + FIT_MAX_K
 # Loss reduction (kernel_fit_loss): the fit layout's bindings 1 (out), 2
 # (saved) and 9 (partials); its own spec ids. LOSS_WG lanes a workgroup.
 FIT_LOSS_SPEC = (('loss_mode', 0), ('loss_n', 1), ('loss_nsave', 2), ('loss_m', 3),
@@ -128,10 +131,6 @@ FIT_LOSS_SPEC = (('loss_mode', 0), ('loss_n', 1), ('loss_nsave', 2), ('loss_m', 
 FIT_LOSS_SPEC_FIELDS = tuple(f for f, _ in FIT_LOSS_SPEC)
 FIT_LOSS_SPEC_IDS = tuple(i for _, i in FIT_LOSS_SPEC)
 FIT_LOSS_WG = 256
-# Jacobi step: c, g, D (SSBO), (n, omega) (UBO, std140).
-_FIT_UPDATE_BINDINGS = (_SSBO, _SSBO, _SSBO, _UBO)
-FIT_UPDATE_META_INTS = 4
-FIT_UPDATE_LOCAL_SIZE = 256
 
 # ---- map (gsvk.Map): kernel_map.comp.glsl (programs spliced in by gsvk/_spirv.py) ------
 
@@ -150,13 +149,14 @@ MAP_RED_GROUPS = 1024
 # Fit spec constants: the apply adjoint's tuple (the fit forward ignores
 # CLUSTER_ADD and SG_FULL), then the fit's own ids.
 _FIT_OWN_SPEC = (
-    ('fit_nops', 64), ('fit_jet', 65), ('fit_nsave', 66), ('fit_npay', 67),
-    ('fit_needx', 70), ('fit_order0', 71),
+    ('fit_nops', 64), ('fit_jet', 65), ('fit_nout0', 66), ('fit_nin0', 67),
+    ('fit_order0', 71),
     ('fit_nvar', 72),
     *((f'fit_opvar_{i}', 73 + i) for i in range(8)),
     *((f'fit_vdeg_{i}', 81 + i) for i in range(4)),
     *((f'fit_jetw_{i}', 85 + i) for i in range(16)),
-    ('fit_naux', 133), ('fit_ng', 134), ('fit_merge', 136),
+    ('fit_nin1', 133), ('fit_ng', 134), ('fit_merge', 136), ('fit_nout1', 137),
+    ('fit_nin2', 138), ('fit_nk', 139),
 )
 FIT_SPEC = ADJ_SPEC + _FIT_OWN_SPEC
 FIT_SPEC_FIELDS = tuple(f for f, _ in FIT_SPEC)

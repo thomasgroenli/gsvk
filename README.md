@@ -199,9 +199,7 @@ compiled into the kernels (docs/FIT.md):
 pde = gsvk.Term([[Bxx, B], [B, Byy]], lambda E, p, k: [E[0][0] + E[1][0] - p[0]],
                 x_col, payload=f)
 fit = gsvk.Fit(primal, [gsvk.Term([[B, B]], lambda E, p, k: [E[0][0] - p[0]], x_data, y), pde])
-for _ in range(500):
-    fit.step(omega=1.5)                                # Jacobi-scaled gradient step
-fit.gradient(g)                                        # or the gradient, for your optimiser
+fit.gradient(g)                                        # the gradient, for your optimiser
 fit.hvp(v, Hv)                                         # and J^T J v, for Gauss-Newton CG
 fit.diagonal(d)                                        # and diag(J^T J): damping, preconditioning
 ```

@@ -19,14 +19,19 @@
  * gsvk/_spirv.py replaces at pipeline creation with the tapes as
  * straight-line code.
  *
+ * Per-sample tensors: up to three inputs (in0, in1, in2: rows of
+ * FIT_NIN0 / 1 / 2 floats) and, for the forward, two outputs (out0, out1:
+ * rows of FIT_NOUT0 / 1). The programs' scalars K[j] are kc[kmap[j]], the
+ * call's scalar tensor through the slot map in the fit meta (as gsvk.Map),
+ * so one pipeline serves every slot assignment.
+ *
  * The Gauss-Newton product J^T J v runs the same two kernels with other
  * tapes: the forward walks v and its tangent tape writes y = J_R v from v's
- * jet and the saved state (read from the aux binding); the adjoint's hvp
- * tape reads y from the aux binding in place of the residuals. The
- * Gauss-Newton diagonal runs the adjoint with the jacobian tape, which
- * stores each sample's nonzero dr_m/dE_e grouped by (residual, channel); its
- * per-tap phase adds each group's (sum J w_e)^2, that residual's
- * (dr_m/dc_i)^2. The scaling's per-tap phase scatters with |w|.
+ * jet and the saved state (an input); the adjoint's hvp tape reads y (an
+ * input) in place of the residuals. The Gauss-Newton diagonal runs the
+ * adjoint with the jacobian tape, which stores each sample's nonzero
+ * dr_m/dE_e grouped by (residual, channel); its per-tap phase adds each
+ * group's (sum J w_e)^2, that residual's (dr_m/dc_i)^2.
  *
  * Everything structural is a spec constant (the tables: per dim, which
  * variant each tpb uses; each variant's degp1; the jet's operators and
@@ -49,12 +54,11 @@ const int FIT_MAX_NDIM = 8;
 const int FIT_MAX_OPS  = 16;
 const int FIT_MAX_VAR  = 4;
 const int FIT_MAX_JET  = 64;
+const int FIT_MAX_K    = 16;   /* scalars a program reads */
 
 layout(constant_id = 64) const int FIT_NOPS     = 1;
 layout(constant_id = 65) const int FIT_JET      = 1;
-layout(constant_id = 66) const int FIT_NSAVE    = 1;   /* saved row width */
-layout(constant_id = 67) const int FIT_NPAY     = 1;   /* payload row width (>= 1) */
-layout(constant_id = 70) const int FIT_NEEDX    = 0;   /* adjoint: the program reads X (LDX) */
+layout(constant_id = 67) const int FIT_NIN0     = 1;   /* in0's row width (>= 1) */
 layout(constant_id = 71) const int FIT_ORDER0   = 1;   /* order of shader dim 0 */
 /* nvar(d) - 1 in 2 bits per dim. */
 layout(constant_id = 72) const int FIT_NVAR     = 0;
@@ -89,9 +93,10 @@ layout(constant_id = 97)  const int FIT_JETW_12 = 0;
 layout(constant_id = 98)  const int FIT_JETW_13 = 0;
 layout(constant_id = 99)  const int FIT_JETW_14 = 0;
 layout(constant_id = 100) const int FIT_JETW_15 = 0;
-/* aux row width: the saved state's (tangent forward) or the residual count
- * (hvp adjoint); 1 when the tape reads no aux. */
-layout(constant_id = 133) const int FIT_NAUX = 1;
+/* in1's and in2's row widths (>= 1); the scalars the program reads. */
+layout(constant_id = 133) const int FIT_NIN1 = 1;
+layout(constant_id = 138) const int FIT_NIN2 = 1;
+layout(constant_id = 139) const int FIT_NK   = 0;
 /* The adjoint's per-sample G width: FIT_JET, or the jacobian's nonzeros. */
 layout(constant_id = 134) const int FIT_NG = 1;
 /* Per shader dim, bit d: two taps of one sample can address the same
@@ -103,17 +108,24 @@ layout(constant_id = 136) const int FIT_MERGE = 0;
 /* Primal channels: one register chunk (MAX_REGISTER_CH, >= 1 from the host). */
 const int NCH = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;
 
-layout(set = 0, binding = 6, std430) readonly buffer PayBuffer   { float pay[]; };
+layout(set = 0, binding = 6, std430) readonly buffer In0Buffer   { float in0[]; };
 layout(set = 0, binding = 7, std430) readonly buffer ConstBuffer { float kc[]; };
 /* var_off: coefficient offset (floats, into the coefs binding) of variant v
  * of shader dim d, entry d * FIT_MAX_VAR + v. total_coef_floats: every
- * variant's coefficients, the range fit_stage_coefs stages. */
+ * variant's coefficients, the range fit_stage_coefs stages. kmap: kc's
+ * element of each scalar the program reads. */
 layout(set = 0, binding = 8, std430) uniform FitMeta {
     int var_off[FIT_MAX_NDIM * FIT_MAX_VAR];
     int total_coef_floats;
+    int kmap[FIT_MAX_K];
 } fmeta;
-/* The programs' second input (LDA), FIT_NAUX floats a sample. */
-layout(set = 0, binding = 9, std430) readonly buffer AuxBuffer { float aux[]; };
+layout(set = 0, binding = 9, std430) readonly buffer In1Buffer { float in1[]; };
+
+/* The program's scalars, loaded once per invocation. */
+void fit_load_k(out float K[FIT_MAX_K]) {
+    [[unroll]] for (int j = 0; j < FIT_MAX_K; j++)
+        K[j] = (j < FIT_NK) ? kc[fmeta.kmap[j]] : 0.0;
+}
 
 /* stage_coefs for every variant (the apply meta describes variant 0 only). */
 void fit_stage_coefs(uint tid) {

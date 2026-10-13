@@ -7,10 +7,8 @@
  *
  * The program's per-tap phase (fit_prog_tap) turns G and the tap's
  * weights into its scatter values: sum_e G[e] w_op(e) per channel for the
- * gradient and hvp, the same with |w| for the scaling, the jacobian groups'
- * (sum J_me w_e)^2 for the diagonal. The kernel knows none of them.
- * FIT_NEEDX: the per-sample phase reads X[e] (the jet entry's absolute row
- * sum, prod_d sum_idx |f_{d,v}(idx)|), as the scaling tape does.
+ * gradient and hvp, the jacobian groups' (sum J_me w_e)^2 for the
+ * diagonal. The kernel knows none of them.
  *
  * Builds as the apply adjoint's: -DUSE_ATOMIC_FLOAT (_af), -DNO_SUBGROUP
  * (_nosg), -DSG_GROUP (_grp). */
@@ -33,21 +31,20 @@
 #include "kernel_apply_common.glsl"
 #include "kernel_fit_common.glsl"
 #include "kernel_apply_scatter_head.glsl"
-layout(set = 0, binding = 2, std430) readonly buffer SavedBuffer { float saved[]; };
+layout(set = 0, binding = 2, std430) readonly buffer In2Buffer { float in2[]; };
 
-/* The program's per-sample adjoint tape (backward, scaling, hvp or
- * jacobian) and its per-tap phase. gsvk/_spirv.py replaces both bodies at
- * pipeline creation with straight-line code: fit_prog_adj turns the saved
- * state (row), payload (prow), aux (arow), constants and X into G;
- * fit_prog_tap turns G and the tap's weight per op (W) into the tap's
- * scatter values per channel (D, added to). These bodies only fix the
+/* The program's per-sample tape and its per-tap phase. gsvk/_spirv.py
+ * replaces both bodies at pipeline creation with straight-line code:
+ * fit_prog_adj turns the sample's input rows (i0, i1, i2) and the scalars K
+ * into G; fit_prog_tap turns G, the tap's weight per op (W) and K into the
+ * tap's scatter values per channel (D, added to). These bodies only fix the
  * interfaces. */
-void fit_prog_adj(float X[FIT_JET], uint row, uint prow, uint arow, inout float G[FIT_NG]) {
-    G[0] = X[0] + saved[row] + pay[prow] + kc[0] + aux[arow];
+void fit_prog_adj(float K[FIT_MAX_K], uint i0, uint i1, uint i2, inout float G[FIT_NG]) {
+    G[0] = in0[i0] + in1[i1] + in2[i2] + K[0];
 }
 
-void fit_prog_tap(float G[FIT_NG], float W[FIT_NOPS], inout float D[DV_N]) {
-    D[0] += G[0] * W[0];
+void fit_prog_tap(float G[FIT_NG], float W[FIT_NOPS], float K[FIT_MAX_K], inout float D[DV_N]) {
+    D[0] += G[0] * W[0] + K[0];
 }
 #include "kernel_apply_scatter.glsl"
 
@@ -55,6 +52,8 @@ void main() {
     const uint chunk_size  = LANES_WG * uint(TILE_K);
     const uint grid_stride = gl_NumWorkGroups.x * chunk_size;
     const uint tid         = gl_LocalInvocationID.x;
+    float K[FIT_MAX_K];
+    fit_load_k(K);
 #ifdef SG_GROUP
     bool sg_full = CLUSTER_ADD != 0
                 && subgroupBallotBitCount(subgroupBallot(true)) == gl_SubgroupSize;
@@ -87,35 +86,13 @@ void main() {
 
 #include "kernel_apply_classify.glsl"
 
-    /* Per-sample cotangents from the backward (or scaling, or hvp) tape; the
-     * jacobian tape's nonzero J_me in the diagonal. */
+    /* Per-sample G from the program's tape; zero for a masked sample. */
     float G[TILE_K][FIT_NG];
     [[unroll]] for (int k = 0; k < TILE_K; k++) {
         [[unroll]] for (int e = 0; e < FIT_NG; e++) G[k][e] = 0.0;
         if (!valid[k]) continue;
-        float X[FIT_JET];
-        if (FIT_NEEDX != 0) {
-            /* X[e] = prod_d sum_idx |f_{d, opvar(op(e), d)}(idx)|: the absolute
-             * row sum of jet entry e's weights, exact for a tensor product. */
-            float S[NACT][FIT_MAX_VAR];
-            [[unroll]] for (int d = 0; d < NACT; d++)
-                [[unroll]] for (int v = 0; v < FIT_MAX_VAR; v++) {
-                    S[d][v] = 0.0;
-                    if (v < fit_nvar(d))
-                        for (int i = 0; i < meta.dim[d].order; i++)
-                            S[d][v] += abs(fit_w(d, v, i, ix_frac[k][d], crow[k][d]));
-                }
-            [[unroll]] for (int e = 0; e < FIT_JET; e++) {
-                X[e] = 1.0;
-                [[unroll]] for (int d = 0; d < NACT; d++) X[e] *= S[d][fit_opvar(fit_jop(e), d)];
-            }
-        } else {
-            [[unroll]] for (int e = 0; e < FIT_JET; e++) X[e] = 0.0;
-        }
-        uint row  = sn_k[k] * uint(FIT_NSAVE);
-        uint prow = sn_k[k] * uint(FIT_NPAY);
-        uint arow = sn_k[k] * uint(FIT_NAUX);
-        fit_prog_adj(X, row, prow, arow, G[k]);
+        fit_prog_adj(K, sn_k[k] * uint(FIT_NIN0), sn_k[k] * uint(FIT_NIN1),
+                     sn_k[k] * uint(FIT_NIN2), G[k]);
     }
 
     /* Combo loop, as the forward's; every lane steps the same combos, so the
@@ -146,7 +123,7 @@ void main() {
                 float wop[FIT_NOPS];
                 [[unroll]] for (int j = 0; j < FIT_NOPS; j++)
                     wop[j] = w0c[k][fit_opvar(j, 0)][i0] * ((NACT > 1) ? wp[j][min(1, NACT - 1)][k] : 1.0);
-                fit_prog_tap(G[k], wop, dvw[k]);
+                fit_prog_tap(G[k], wop, K, dvw[k]);
             }
             /* No `continue` for invalid lanes: the scatter may run subgroup ops
              * and masks them itself (their G is zero). */
