@@ -16,6 +16,7 @@ import collections
 import math
 import threading
 import time
+import weakref
 
 import numpy as np
 
@@ -363,14 +364,25 @@ def _pairs(a: Space, b: Space, what: str):
 # ---- Kron: the tensor product on the GPU ----------------------------------
 
 _lock = threading.Lock()
+# Per device (weak on it): AxisMatrix -> Basis1D, weak on the matrix; the
+# identity pieces and dense position grids by shape, weak on the tensor.
+_uploads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _caches(dev: Device) -> tuple:
+    c = _uploads.get(dev)
+    if c is None:
+        c = _uploads[dev] = (weakref.WeakKeyDictionary(), weakref.WeakValueDictionary())
+    return c
 
 
 def _ident(dev: Device) -> Basis1D:
     """The order-1 identity basis: address I (stride 1, table [[0]])."""
     with _lock:
-        b = dev._grid_tensors.get(('ident',))
-        if b is None or not b._finalizer.alive:
-            b = dev._grid_tensors[('ident',)] = dev.tensor(np.ones((1, 1, 1), np.float32))
+        _, grids = _caches(dev)
+        b = grids.get(('ident',))
+        if b is None or not b.alive:
+            b = grids[('ident',)] = dev.tensor(np.ones((1, 1, 1), np.float32))
             b.read_only = True
     return Basis1D(b, 1, identity_table(dev, 1))
 
@@ -379,24 +391,26 @@ def _axis_basis(dev: Device, M: AxisMatrix) -> Basis1D:
     """M as a basis: row j's weights as constant pieces, its columns as the
     table (absolute, stride 0)."""
     with _lock:
-        e = dev._axis_uploads.get(M)
-        if e is None or not (e.coefficients._finalizer.alive and e.table._finalizer.alive):
+        mats, _ = _caches(dev)
+        e = mats.get(M)
+        if e is None or not (e.coefficients.alive and e.table.alive):
             pieces = dev.tensor(M.vals.astype(np.float32)[:, :, None])
             table = dev.tensor(M.cols.astype(np.int32))
             pieces.read_only = table.read_only = True
-            e = dev._axis_uploads[M] = Basis1D(pieces, 0, table)
+            e = mats[M] = Basis1D(pieces, 0, table)
     return e
 
 
 def _grid(dev: Device, shape: tuple) -> Tensor:
     """Every point of a grid as encoded positions: interval = index, frac 0."""
     with _lock:
-        t = dev._grid_tensors.get(shape)
-        if t is None or not t._finalizer.alive:
+        _, grids = _caches(dev)
+        t = grids.get(shape)
+        if t is None or not t.alive:
             idx = np.indices(shape).reshape(len(shape), -1).T
             e = np.zeros(idx.shape, ENCODED)
             e['interval'] = idx
-            t = dev._grid_tensors[shape] = dev.tensor(e)
+            t = grids[shape] = dev.tensor(e)
             t.read_only = True
     return t
 
@@ -530,10 +544,10 @@ class Kron:
                              f'{getattr(dst, "dtype", None)} {getattr(dst, "shape", None)}')
         if dst.device is not src.device:
             raise DeviceMismatchError('Kron: src and dst are on different devices')
-        if dst._ver is src._ver:
+        if dst.aliases(src):
             raise InvalidError('Kron: dst is src (or a view of it); the passes would overwrite '
                                'what they read')
-        if not plan.measured and getattr(src.device._tls, 'capture', None) is None:
+        if not plan.measured and not src.device.capturing:
             plan.choose_order(src)
         plan.run(src, dst, accumulate, plan.order)
 

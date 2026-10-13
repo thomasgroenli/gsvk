@@ -15,6 +15,7 @@ import hashlib
 import math
 import operator
 import threading
+import weakref
 
 import numpy as np
 
@@ -456,30 +457,45 @@ class Space:
 _lock = threading.Lock()
 
 
+# Per device (weak on it): Space1D -> (Axis, Basis1D), weak on the Space1D;
+# and the read-only tensors those share by content, weak on the tensor. The
+# spline layer's own: the core knows nothing of spaces (docs/CORE.md §2).
+_uploads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _caches(dev: Device) -> tuple:
+    c = _uploads.get(dev)
+    if c is None:
+        c = _uploads[dev] = (weakref.WeakKeyDictionary(), weakref.WeakValueDictionary())
+    return c
+
+
 def _alive(*tensors) -> bool:
-    return all(t._finalizer.alive for t in tensors)
+    return all(t.alive for t in tensors)
 
 
 def _on(dev: Device, s: Space1D) -> tuple[Axis, Basis1D]:
-    e = dev._space_uploads.get(s)
+    spaces, _ = _caches(dev)
+    e = spaces.get(s)
     if e is not None and _alive(e[0].kv, e[1].coefficients, e[1].table):
         return e
     axis = Axis(_shared(dev, 'kv', np.asarray(s.kv.base, np.float32)))
     coefs = _shared(dev, 'pieces', s.pieces.astype(np.float32))
     table = (identity_table(dev, s.order) if s.identity
              else _shared(dev, 'table', s.table))
-    e = dev._space_uploads[s] = (axis, Basis1D(coefs, s.stride, table))
+    e = spaces[s] = (axis, Basis1D(coefs, s.stride, table))
     return e
 
 
 def _shared(dev: Device, kind: str, a: np.ndarray):
     """One read-only tensor per content: kept while some space's upload
     holds it (the cache is weak on the tensor)."""
+    _, tensors = _caches(dev)
     a = np.ascontiguousarray(a)
     key = (kind, a.dtype.str, a.shape, hashlib.blake2b(a.tobytes(), digest_size=32).digest())
-    t = dev._space_tensors.get(key)
-    if t is None or not t._finalizer.alive:
+    t = tensors.get(key)
+    if t is None or not t.alive:
         t = dev.tensor(a)
         t.read_only = True
-        dev._space_tensors[key] = t
+        tensors[key] = t
     return t

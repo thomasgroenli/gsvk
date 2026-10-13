@@ -59,6 +59,11 @@ class KnotVector:
                                '(all-equal knots, or only ±∞ knots)')
         self.base = base
 
+    def __array__(self, dtype=None, copy=None):
+        """The knots as an array (float64 unless ``dtype``): what
+        :func:`gsvk.upload_axis` uploads."""
+        return np.asarray(self.base, np.float64 if dtype is None else dtype)
+
     @property
     def n_knots(self) -> int:
         return len(self.base)

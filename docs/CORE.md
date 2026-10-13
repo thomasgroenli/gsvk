@@ -98,8 +98,13 @@ The layer's boundary is enforced, not assumed.
   already does, with one exception: the upload caches below.
 - **Caches:** the space-upload caches on `Device` (`_space_uploads`,
   `_space_tensors`, `_axis_uploads`, `_grid_tensors`) move into the spline
-  layer, keyed by device. The transfers' private helper
-  `_reference_builders.unreached` becomes a spline-layer function.
+  layer, keyed by device (done: `space.py`, `transfers.py`). The layer read
+  three core internals, now public: `Tensor.alive`, `Tensor.aliases` and
+  `Device.capturing`. `upload_axis` takes any array-like (a `KnotVector`
+  converts through `__array__`), so the core imports nothing of the layer.
+- **The test:** `tests/test_layers.py` checks the imports both ways and
+  that the layer reads no private core attribute. `__init__` and
+  `reference` gather both layers' names and sit on neither side.
 - **Core tests use raw pieces,** as test_apply does now, so no kernel test
   depends on a builder.
 

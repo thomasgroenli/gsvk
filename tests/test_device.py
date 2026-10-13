@@ -309,6 +309,25 @@ class Views(unittest.TestCase):
         np.testing.assert_array_equal(dst.numpy(), 4.0)
 
 
+class PublicState(unittest.TestCase):
+    """Tensor.alive, Tensor.aliases and Device.capturing: what a layer on
+    the core reads instead of the core's internals."""
+
+    def test_alive_aliases_capturing(self):
+        dev = device_under_test()
+        a, b = dev.zeros((4, 3)), dev.zeros((12,))
+        v = a.view((12,))
+        self.assertTrue(a.alive and v.alive)
+        self.assertTrue(a.aliases(v) and v.aliases(a) and a.aliases(a))
+        self.assertFalse(a.aliases(b) or a.aliases(None))
+        self.assertFalse(dev.capturing)
+        with dev.capture():
+            self.assertTrue(dev.capturing)
+        self.assertFalse(dev.capturing)
+        v.free()
+        self.assertFalse(a.alive or v.alive)
+
+
 class FailurePaths(unittest.TestCase):
     def setUp(self):
         self.dev = device_under_test()

@@ -465,14 +465,6 @@ class Device:
         self.free_epoch = 0
         self.kernel = None  # set lazily by gsvk.kernel
         self._identity_tables: dict[int, 'Tensor'] = {}   # order -> shared LOOKBACK table
-        # gsvk.Space.on: Space1D -> (Axis, Basis1D), weak on the Space1D; and the
-        # read-only tensors those share by content, weak on the tensor.
-        self._space_uploads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        self._space_tensors: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
-        # gsvk.Kron: AxisMatrix -> Basis1D, weak on the matrix; dense position
-        # grids by shape, weak on the tensor.
-        self._axis_uploads: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        self._grid_tensors: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
         # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
         # every tensor its own allocation, as before). Ranges return to it
         # when the graveyard reaps a tensor.
@@ -811,6 +803,12 @@ class Device:
         g = self._graveyard
         if g and g[0][0] <= value:
             self._reap(value)
+
+    @property
+    def capturing(self) -> bool:
+        """Whether the calling thread is recording a capture on this device
+        (inside a ``with dev.capture()`` block)."""
+        return getattr(self._tls, 'capture', None) is not None
 
     def capture(self) -> 'Capture':
         """Record the gsvk calls this thread makes in a ``with`` block into
@@ -1219,10 +1217,6 @@ class Device:
                 self.kernel.release()
                 self.kernel = None
             self._identity_tables.clear()
-            self._space_uploads.clear()
-            self._space_tensors.clear()
-            self._axis_uploads.clear()
-            self._grid_tensors.clear()
             for t in list(self._tensors):
                 t.free()
             with self._gy_lock:  # including allocations a finalizer is retiring elsewhere
@@ -1300,6 +1294,16 @@ class Tensor:
     @property
     def ndim(self) -> int:
         return len(self.shape)
+
+    @property
+    def alive(self) -> bool:
+        """False once the tensor (or the allocation it views) is freed."""
+        return self._finalizer.alive
+
+    def aliases(self, other: 'Tensor') -> bool:
+        """Whether ``other`` is this allocation: the tensor itself or a view
+        of the same memory."""
+        return isinstance(other, Tensor) and other._ver is self._ver
 
     @property
     def version(self) -> int:

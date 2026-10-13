@@ -244,7 +244,8 @@ Transforms return new spaces:
 `space.on(dev)` returns `(axes, tpb)`, the existing `gsvk.Axis` and
 `gsvk.Basis1D` lists. Axes come from each `kv` through `upload_axis`, which
 casts the knots to float32. Results are interned per device, keyed weakly on
-each `Space1D` object. That gives three things:
+each `Space1D` object, in the spline layer's own caches (the core knows
+nothing of spaces; docs/CORE.md §2). That gives three things:
 - **Stable tensors.** Repeated use passes the same tensors to `apply`, so the
   recording caches, which key on tensor uid, stay warm.
 - **Shared uploads.** Dims with byte-identical pieces, tables or knots share
