@@ -26,7 +26,10 @@ value over the elements to that scalar, as float32, in the same pass:
 
 The sum is double-float (about float64's accuracy over the float32 values)
 and the order of its additions is fixed by the element count alone, so the
-same values give the same bits on every run and device. max and min
+same values give the same bits on every run and device. It is written as
+float32, or with ``sum=('hi', 'lo')`` naming two scalars, as the
+double-float pair itself: hi the float32 sum, lo the rest (the sum is
+hi + lo to about float64's accuracy). max and min
 propagate NaN; over no elements they give -inf and +inf, the sum 0. The
 program reads the scalar's old value if it reads it at all.
 
@@ -57,6 +60,7 @@ __all__ = ['Map']
 
 _F32 = np.dtype(np.float32)
 _RED = {'sum': 1, 'max': 2, 'min': 3}
+_RED_PAIR = 4                       # sum written as the (hi, lo) pair
 _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 _uids = itertools.count(1)
 
@@ -87,7 +91,8 @@ class Map:
     fn          : ``fn(x_0, ..., x_{n-1}, k)`` -> the outputs at an element,
                   or ``(outputs, value)`` with a reduction
     k           : the names of the scalars the program may read as k.name
-    sum/max/min : the scalar a reduction of value writes (at most one)
+    sum/max/min : the scalar a reduction of value writes (at most one);
+                  sum may name two, (hi, lo), for the double-float pair
     """
 
     def __init__(self, fn, k=(), sum=None, max=None, min=None):
@@ -106,9 +111,20 @@ class Map:
         if len(reds) > 1:
             raise InvalidError('Map: one reduction at most (sum=, max= or min=)')
         self.reduce = reds[0] if reds else None
-        if self.reduce is not None and self.reduce[1] not in names:
-            raise InvalidError(f'Map: {self.reduce[0]}={self.reduce[1]!r} is not among the '
-                               f'scalars k={list(names)}')
+        # The scalars the reduction writes: one, or for sum= a (hi, lo) pair.
+        self._targets = ()
+        if self.reduce is not None:
+            kind, tg = self.reduce
+            pair = kind == 'sum' and isinstance(tg, (tuple, list))
+            targets = tuple(tg) if pair else (tg,)
+            if pair and (len(targets) != 2 or targets[0] == targets[1]):
+                raise InvalidError(f'Map: sum={tg!r}: a scalar name, or two distinct ones '
+                                   '(hi, lo)')
+            for nm in targets:
+                if nm not in names:
+                    raise InvalidError(f'Map: {kind}={tg!r}: {nm!r} is not among the '
+                                       f'scalars k={list(names)}')
+            self._targets = targets
         try:
             params = list(inspect.signature(fn).parameters.values())
         except (TypeError, ValueError):
@@ -149,7 +165,8 @@ class Map:
             raise InvalidError('map program: no outputs')
         self.tape = Tape(g, outs, 'map')
         self.n_in, self.n_out, self.names = n_in, len(outputs), names
-        self._red = _RED[self.reduce[0]] if self.reduce is not None else 0
+        self._red = 0 if self.reduce is None else \
+            _RED_PAIR if len(self._targets) == 2 else _RED[self.reduce[0]]
         self._uid = next(_uids)
 
     def __repr__(self):
@@ -214,7 +231,9 @@ class Map:
                     raise InvalidError('Map: the program reads no scalars (k=() at '
                                        'construction); pass no k or at')
                 kmap = ()
-            red_slot = kmap[self.names.index(self.reduce[1])] if self._red else 0
+            red_slots = [kmap[self.names.index(nm)] for nm in self._targets]
+            red_slot = red_slots[0] if red_slots else 0
+            red_lo = red_slots[1] if len(red_slots) == 2 else 0
             if n == 0 and not self._red:
                 return
             if 4 * n > dev.max_ssbo_bytes:
@@ -246,7 +265,7 @@ class Map:
                 groups = (min(groups, MAP_RED_GROUPS) if self._red
                           else min(groups, knobs.max_workgroups(kern.max_group_x)))
                 meta = np.zeros(MAP_META_INTS, np.int32)
-                meta[:3] = n, len(kmap), red_slot
+                meta[:4] = n, len(kmap), red_slot, red_lo
                 meta[4:4 + len(kmap)] = kmap
                 slot_.write_meta(meta)
                 items = slot_.dbi_items

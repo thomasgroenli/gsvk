@@ -39,6 +39,11 @@ step([r, z], [r, ap, d], k=S, at={'rz': 0, 'pap': 3, 'mu': 5, 'rzn': 1})
   - With `sum=`, `max=` or `min=` naming one of those scalars, `fn` returns
     `(outputs, value)`. The call writes the reduction of `value` over every
     element to that scalar. The outputs list may be empty.
+  - `sum=('hi', 'lo')` names two scalars and writes the sum's double-float
+    pair: `hi` the float32 sum (what `sum='hi'` writes), `lo` the rest, so
+    `hi + lo` in float64 is the sum to about float64's accuracy over the
+    float32 values. A loss compared across steps needs it: the decrease
+    near convergence is below float32's resolution of the loss.
 - **`m(outs, ins, k=None, at=None)`** runs the program.
   - `outs` and `ins` are lists of tensors.
   - `k` is a float32 tensor of any shape. `at` maps every scalar name to an
@@ -69,7 +74,7 @@ serves every value and every slot assignment.
   element has been read.
 - **The sum is double-float.** It adds (hi, lo) float pairs with TwoSum,
   for about float64's accuracy over the float32 values, and writes hi + lo
-  rounded to float32. One large value next to many small ones, or ±1e8 pairs
+  rounded to float32, or with `sum=('hi', 'lo')` the pair. One large value next to many small ones, or ±1e8 pairs
   around small values, keeps the small ones.
 - **Reductions are deterministic.** The order of every addition is fixed by
   the element count alone: each lane folds its elements in order, each

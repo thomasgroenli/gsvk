@@ -214,6 +214,36 @@ class MapKernel(unittest.TestCase):
         exact = float(np.sum(v.astype(np.float64)))
         self.assertLessEqual(abs(S.numpy()[1] - exact), 2 * np.spacing(np.float32(abs(exact))))
 
+    def test_sum_pair(self):
+        """sum=('hi', 'lo') writes the double-float pair: hi is what sum='hi'
+        writes, and hi + lo is the float32 values' sum to about float64's
+        accuracy, cancellation included."""
+        rng = np.random.default_rng(8)
+        S = self.S()
+        one = gsvk.Map(lambda a, k: ([], a), k='s', sum='s')
+        pair = gsvk.Map(lambda a, k: ([], a), k=('hi', 'lo'), sum=('hi', 'lo'))
+        n = 300_001
+        v = (rng.standard_normal(n) * 1e-3).astype(np.float32)
+        big = np.where(np.arange(n) % 2 == 0, 1e8, -1e8).astype(np.float32)
+        big[-1] = 1.0
+        x = np.empty(2 * n, np.float32)
+        x[0::2], x[1::2] = big, v
+        for vals in (x, rng.standard_normal(4097).astype(np.float32), np.zeros(0, np.float32)):
+            t = self.dev.tensor(vals)
+            one([], [t], k=S, at={'s': 0})
+            pair([], [t], k=S, at={'hi': 3, 'lo': 6})
+            got = S.numpy()
+            exact = float(np.sum(np.sort(vals.astype(np.float64))))
+            self.assertEqual(got[3].tobytes(), got[0].tobytes())
+            self.assertLessEqual(abs(float(got[3]) + float(got[6]) - exact),
+                                 1e-15 * max(1.0, float(np.abs(vals).sum())))
+        with self.assertRaises(InvalidError):
+            gsvk.Map(lambda a, k: ([], a), k=('hi',), sum=('hi', 'lo'))
+        with self.assertRaises(InvalidError):
+            gsvk.Map(lambda a, k: ([], a), k=('hi',), sum=('hi', 'hi'))
+        with self.assertRaises(InvalidError):
+            gsvk.Map(lambda a, k: ([], a), k=('hi', 'lo'), max=('hi', 'lo'))
+
     def test_max_min(self):
         """NaN propagates; inf counts; no elements give -inf / +inf; a
         reduction shares its pass with outputs."""

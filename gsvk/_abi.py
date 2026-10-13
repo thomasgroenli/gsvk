@@ -137,11 +137,11 @@ FIT_UPDATE_LOCAL_SIZE = 256
 
 MAP_MAX_T, MAP_MAX_K = 16, 16      # distinct tensors a call binds; scalars a program reads
 # Map DSL: the call's tensors (SSBO 0..15), the scalar tensor S (16), the
-# reduction's partials and counter (17), meta (UBO 18: n, nk, red_slot, pad,
+# reduction's partials and counter (17), meta (UBO 18: n, nk, red_slot, red_lo,
 # kmap[MAP_MAX_K]).
 _MAP_BINDINGS = (_SSBO,) * MAP_MAX_T + (_SSBO, _SSBO, _UBO)
 MAP_META_INTS = 4 + MAP_MAX_K
-MAP_SPEC_IDS = (0,)                # MAP_RED: 0 none, 1 sum, 2 max, 3 min
+MAP_SPEC_IDS = (0,)                # MAP_RED: 0 none, 1 sum, 2 max, 3 min, 4 sum as (hi, lo)
 MAP_WG = 256                       # kernel_map's local_size_x
 # The reduction's grid cap, the same on every device: with the elements per
 # lane it fixes the order of the sum's additions (kernel_map.comp.glsl).

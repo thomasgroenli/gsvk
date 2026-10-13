@@ -16,6 +16,8 @@
  *     float64's accuracy over the float32 values, without a float64
  *     capability (`precise` keeps the compiler from contracting or
  *     reassociating the steps). Written as hi + lo rounded to float32.
+ *   4 the same sum, written as the pair: hi to S[red_slot] (it is hi + lo
+ *     rounded to float32), lo to S[red_lo].
  *   2 max, 3 min: NaN propagates (any NaN element gives NaN, as
  *     gsvk.ops.max / min); +-inf for no elements.
  * The order of every addition is fixed by n and the grid alone (the host
@@ -39,7 +41,8 @@
  * at load where the device lacks shaderSignedZeroInfNanPreserveFloat32. */
 spirv_execution_mode(capabilities = [4466], 4461, 32);
 
-layout(constant_id = 0) const int MAP_RED = 0;     /* 0 none, 1 sum, 2 max, 3 min */
+layout(constant_id = 0) const int MAP_RED = 0;     /* 0 none, 1 sum, 2 max, 3 min, 4 sum pair */
+const bool MAP_SUM = MAP_RED == 1 || MAP_RED == 4;
 
 const uint MAP_WG = 256u;
 const int MAP_MAX_K = 16;
@@ -71,7 +74,7 @@ layout(set = 0, binding = 18, std430) uniform MapMeta {
     uint n;                     /* elements */
     uint nk;                    /* scalars the program reads */
     uint red_slot;              /* S's element the reduction writes */
-    uint pad;
+    uint red_lo;                /* MAP_RED 4: S's element of the sum's low part */
     uint kmap[MAP_MAX_K];       /* S's element of each scalar */
 } meta;
 
@@ -104,7 +107,7 @@ vec2 red_identity() {
 }
 
 vec2 red_combine(vec2 a, vec2 b) {
-    if (MAP_RED == 1) return df_add(a, b);
+    if (MAP_SUM) return df_add(a, b);
     if (isnan(a.x) || isnan(b.x)) return vec2(a.x + b.x, 0.0);
     return vec2(MAP_RED == 2 ? max(a.x, b.x) : min(a.x, b.x), 0.0);
 }
@@ -151,6 +154,7 @@ void main() {
     t = wg_fold(acc, tid);
     if (tid == 0u) {
         S[meta.red_slot] = MAP_RED == 1 ? t.x + t.y : t.x;
+        if (MAP_RED == 4) S[meta.red_lo] = t.y;
         part_count = 0u;
     }
 }
