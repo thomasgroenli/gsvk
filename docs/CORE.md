@@ -1,6 +1,6 @@
 # gsvk core — design
 
-**Status: design; decisions open (§9).**
+**Status: design. Decisions 1–9 ruled (2026-10-13); A–G open (§9).**
 
 The owner's rule (2026-10-12): gsvk's kernels are **programmable gather and
 scatter through tpbs**. Everything else belongs at a higher level. The aim
@@ -15,10 +15,11 @@ gsvk is one package in **two layers**:
 - **the spline layer:** host-side basis construction on the core's public
   API, with no kernels and no knobs.
 
-What leaves gsvk is solver machinery: `Fit`, `Term`, the losses, automatic
-differentiation, and the multilevel transfers. Two kernels serve only the
-solver and go too. This document draws the lines, defines the core's API,
-and plans the move.
+What leaves gsvk is the least-squares layer: `Fit`, `Term`, the losses
+and the Gauss–Newton passes. Two kernels serve only that layer and go too.
+The program language keeps its differentiation (decision 2), and the
+spline layer keeps the transfers between spaces (decision 9). This document
+draws the lines, defines the core's API, and plans the move.
 
 ## 1. What gsvk holds today
 
@@ -31,12 +32,12 @@ and plans the move.
 | Vector programs | `Map`, `ops` | map, _mapkernel | map |
 | Capture | `Capture` | capture | — |
 | Spline layer | `KnotVector`, `Space`, `Space1D`, `bspline`, `ispline`, `SpaceMatrix`, `Spline` | knot_vector, space, builders, spline, _reference_builders (1,562 lines) | — |
-| **Least squares** | `Fit`, `Term` | fit (986 lines), _trace's differentiation (569 of 1147) | **fit loss, fit update** |
-| **Multilevel transfers** | `AxisMatrix`, `Kron`, `prolongation`, `projection` | transfers (548 lines) | — |
+| **Least squares** | `Fit`, `Term` | fit (986 lines), _trace's least-squares graphs (losses, Gauss–Newton passes) | **fit loss, fit update** |
+| Transfers between spaces | `AxisMatrix`, `Kron`, `prolongation`, `projection` | transfers (548 lines) | — |
 
 In total there are 50 public names, 11,467 lines in `gsvk/`, 29 SPIR-V
-modules, 54 `GS_VK_TUNED_*` knobs and about 8,000 lines of tests. The rows
-in bold are solver machinery.
+modules, 54 `GS_VK_TUNED_*` knobs and about 8,000 lines of tests. The row
+in bold leaves gsvk.
 
 **The fit kernels are already the programmable primitives.** The forward
 walks the stencil once for several tpbs that share addressing, gathers a
@@ -78,6 +79,7 @@ Four things in the kernels exist only to serve those tapes:
 | `Map` | the vector programs every client needs; without it, a client writes Vulkan (decision 4) |
 | `Capture` | recording and replay of the above, with a generic replay hook in place of the Fit's |
 | The program language: `ops`, the tracer's graph, tapes, SPIR-V emission | how the programmable kernels are programmed |
+| Differentiation of a program: each op's reverse and tangent rules, `vjp`, `jvp`, the per-sample Jacobian (decision 2) | host-side transforms that give a client derivatives from one `Gather` and one `Scatter`; each op and its rules in one place |
 | `reference`: an oracle per kernel | testability (§4) |
 
 **The spline layer** (host-side, on the core's public API; decision 8):
@@ -88,6 +90,7 @@ Four things in the kernels exist only to serve those tapes:
 | `Space1D`, `Space`, `bspline`, `ispline` | how a user makes a tpb. A `Space1D` takes any `(period, order, degp1)` pieces, e.g. an interpolating basis whose coefficients are the samples, so interpolation needs no solve |
 | `dx`, `integral` | derivative tpbs: the jets a program reads |
 | `x @ A @ c` (`SpaceMatrix`, `Spline`) | interpolation in one line |
+| `AxisMatrix`, `Kron`, `prolongation`, `projection` | maps between spaces (decision 9): exact and L2 transfers, applied separably on `apply`. Moving a field to another knot vector, coarse-to-fine starts, multilevel preconditioners |
 
 The layer's boundary is enforced, not assumed.
 - **Imports:** a test checks that the core never imports the spline layer,
@@ -95,7 +98,8 @@ The layer's boundary is enforced, not assumed.
   already does, with one exception: the upload caches below.
 - **Caches:** the space-upload caches on `Device` (`_space_uploads`,
   `_space_tensors`, `_axis_uploads`, `_grid_tensors`) move into the spline
-  layer, keyed by device.
+  layer, keyed by device. The transfers' private helper
+  `_reference_builders.unreached` becomes a spline-layer function.
 - **Core tests use raw pieces,** as test_apply does now, so no kernel test
   depends on a builder.
 
@@ -104,8 +108,7 @@ The layer's boundary is enforced, not assumed.
 | Moves | Why |
 |---|---|
 | `Fit`, `Term`, losses (LOSS.md), the loss and update kernels | least-squares policy, rebuilt on `Gather`, `Scatter`, `Map` |
-| Differentiation: the reverse and tangent rules, and the backward, tangent, jacobian and scaling graphs | the solver's derivatives (decision 2) |
-| `AxisMatrix`, `prolongation`, `projection`, `Kron` | multilevel solver machinery (BPX). Interpolation does not need them: an interpolating tpb takes the samples as its coefficients (decision 9) |
+| The least-squares graphs: ψ and W seeds, the Gauss–Newton product (`jvp`, then `vjp` seeded with W·y), the diagonal's tap, the saved-state layout | the solver's use of the derivatives, built on gsvk's `vjp` and `jvp` |
 
 What leaves the kernels:
 - **`kernel_fit_loss`:** a `Map` sum over the gather's ρ output does the
@@ -117,10 +120,11 @@ What leaves the kernels:
   `Map` (`k=S, at=`).
 
 After the move:
-- **Public names:** 50 → 46 (`Fit`, `Term` and the four transfer names
-  out; `Gather` and `Scatter` in).
-- **Code:** about 2,100 lines of `gsvk/` leave.
-- **SPIR-V modules:** 29 → 27, and 20 after phase 2 if `apply` folds in (§7).
+- **Public names:** `Fit` and `Term` out; `Gather`, `Scatter` and the
+  differentiation API in (§3.2).
+- **Code:** `fit.py` (986 lines) and the least-squares part of `_trace.py`
+  leave.
+- **SPIR-V modules:** 29 → 27, and 20 after phase 2 if `apply` is dropped (§7).
 
 ## 3. The core's API
 
@@ -226,8 +230,19 @@ The Fit's passes, as rowsolve would issue them:
 - **Encode axes:** unchanged. `upload_axis` takes a `KnotVector` or a
   breakpoint array, and `KnotVector.encode` stays the oracle.
 - **The program IR becomes public:** the graph, its leaves and ops, the
-  float64 evaluator, and compilation to a tape. rowsolve builds its
-  derivative programs with it, and so can any user writing programs.
+  float64 evaluator, and compilation to a tape.
+- **Differentiation stays with it** (decision 2), host-only, beside the op
+  set:
+  - **`vjp`:** from a program, a forward program that also stores what the
+    backward reads (today's minimal saved state), and a backward program
+    from those values and the outputs' cotangents (a per-sample input, or
+    a seed program of the outputs) to each jet entry's cotangent, for a
+    `Scatter`;
+  - **`jvp`:** a tangent program for a `Gather` over v;
+  - **the per-sample Jacobian:** each sample's nonzero ∂out/∂E.
+  The API is designed in phase 1, step 1. rowsolve builds the
+  least-squares passes from these, and so can any client: an energy
+  minimiser gets its gradient from one `Gather` and one `Scatter`.
 
 ## 4. Testability
 
@@ -254,12 +269,15 @@ test_calculus, test_notation and test_knot_vector. They are host numerics
 against the builder oracles, plus a few end-to-end evaluations. The import
 test of §2 joins them.
 
-**Tests that move to rowsolve:** test_loss, test_transfers, and test_fit's
-tracer-derivative and least-squares oracle cases. That is about 1,450
-lines and 60 tests; part of the oracle cases return as `Gather` /
-`Scatter` oracle tests. rowsolve tests its differentiation on the host
-against finite differences, and its passes against dense Jacobians, as
-test_loss does today.
+**Tests that stay:** test_transfers, with the spline layer's; test_fit's
+Tracer cases, rewritten against `vjp` and `jvp` (rules against finite
+differences, the NaN gating, the saved state), with a conformance test that
+every op has both rules.
+
+**Tests that move to rowsolve:** test_loss and test_fit's least-squares
+oracle cases (FitOracle), about 835 lines and 30 tests; part of the oracle
+cases return as `Gather` / `Scatter` oracle tests. rowsolve tests its
+passes against dense Jacobians, as test_loss does today.
 
 A core test then names a kernel and a property, and no core test needs a
 solver or a builder.
@@ -286,9 +304,10 @@ solver or a builder.
 
 ## 6. The higher layer
 
-rowsolve receives `Fit`, `Term`, the losses, differentiation and the
-transfers. It is the only client today, and it already uses every one of
-them. cardiacrows is to move onto rowsolve's API anyway.
+rowsolve receives `Fit`, `Term`, the losses and the Gauss–Newton passes
+(decision 1). It is the only client today, and it already uses every one
+of them; it keeps using gsvk's differentiation and transfers. cardiacrows
+is to move onto rowsolve's API anyway.
 
 A separate package between gsvk and rowsolve (least-squares terms without
 the solver) would pay only once a second client needs terms without
@@ -307,15 +326,18 @@ spline layer) → rowsolve → cardiacrows.
      otherwise: the fit kernels' reach;
    - move the gather and scatter oracles into `reference`;
    - add the capture hook;
-   - make the program IR public;
+   - make the program IR public, and split `_trace.py`: differentiation
+     (the rules, `vjp`, `jvp`, the Jacobian) public beside it, the
+     least-squares graphs out;
    - move the space-upload caches off `Device` into the spline layer, and
      add the import test.
-2. Port `Fit`, `Term`, the losses and differentiation into rowsolve on
-   those calls. `Map` replaces the loss and update kernels, and the
-   |pieces| gather replaces `FIT_NEEDX`.
-3. Move the transfers into rowsolve, with test_transfers and TRANSFERS.md.
-   FIT.md's least-squares half and LOSS.md go with `Fit`; FIT.md's kernel
-   half becomes the `Gather` / `Scatter` doc.
+2. Port `Fit`, `Term` and the losses into rowsolve on those calls and on
+   gsvk's `vjp` and `jvp`. `Map` replaces the loss and update kernels, and
+   the |pieces| gather replaces `FIT_NEEDX` (both subject to A and D).
+3. Docs: FIT.md's least-squares half and LOSS.md go with `Fit`; FIT.md's
+   kernel half becomes the `Gather` / `Scatter` doc, its program-language
+   and derivative sections stay. The transfers stay where they are, in the
+   spline layer, with TRANSFERS.md.
 4. Remove the moved code from gsvk; rebuild the SPIR-V without the two
    kernels.
 5. **Gate:**
@@ -340,8 +362,9 @@ measured equal.**
   At N = 1 the fit pair already costs 0.85–0.90× the tuned apply pair
   (TUNING §9.1), but only at 2D 64² and 3D 16³ with 4 channels, inside the
   fit's limits.
-- **If every row is within noise or better,** `apply` becomes a thin call
-  of the identity program and its 7 modules go. Otherwise `apply` stays,
+- **If every row is within noise or better,** `apply` is dropped
+  (decision 5): its 7 modules and its name go, and its callers (the spline
+  layer, `Kron`) call the identity program. Otherwise `apply` stays,
   with the rows that keep it recorded.
 
 **Phase 3 (optional).** `Map` as a gather with no tpbs: one per-sample
@@ -363,41 +386,71 @@ runs as `Map` does now, at copy bandwidth (MAP §4).
   - The vkjet-on-gsvk probe in `~/gsvk-audit/vkjet-gsvk` calls `gsvk.Fit`
     and breaks. It is a probe, not a maintained client.
   - vkflow and cardiacrows do not import gsvk.
-- **A public program IR is a contract.** Ops, their float64 semantics and
-  their NaN rules become API that rowsolve's differentiation depends on.
-  Adding an op then needs its derivative rules upstairs. A conformance test
-  there, "every core op has rules", catches the gap.
+- **A public program IR is a contract.** Ops, their float64 semantics,
+  their NaN rules and their derivative rules become API that rowsolve
+  depends on. Rules and ops stay in one package, and the conformance test
+  ("every op has both rules") is gsvk's.
 - **Two layers in one package can drift together again.** The import test
   is what keeps the spline layer from reaching into the core's internals,
   and the core from depending on it.
 
 ## 9. Decisions
 
-1. **The higher layer's home:** rowsolve (recommended), or a new package
-   between gsvk and rowsolve (§6).
-2. **Differentiation:** moves to rowsolve with the least-squares code
-   (recommended, the rule read strictly), or stays in gsvk as host-only
-   graph transforms beside the op set. Keeping it would put each op and
-   its derivative in one place, at the cost of surface that is not gather
-   or scatter.
+**Ruled (owner, 2026-10-13):**
+1. **Home of the least-squares layer:** rowsolve.
+2. **Differentiation stays in gsvk,** beside the op set (§3.2): a client
+   writing its own solver gets derivatives without reimplementing the
+   rules. What moves is the least-squares use of them (§2).
 3. **`Gather` / `Scatter` as named in §3.1:** classes compiled once and
    called with tensors, as `Map`; tpbs per call, as `apply`; scalars from a
    GPU tensor; channels as K components (in the program) by B groups (run
-   time, unbounded); an input marked shared or per group at the call
-   (recommended).
-4. **`Map` stays in the core** (recommended): it is the only kernel that
-   is not gather or scatter, but without it a client must write Vulkan.
-5. **`apply` folds into the programmable pair only if phase 2 measures it
-   equal** (recommended), or the two pairs stay side by side.
-6. **The capture hook:** one generic `before_replay(fn)` (recommended), or
-   rowsolve re-records instead of replaying when its state moved.
+   time, unbounded); an input marked shared or per group at the call.
+4. **`Map` stays in the core.**
+5. **`apply` is dropped if phase 2 measures the identity program equal;**
+   otherwise it stays, with the rows that keep it recorded.
+6. **The capture hook:** generic replay hooks in place of the Fit's (their
+   exact form is E).
 7. **Phase order:** phase 1 now; phase 2 next, on its own branch, gated on
    the bench sweep; phase 3 only if asked.
-8. **The spline layer stays in gsvk** (recommended): `KnotVector`, spaces,
-   builders, calculus and `x @ A @ c`, on the core's public API, with the
-   import test as its boundary. Its names stay flat (`gsvk.Space`,
-   `gsvk.bspline`), as now. The alternative is a `gsvk.splines` namespace,
-   which leaves only the core at the top level.
-9. **The transfers move to rowsolve** (recommended): `AxisMatrix`,
-   `prolongation`, `projection` and `Kron` serve multilevel solves, and
-   interpolation does not need them. Or they stay in the spline layer.
+8. **The spline layer stays in gsvk, its names flat** (`gsvk.Space`,
+   `gsvk.bspline`).
+9. **The transfers stay in gsvk,** in the spline layer: `AxisMatrix`,
+   `Kron`, `prolongation`, `projection`. No other space operations are
+   added until a need makes them necessary. Considered and not added:
+   evaluation on a tensor grid through a `Kron`, Gauss and Greville points,
+   Gram and stiffness matrices, knot insertion at given positions, degree
+   elevation.
+
+**Open** (found reading the kernels for phase 1; recommendations given):
+- **A. The loss's precision.** `Map`'s sum writes hi + lo rounded to
+  float32; `Fit.loss` keeps the double-float pair, and rowsolve's step
+  acceptance takes `loss − new`, which near convergence is below float32's
+  resolution of the loss. Recommended: a `Map` sum may name two scalars,
+  `sum=('hi', 'lo')`, and writes the pair (one more meta int). The
+  alternative, a loss kernel of its own, breaks the rule.
+- **B. Phase 1 changes kernel interfaces.** The fit forward has one output
+  and two inputs; the loss as a `Map` needs ρ in its own tensor (`Map`
+  cannot pick columns out of the saved rows, and `Tensor.view` has no
+  offset). Recommended: phase 1 may change bindings, program stubs and
+  metas, not the walk or the scatter. The forward gets a second output and
+  a third input (§3.1's 3 in, 2 out), and every term writes ρ (½ r² for a
+  plain residual): one more stream of M floats a sample, measured at the
+  gate.
+- **C. Scalars.** `Map` reads k through a slot map in its meta, so one
+  pipeline serves every `at=`; the fit kernels read the constants at fixed
+  indices. Recommended: the same slot map in the fit meta, over baking
+  `at` into the SPIR-V (a pipeline per assignment).
+- **D. `step` and `scaling`.** rowsolve uses neither (its
+  Levenberg–Marquardt uses `diagonal`). Recommended: drop them from the
+  port, with the update kernel, `FIT_NEEDX` and its in-kernel code, and the
+  |pieces| gather; a |w| tap stays expressible as a tap program.
+- **E. The replay hooks (6's form).** The Fit uses three capture internals:
+  relinearising before a replay, its linearisation following after one, and
+  the diagonal's merge check. The merge check belongs to `Scatter`, which
+  decides the merge, and stays in the core. Recommended: public
+  `before_replay(fn)` and `after_replay(fn)`.
+- **F. Channel reductions** (map–reduce over a program's channels, for
+  coupling beyond K = 16). Recommended: not in any phase; a note for later
+  work.
+- **G. No compatibility shim.** Recommended: `gsvk.Fit` and `gsvk.Term`
+  leave without aliases; the vkjet-on-gsvk probe breaks (it is a probe).
