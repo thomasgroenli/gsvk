@@ -13,7 +13,7 @@ from gsvk import ops
 from gsvk._trace import Graph, Sym, evaluate
 from gsvk.errors import InvalidError
 from gsvk.map import _K as MapK
-from tests.cases import CASES, NS_VARIANTS, ns3, piecewise, transcendental
+from tests.cases import CASES, ns3, piecewise, transcendental
 
 H = 1e-6
 
