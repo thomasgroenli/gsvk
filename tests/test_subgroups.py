@@ -104,11 +104,14 @@ def sorted_problem(rng, ndim, ext, order, n_channels, n_samples=6000, nan_frac=0
     return coefs, strides, tables, x, primal, dual
 
 
-def run_cases(dev, cases=CASES) -> list[tuple[tuple, float]]:
-    """Every case's relative error against the reference adjoint."""
+def run_cases(dev, cases=CASES, before=None) -> list[tuple[tuple, float]]:
+    """Every case's relative error against the reference adjoint;
+    ``before(case)`` ahead of each."""
     rng = np.random.default_rng(11)
     out = []
     for case in cases:
+        if before is not None:
+            before(case)
         ndim, ext, order, nch, layout = case
         coefs, strides, tables, x, primal, dual = sorted_problem(
             rng, ndim, ext, order, nch, layout=layout)
@@ -320,20 +323,22 @@ import gsvk
 from tests.common import device_under_test
 from tests.test_subgroups import run_cases
 dev = device_under_test()
-print('S', gsvk.kernel.kernel_for(dev).subgroup_size)
-for case, err in run_cases(dev):
-    print('E', *case, err)
+print('S', gsvk.kernel.kernel_for(dev).subgroup_size, flush=True)
+
+def run(*tag):   # 'C' before each case: a driver abort shows where it was
+    for case, err in run_cases(dev, before=lambda c: print('C', *c, *tag, flush=True)):
+        print('E', *case, err, *tag, flush=True)
+
+run()
 if os.environ.get('PARTIAL'):   # 20 lanes: a partial last subgroup at 8 and 16 lanes
     from tests.common import knob_env
     from tests.test_subgroups import FORCE_CA
     with knob_env(dev, {**FORCE_CA, 'GS_VK_TUNED_WG_SIZE': '20'}):
-        for case, err in run_cases(dev):
-            print('E', *case, err, 'wg20')
+        run('wg20')
 from unittest import mock   # SG_FULL forced on: 4 lanes are too narrow for it
 from gsvk import knobs
 with mock.patch.object(knobs, 'full_subgroups', lambda *a: 1):
-    for case, err in run_cases(dev):
-        print('E', *case, err, 'sg_full')
+    run('sg_full')
 '''
 
 
@@ -349,7 +354,7 @@ class LlvmpipeWidths(unittest.TestCase):
                    'GSVK_TEST_DEVICE': str(lp[0]), 'PARTIAL': '1' if bits > 128 else ''}
             with self.subTest(width=bits):
                 r = run_isolated(_WORKER, env)
-                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr)
                 lines = [ln.split() for ln in r.stdout.splitlines()]
                 self.assertIn(['S', str(lanes)], lines)
                 for ln in lines:

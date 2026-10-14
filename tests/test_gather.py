@@ -19,6 +19,10 @@ from tests.cases import CASES, grouped, make_case, scalars
 from tests.common import device_under_test, rel_err, run_isolated, transfer_lock_order
 
 TOL = 5e-6
+# A scatter's float atomics add in an order that changes from run to run:
+# the knob grid's 3d_ns squared tap (~1600 terms a coefficient) measured
+# 2.4-4.7e-6 on lavapipe and 5.2e-6 on CI at WG_SIZE 64.
+SCATTER_TOL = 2e-5
 
 
 def case(dev, name, **kw):
@@ -558,7 +562,10 @@ class Knobs(unittest.TestCase):
         from gsvk._kernel import kernel_for
         from gsvk.gather import prog_kernel_for
         dev = device_under_test()
-        worst, feats = 0.0, set()
+        worst, worst_s, feats = (0.0, ''), (0.0, ''), set()
+
+        def keep(w, errs, at):   # the worst (error, where); a NaN error is inf
+            return max([w] + [(e if e == e else float('inf'), at) for e in errs])
 
         def note():
             for p in prog_kernel_for(kernel_for(dev)).preps.values():
@@ -597,12 +604,14 @@ class Knobs(unittest.TestCase):
                                                     ** 2 for cc in range(C)}})
             out = dev.zeros(c.primal.shape)
             ins_np = [want[0].astype(np.float32)]
+            errs_s = []
             for s in (lin, sqr):
                 s(c.tpbs, c.x, out, ins=[r], accumulate=False)
-                errs.append(rel_err(out.numpy(), ref.scatter(s, *oracle_args(c), c.primal.shape,
-                                                             ins=ins_np)))
+                errs_s.append(rel_err(out.numpy(), ref.scatter(s, *oracle_args(c),
+                                                               c.primal.shape, ins=ins_np)))
             note()
-            worst = max([worst] + errs)
+            worst = keep(worst, errs, f'{{name}}/{{B}}')
+            worst_s = keep(worst_s, errs_s, f'{{name}}/{{B}}')
         from gsvk import _identity
         for name, C in (('2d_tables_nan', 57), ('3d_ns', 8), ('32d_order1', 5)):
             c, _, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
@@ -615,8 +624,10 @@ class Knobs(unittest.TestCase):
             note()
             fwd = ref.apply(coefs, c.strides, c.tables, c.x_np, p0, np.zeros_like(d0), False)
             adj = ref.apply(coefs, c.strides, c.tables, c.x_np, np.zeros_like(p0), d0, True)
-            worst = max(worst, rel_err(gd.numpy(), d0 + fwd), rel_err(pg.numpy(), adj))
-        print('WORST', worst)
+            worst = keep(worst, [rel_err(gd.numpy(), d0 + fwd)], f'{{name}}/identity')
+            worst_s = keep(worst_s, [rel_err(pg.numpy(), adj)], f'{{name}}/identity')
+        print('WORST', *worst)
+        print('WORST_SCATTER', *worst_s)
         print('FEATURES', dev.sm_count, *sorted(feats))
     '''
 
@@ -637,8 +648,10 @@ class Knobs(unittest.TestCase):
             ({T + 'SMEM_CAP': '0'}, ()),
             ({T + 'MAX_CACHED_CH': '6', T + 'MAX_REGISTER_CH': '2', T + 'WG_SIZE': '64'},
              ('smem',)),
+            # WG 32: the jet-64 case's tier (one group in shared memory) is
+            # 16 KiB, inside lavapipe's 32 (at WG 64 it needed 32 KiB + 12 B).
             ({T + 'MAX_CACHED_CH': '3', T + 'MAX_REGISTER_CH': '1', T + 'TILE_K': '2',
-              T + 'WG_SIZE': '64'}, ('smem',)),
+              T + 'WG_SIZE': '32'}, ('smem',)),
             ({T + 'MAX_CACHED_CH': '3'}, ()),
             ({T + 'CHUNK_SPLIT': '3', T + 'MAX_CACHED_CH': '2'}, ('grid_y',)),
             ({T + 'COALESCE_DUAL': '1'}, ('coalesce',)),
@@ -653,8 +666,9 @@ class Knobs(unittest.TestCase):
             with self.subTest(**env):
                 r = run_isolated(self.CODE.format(repo=str(REPO)), env)
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-                line = [ln for ln in r.stdout.splitlines() if ln.startswith('WORST')][-1]
-                self.assertLess(float(line.split()[1]), TOL, line)
+                for key, tol in (('WORST', TOL), ('WORST_SCATTER', SCATTER_TOL)):
+                    line = [ln for ln in r.stdout.splitlines() if ln.split()[:1] == [key]][-1]
+                    self.assertLess(float(line.split()[1]), tol, line)
                 feats = [ln for ln in r.stdout.splitlines() if ln.startswith('FEATURES')][-1]
                 sm, got = int(feats.split()[1]), set(feats.split()[2:])
                 want = {'fold', *paths} - ({'queue'} if sm == 0 else set())

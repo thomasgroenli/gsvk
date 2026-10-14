@@ -16,6 +16,13 @@ jobs:
       # is it. tests/test_subgroups.py also runs it at 4/8/16 lanes
       # (LP_NATIVE_VECTOR_WIDTH 128/256/512) in fresh processes.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      # lavapipe's LLVM compiles for the host CPU, and runners differ (EPYC
+      # 7763 without AVX-512, 9V74 with it).
+      - name: Runner CPU, lavapipe and LLVM
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          echo "avx512: $(grep -m1 -o 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          dpkg-query -W mesa-vulkan-drivers 'libllvm[0-9]*'
       # glslang 16.5 (conda-forge) reproduces the committed .spv byte for byte
       # (tests/test_shaders.py); Ubuntu's 15.1 builds scan_add differently.
       - uses: mamba-org/setup-micromamba@v2

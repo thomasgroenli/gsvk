@@ -1005,9 +1005,10 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     cs0, cs1 = knobs.combo_split(ndim, adjoint, n, orders, tk, wg, mcc, reg, cpu)
     npre = len(prog.pre) if kind == 'gather' else 0
     if kind == 'gather' and (coalesce or cs0 * cs1 > 1):
-        # The staging tile holds a row of every group's jet a lane.
+        # The staging tile holds a row of every group's jet a lane; acc_smem's
+        # one float and s_queue_next besides (_check_resources).
         stage = tk * wg * (mcc * J + 1)
-        if 4 * (smem_floats + stage) > k.max_smem_bytes:
+        if 4 * (smem_floats + stage + 2) > k.max_smem_bytes:
             coalesce, cs0, cs1 = 0, 1, 1
     nvar0 = len(vdeg[0])
     dim0 = knobs.dim0_cache(ndim, orders[0], cs0, tk, adjoint, mcc * unit)
@@ -1066,12 +1067,17 @@ def _check_resources(k, v: dict, unit: int, kind: str) -> None:
     if wg > min(k.max_wg_invocations, k.max_wg_size_x):
         raise InvalidError(f'{kind}: WG_SIZE={wg} exceeds the device limit '
                            f'{min(k.max_wg_invocations, k.max_wg_size_x)}')
+    # The module's shared declarations: smem, acc_smem, the gather's stage
+    # (one float unless staged; the scatter has none) and s_queue_next.
     smem_slots = v['max_cached_ch'] - v['max_register_ch']
     acc = v['tile_k'] * smem_slots * unit * wg if smem_slots > 0 else 1
-    staged = (v['coalesce_dual'] or v['combo_split0'] * v['combo_split1'] > 1) \
-        and smem_slots <= 0 and kind == 'gather'
-    stage = v['tile_k'] * wg * (v['max_cached_ch'] * unit + 1) if staged else 1
-    need = 4 * (v['smem_floats'] + acc + stage)
+    if kind == 'gather':
+        staged = (v['coalesce_dual'] or v['combo_split0'] * v['combo_split1'] > 1) \
+            and smem_slots <= 0
+        stage = v['tile_k'] * wg * (v['max_cached_ch'] * unit + 1) if staged else 1
+    else:
+        stage = 0
+    need = 4 * (v['smem_floats'] + acc + stage + 1)
     if need > k.max_smem_bytes:
         raise InvalidError(f'{kind}: the variant needs {need} bytes of shared memory, the '
                            f'device has {k.max_smem_bytes} (TILE_K={v["tile_k"]}, '
