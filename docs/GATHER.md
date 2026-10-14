@@ -1,8 +1,9 @@
 # Gather and Scatter — programmable gather and scatter through tpbs
 
-**Status: built (phase 1 of docs/CORE.md, 2026-10-13).** Channels as K
-components by B groups, with B = 1 and ndim ≤ 8 in this version; phase 2
-gives the pair apply's channel loop and dims (CORE §7).
+**Status: built (docs/CORE.md phases 1 and 2, 2026-10-13).** Channels as
+K components by B groups, ndim ≤ 32; the groups run through apply's
+channel loop (chunks, register and shared-memory tiers, grid y), with its
+dim handling (order-1 dims folded, dim-0 cache, combo split, chunk queue).
 
 gsvk's programmable kernels. A program is a Python function in the program
 language (§2), compiled into the kernel as straight-line code. A gather
@@ -40,17 +41,23 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
   - `k.name` is a scalar from `k=('name', ...)`.
   - It returns a list of values (one output) or a tuple of two lists (two
     outputs).
-- **`g(tpbs, x, primal, outs, ins=(), k=None, at=None, shared=())`** runs it.
+- **`g(tpbs, x, primal, outs, ins=(), k=None, at=None, shared=(), masked='zero')`**
+  runs it.
   - `tpbs`: a list of tpbs, each a list of `Basis1D` per dim. They share
     their addressing in every dim (order, coef_period, stride, the same
     table tensor); their pieces may differ.
-  - `x`: `(n, ndim)` `gsvk.ENCODED`. `primal`: `(*extents, B·K)` float32.
-  - `outs`: `(n, width)` float32 per output; `ins`: `(n, width)` float32,
-    rows in x's order.
+  - `x`: `(n, ndim)` `gsvk.ENCODED`. `primal`: `(*extents, B·K)` float32:
+    B groups of the program's K components, group b's channel c at b·K + c.
+    The program runs once per sample and group.
+  - `outs`: `(n, B·width)` float32 per output, group b's values at columns
+    b·width .. (b+1)·width. `ins`: `(n, B·width)` float32 likewise, or
+    `(n, width)` for an input in `shared`, which every group reads. Rows in
+    x's order.
   - `k`, `at`: as `Map`'s: a float32 tensor and each scalar's element of it.
-  - `shared`: the inputs shared by the B groups (with B = 1, no effect).
-  - Returns once queued. A masked sample (a NaN fraction in x) gets output
-    rows of zeros.
+  - `shared`: indices into `ins` of the inputs the groups share.
+  - `masked`: a masked sample (a NaN fraction in x) gets output rows of
+    zeros (`'zero'`) or keeps what they held (`'keep'`).
+  - Returns once queued.
 - **`Scatter(fn, components, tap=None, k=())`** traces `fn(*ins, k)`.
   - With no tap, `fn` returns a dict `{(j, c): value}`: the cotangent of
     `E[j][c]`. At each tap the scatter adds `Σ_j G[(j, c)]·w[j]` to channel c
@@ -59,10 +66,12 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
     tap program returns the value added per component: a list of K, or a
     dict `{c: value}`.
 - **`s(tpbs, x, out, ins=(), k=None, at=None, accumulate=True, shared=())`**:
-  `out` has the primal's shape; `accumulate=False` clears it first, in the
-  same submission. A masked sample adds nothing.
-- **`gsvk.reference.gather(prog, tpbs, strides, tables, x, primal, ins, k)`**
-  and **`gsvk.reference.scatter(prog, ..., shape, ins, k)`** are the
+  `out` has the primal's shape, `(*extents, B·K)`; the program runs per
+  sample and group, its inputs per group or shared as the gather's, and
+  group b's component c scatters into channel b·K + c. `accumulate=False`
+  clears `out` first, in the same submission. A masked sample adds nothing.
+- **`gsvk.reference.gather(prog, tpbs, strides, tables, x, primal, ins, k, shared)`**
+  and **`gsvk.reference.scatter(prog, ..., shape, ins, k, shared)`** are the
   float64 oracles, on numpy arrays.
 
 ## 2. The program language
@@ -157,19 +166,32 @@ tests/test_gather.py `LeastSquares`):
 
 ## 4. How a call runs
 
-- **The gather** (`kernel_fit_fwd`): one walk over the combos accumulates
-  the jet. Every tpb shares that walk: one primal load per channel per
-  combo, a stacked partial product per tpb, each distinct piece (variant)
-  of a dim evaluated once per index change. Then the program: the jet and
-  the input rows to the output rows.
-- **The scatter** (`kernel_fit_adj`): the program turns the input rows into
-  G. One walk runs the tap program at each tap and scatters its values
-  through the apply adjoint's grouped scatter (`kernel_apply_scatter*.glsl`).
+- **The gather** (`kernel_gather`): one walk over the combos accumulates
+  each group's jet. Every tpb shares that walk: one primal load per channel
+  per combo, a stacked partial product per tpb, each distinct piece
+  (variant) of a dim evaluated once per index change. Then the program per
+  group: the jet and the input rows to the output rows. The input columns
+  the program reads load through a generated `prog_inputs`, a batch of
+  rows at a time ahead of the programs that read them (TUNING §9.7). An
+  output can be an input, with its shape and read per group (not
+  shared): each row is read before it is written.
+- **The scatter** (`kernel_scatter`): the program turns each group's input
+  rows into G. One walk scatters through the apply adjoint's grouped
+  scatter (`kernel_apply_scatter*.glsl`): with the default tap through one
+  tpb, each channel's sum of its G entries times the tap's weight, as
+  apply's adjoint; otherwise the tap program's values per tap and group.
+- **Groups are apply's channels.** The walk covers a chunk of groups at a
+  time, chunks over grid y, a register tier and a shared-memory tier, as
+  apply's channel loop (TUNING §1.9); the gather's tiers count groups (a
+  group's jet is its accumulators), the scatter's channels. The order-1
+  dims fold into a per-tpb factor as a sample loads, and the forward's
+  dim-0 cache, combo split and staged store, the adjoint's grouped
+  scatters, cluster add and the chunk queue are apply's.
 - **Taps that share a coefficient.** A dim whose extent is below the order,
   or whose table has a row with entries equal mod the extent, maps two taps
   of a sample to one coefficient. A tap program that is not linear in w
   (the tracer decides) must see such taps as one, with their summed weight:
-  for those dims (`FIT_MERGE`, from the tables, read again when they change
+  for those dims (`PROG_MERGE`, from the tables, read again when they change
   and checked at a capture's replay) the walk merges them. A linear tap
   needs nothing.
 - **Programs as straight-line SPIR-V.** The kernels call stub functions
@@ -187,7 +209,7 @@ tests/test_gather.py `LeastSquares`):
 
 | Limit | Value |
 |---|---|
-| Primal | ndim ≤ 8; one group (B = 1), K ≤ 16 components |
+| Primal | ndim ≤ 32 (`MAX_NDIM`); K ≤ 16 components a group, any number of groups |
 | Per program | ≤ 16 tpbs, ≤ 4 distinct pieces per dim, degp1 ≤ 15 |
 | Jet | ≤ 64 (tpb, component) pairs |
 | Scatter | G ≤ 128 values |
@@ -199,8 +221,8 @@ tests/test_gather.py `LeastSquares`):
 
 ## 6. Design decisions
 
-Measured on an RTX 3090, 1e6 sorted samples (TUNING §9, from the fit
-kernels these are).
+Measured on an RTX 3090, 1e6 sorted samples (TUNING §9, from when these
+were the fit kernels).
 
 - **One walk per pass for all tpbs, not one per tpb.** Coefficient loads
   and scatters dominate a walk; weight arithmetic is cheap. An N-tpb
@@ -224,10 +246,11 @@ kernels these are).
 | `gsvk/ad.py` | `vjp`, `jvp`, `Derivatives`; each op's rules |
 | `gsvk/_trace.py` | the graph, tapes, `evaluate` (float64) |
 | `gsvk/_spirv.py` | programs written into the modules as straight-line SPIR-V |
-| `gsvk/_fitkernel.py` | per-device pipelines and the recording ring |
+| `gsvk/_progkernel.py` | per-device pipelines and the recording ring |
 | `gsvk/ops.py` | the program language's functions |
-| `gsvk/shaders/kernel_fit_common.glsl` | spec constants, tables, the per-tpb stack |
-| `gsvk/shaders/kernel_fit_fwd.comp.glsl` | the gather |
-| `gsvk/shaders/kernel_fit_adj.comp.glsl` | the scatter, six builds as apply's adjoint |
+| `gsvk/shaders/kernel_prog_common.glsl` | spec constants, tables, the per-tpb stack |
+| `gsvk/shaders/kernel_prog_samples.glsl` | a chunk's samples: positions, offsets, the order-1 tails |
+| `gsvk/shaders/kernel_gather.comp.glsl`, `kernel_gather_chunk.glsl` | the gather; one chunk of groups |
+| `gsvk/shaders/kernel_scatter.comp.glsl`, `kernel_scatter_chunk.glsl` | the scatter, six builds as apply's adjoint; one chunk |
 | `tests/test_gather.py` | the oracles, a least-squares composition, semantics, validation, knob grid, ABI |
 | `tests/test_ad.py`, `tests/test_program.py` | differentiation; the program language |

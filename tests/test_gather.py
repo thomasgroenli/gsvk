@@ -14,8 +14,8 @@ import numpy as np
 import gsvk
 from gsvk import ops
 from gsvk import reference as ref
-from gsvk.errors import InvalidError, NdimError, ShapeError, UnsupportedError
-from tests.cases import CASES, make_case, scalars
+from gsvk.errors import InvalidError, NdimError, ShapeError
+from tests.cases import CASES, grouped, make_case, scalars
 from tests.common import device_under_test, rel_err, run_isolated, transfer_lock_order
 
 TOL = 5e-6
@@ -234,14 +234,14 @@ class Semantics(unittest.TestCase):
         S = dev.tensor(np.array([2.0, -1.0, 0.5, 3.0], np.float32))
         out = dev.zeros((c.n, 1))
         P = dev.tensor(c.primal)
-        fk = gsvk.gather.fit_kernel_for(gsvk._kernel.kernel_for(dev))
+        pk = gsvk.gather.prog_kernel_for(gsvk._kernel.kernel_for(dev))
         for at in ({'a': 0, 'b': 1}, {'a': 3, 'b': 2}, {'a': 1, 'b': 1}):
             g(c.tpbs, c.x, P, [out], ins=[c.payload], k=S, at=at)
             vals = S.numpy()
             want = ref.gather(g, *oracle_args(c), c.primal, ins=[c.pay_np],
                               k={'a': vals[at['a']], 'b': vals[at['b']]})
             self.assertLess(rel_err(out.numpy(), want[0]), TOL)
-        self.assertEqual(len(g._slots[fk].variants), 1)
+        self.assertEqual(len(g._slots[pk].variants), 1)
 
     def test_tables_change_the_merge(self):
         """A nonlinear tap follows the tables: a table rewritten so that two
@@ -318,6 +318,135 @@ class Semantics(unittest.TestCase):
         self.assertEqual(bad, [], '\n'.join(bad))
 
 
+class Groups(unittest.TestCase):
+    """B groups of K components: the primal's channels are B x K, a
+    per-group input and every output B x width columns, a shared input its
+    own; the channel loop (chunks, tiers, tails) runs over the groups."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dev = device_under_test()
+
+    def test_oracle(self):
+        """Every path of Oracle.test_gather_and_scatter with groups: few,
+        a chunk and a tail, many (several chunks over grid y)."""
+        dev = self.dev
+        for name, B in (('1d_data', 3), ('2d_nonlinear', 5), ('3d_ns', 2), ('2d_tables_nan', 7),
+                        ('2d_16ch_jet64', 3), ('1d_wrap', 4), ('2d_dup_table', 37),
+                        ('3d_order1', 70), ('32d_order1', 3), ('8d', 9)):
+            with self.subTest(name, B=B):
+                c, tol, rng = case(dev, name)
+                grouped(dev, c, B, rng)
+                names, kw = scalars(dev, c)
+                g = program_gather(c, names)
+                M = g.widths[0]
+                r, sq = dev.zeros((c.n, B * M)), dev.zeros((c.n, B))
+                g(c.tpbs, c.x, dev.tensor(c.primal), [r, sq], ins=[c.payload], **kw)
+                want = ref.gather(g, *oracle_args(c), c.primal, ins=[c.pay_np], k=c.consts)
+                self.assertLess(rel_err(r.numpy(), want[0]), tol)
+                self.assertLess(rel_err(sq.numpy(), want[1]), tol)
+                jet, C = g.jet, c.C
+                ins_np = [want[0].astype(np.float32)]
+                lin = gsvk.Scatter(lambda r_, k: {e: r_[i % M] * (1 + 0.1 * (i % 7))
+                                                  for i, e in enumerate(jet)}, components=C)
+                sqr = gsvk.Scatter(
+                    lambda r_, k: [r_[i % M] for i in range(len(jet))], components=C,
+                    tap=lambda G, w, k: {cc: sum((G[i] * w[j] for i, (j, ce) in enumerate(jet)
+                                                  if ce == cc), 0.0) ** 2 for cc in range(C)})
+                out = dev.zeros(c.primal.shape)
+                for sc in (lin, sqr):
+                    sc(c.tpbs, c.x, out, ins=[r], accumulate=False)
+                    self.assertLess(rel_err(out.numpy(), ref.scatter(
+                        sc, *oracle_args(c), c.primal.shape, ins=ins_np)), tol)
+
+    def test_shared_inputs(self):
+        """An input the groups share is (n, w): read by every group's row."""
+        dev = self.dev
+        B = 6
+        c, tol, rng = case(dev, '2d_nonlinear')
+        grouped(dev, c, B, rng)
+        q_np = rng.standard_normal((c.n, 3)).astype(np.float32)
+        q = dev.tensor(q_np)
+        g = gsvk.Gather(lambda E, p, q, k: [E[0][1] * q[2] - p[0], E[1][0] + q[0] * p[1]],
+                        components=c.C)
+        out = dev.zeros((c.n, 2 * B))
+        g(c.tpbs, c.x, dev.tensor(c.primal), [out], ins=[c.payload, q], shared=[1])
+        want = ref.gather(g, *oracle_args(c), c.primal, ins=[c.pay_np, q_np], shared=[1])[0]
+        self.assertLess(rel_err(out.numpy(), want), TOL)
+        # Every input shared: the groups differ only through the primal.
+        g1 = gsvk.Gather(lambda E, q, k: [E[0][0] * q[1]], components=c.C)
+        o1 = dev.zeros((c.n, B))
+        g1(c.tpbs, c.x, dev.tensor(c.primal), [o1], ins=[q], shared=[0])
+        want = ref.gather(g1, *oracle_args(c), c.primal, ins=[q_np], shared=[0])[0]
+        self.assertLess(rel_err(o1.numpy(), want), TOL)
+        for tap in (None, lambda G, w, k: [G[0] * w[0] * w[2], G[1] * w[1]]):
+            if tap is None:
+                s = gsvk.Scatter(lambda p, q, k: {(0, 0): p[0] * q[1], (0, 1): q[2] - p[1]},
+                                 components=c.C)
+            else:
+                s = gsvk.Scatter(lambda p, q, k: [p[0] * q[1], q[2] - p[1]], components=c.C,
+                                 tap=tap)
+            o = dev.zeros(c.primal.shape)
+            s(c.tpbs, c.x, o, ins=[c.payload, q], shared=[1], accumulate=False)
+            want = ref.scatter(s, *oracle_args(c), c.primal.shape, ins=[c.pay_np, q_np],
+                               shared=[1])
+            self.assertLess(rel_err(o.numpy(), want), TOL)
+
+    def test_masked_keep(self):
+        """masked='keep': a masked sample's rows keep what they held."""
+        dev = self.dev
+        B = 11
+        c, _, rng = case(dev, '2d_tables_nan')
+        grouped(dev, c, B, rng)
+        nan = np.isnan(gsvk.unpack_encoded(c.x_np)).any(axis=1)
+        g = gsvk.Gather(lambda E, p, k: [E[0][0] + p[0], E[1][2]], components=c.C)
+        out = dev.tensor(np.full((c.n, 2 * B), 7.0, np.float32))
+        g(c.tpbs, c.x, dev.tensor(c.primal), [out], ins=[c.payload], masked='keep')
+        got = out.numpy()
+        want = ref.gather(g, *oracle_args(c), c.primal, ins=[c.pay_np])[0]
+        np.testing.assert_array_equal(got[nan], 7.0)
+        self.assertLess(rel_err(got[~nan], want[~nan]), TOL)
+
+
+class Identity(unittest.TestCase):
+    """The identity programs at K = 1 are gsvk.apply: the gather of E plus
+    the output row (masked rows kept) its accumulating forward, of E alone
+    its overwriting one; the default-tap scatter of the row its adjoint."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dev = device_under_test()
+
+    def test_equals_apply(self):
+        dev = self.dev
+        acc = gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)
+        put = gsvk.Gather(lambda E, k: [E[0][0]], components=1)
+        adj = gsvk.Scatter(lambda d, k: {(0, 0): d[0]}, components=1)
+        for name, C in (('1d_data', 1), ('1d_data', 37), ('2d_nonlinear', 4), ('3d_ns', 32),
+                        ('2d_tables_nan', 19), ('2d_unsorted', 3), ('1d_wrap', 5),
+                        ('3d_order1', 8), ('32d_order1', 6), ('8d', 2)):
+            with self.subTest(name, C=C):
+                c, _, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
+                tpb = c.tpbs[0]
+                P = dev.tensor((0.5 * rng.standard_normal((*c.primal.shape[:-1], C)))
+                               .astype(np.float32))
+                d0 = rng.standard_normal((c.n, C)).astype(np.float32)
+                for accumulate in (True, False):
+                    a, g = dev.tensor(d0), dev.tensor(d0)
+                    gsvk.apply(tpb, c.x, P, a, accumulate=accumulate)
+                    if accumulate:
+                        acc([tpb], c.x, P, [g], ins=[g], masked='keep')
+                    else:
+                        put([tpb], c.x, P, [g], masked='keep')
+                    self.assertLess(rel_err(g.numpy(), a.numpy()), 1e-6, ('fwd', accumulate))
+                    pa = dev.tensor(P.numpy())
+                    pg = dev.tensor(P.numpy())
+                    D = dev.tensor(d0)
+                    gsvk.apply(tpb, c.x, pa, D, adjoint=True, accumulate=accumulate)
+                    adj([tpb], c.x, pg, ins=[D], accumulate=accumulate)
+                    self.assertLess(rel_err(pg.numpy(), pa.numpy()), 1e-6, ('adj', accumulate))
+
+
 class Validation(unittest.TestCase):
 
     @classmethod
@@ -365,13 +494,33 @@ class Validation(unittest.TestCase):
             g(c.tpbs, c.x, P, [out], ins=[dev.zeros((c.n, 1))])
         with self.assertRaisesRegex(InvalidError, '0 inputs'):
             g(c.tpbs, c.x, P, [out])
-        with self.assertRaisesRegex(UnsupportedError, 'groups'):
-            g(c.tpbs, c.x, dev.zeros((9, 7, 4)), [out], **ok)
+        # Two groups: a per-group input has B w columns, a shared one w; the
+        # outputs B w.
+        P2, out2 = dev.zeros((9, 7, 4)), dev.zeros((c.n, 2))
+        with self.assertRaisesRegex(ShapeError, 'column 1'):
+            g(c.tpbs, c.x, P2, [out2], **ok)
+        with self.assertRaisesRegex(ShapeError, 'multiple of the 2 groups'):
+            g(c.tpbs, c.x, P2, [out2], ins=[dev.zeros((c.n, 3))])
+        with self.assertRaisesRegex(ShapeError, r'outs\[0\].*2 groups of 1'):
+            g(c.tpbs, c.x, P2, [out], ins=[c.payload], shared=[0])
+        with self.assertRaisesRegex(InvalidError, 'index into ins'):
+            g(c.tpbs, c.x, P2, [out2], ins=[c.payload], shared=[1])
+        with self.assertRaisesRegex(InvalidError, "'zero' or 'keep'"):
+            g(c.tpbs, c.x, P, [out], masked='nan', **ok)
+        # An output that is an input: with its shape, read per group (a
+        # shared row is every group's).
+        acc = gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=2)
+        d2 = dev.zeros((c.n, 2))
+        acc(c.tpbs, c.x, P2, [d2], ins=[d2])
+        acc(c.tpbs, c.x, P2, [d2], ins=[d2.view((c.n, 2))])
+        with self.assertRaisesRegex(InvalidError, 'overlaps ins'):
+            acc(c.tpbs, c.x, P2, [d2], ins=[d2], shared=[0])
         with self.assertRaisesRegex(ShapeError, 'multiple'):
             g(c.tpbs, c.x, dev.zeros((9, 7, 3)), [out], **ok)
-        with self.assertRaisesRegex(UnsupportedError, 'ndim'):
-            g([[b] * 9 for b in [c.tpbs[0][0]]], dev.zeros((c.n, 9), gsvk.ENCODED),
-              dev.zeros((2,) * 9 + (2,)), [out], **ok)
+        n33 = gsvk.MAX_NDIM + 1
+        with self.assertRaisesRegex(NdimError, f'{n33} dims, at most'):
+            g([[c.tpbs[0][0]] * n33], dev.zeros((c.n, n33), gsvk.ENCODED),
+              dev.zeros((1,) * n33 + (2,)), [out], **ok)
         with self.assertRaisesRegex(NdimError, 'dims'):
             g([c.tpbs[0][:1]], c.x, P, [out], **ok)
         bad = [[c.tpbs[0][0], gsvk.Basis1D(c.tpbs[0][1].coefficients, 1,
@@ -397,25 +546,51 @@ class Validation(unittest.TestCase):
 
 
 class Knobs(unittest.TestCase):
-    """Every build and path under forced knobs, in fresh processes."""
+    """Every build and path under forced knobs, in fresh processes: the
+    oracle cases with and without groups, masked rows kept, and the
+    identity programs against gsvk.apply under the same knobs. Each forced
+    path must show in the calls' variants (FEATURES)."""
 
     CODE = '''
         import numpy as np, gsvk, sys, zlib
         sys.path.insert(0, {repo!r})
         from tests.test_gather import case, program_gather, oracle_args
-        from tests.cases import scalars
+        from tests.cases import CASES, grouped, scalars
         from tests.common import device_under_test, rel_err
         from gsvk import reference as ref
+        from gsvk._kernel import kernel_for
+        from gsvk.gather import prog_kernel_for
         dev = device_under_test()
-        worst = 0.0
-        for name in ('2d_nonlinear', '3d_ns', '2d_tables_nan', '2d_16ch_jet64', '2d_dup_table'):
+        worst, feats = 0.0, set()
+
+        def note():
+            for p in prog_kernel_for(kernel_for(dev)).preps.values():
+                v = p.variant
+                feats.update(f for f, on in (
+                    ('smem', v['max_register_ch'] < v['max_cached_ch']),
+                    ('coalesce', v['coalesce_dual']),
+                    ('split', v['combo_split0'] * v['combo_split1'] > 1),
+                    ('dim0', v['dim0_cache']), ('queue', p.queue), ('grid_y', p.groups[1] > 1),
+                    ('fold', v['nact'] < v['ndim'])) if on)
+        for name, B in (('2d_nonlinear', 1), ('3d_ns', 1), ('2d_tables_nan', 1),
+                        ('2d_16ch_jet64', 1), ('2d_dup_table', 1), ('2d_nonlinear', 5),
+                        ('2d_tables_nan', 19), ('1d_data', 37), ('32d_order1', 3)):
             c, tol, rng = case(dev, name)
+            grouped(dev, c, B, rng)
             names, kw = scalars(dev, c)
             g = program_gather(c, names)
             M = g.widths[0]
-            r, sq = dev.zeros((c.n, M)), dev.zeros((c.n, 1))
-            g(c.tpbs, c.x, dev.tensor(c.primal), [r, sq], ins=[c.payload], **kw)
+            r, sq = dev.zeros((c.n, B * M)), dev.zeros((c.n, B))
+            P = dev.tensor(c.primal)
+            g(c.tpbs, c.x, P, [r, sq], ins=[c.payload], **kw)
             want = ref.gather(g, *oracle_args(c), c.primal, ins=[c.pay_np], k=c.consts)
+            errs = [rel_err(r.numpy(), want[0]), rel_err(sq.numpy(), want[1])]
+            nan = np.isnan(gsvk.unpack_encoded(c.x_np)).any(axis=1)
+            kr = dev.tensor(np.full((c.n, B * M), 7.0, np.float32))
+            g(c.tpbs, c.x, P, [kr, sq], ins=[c.payload], masked='keep', **kw)
+            got = kr.numpy()
+            errs += [float(np.abs(got[nan] - 7.0).max(initial=0.0)),
+                     rel_err(got[~nan], want[0][~nan])]
             jet, C = g.jet, c.C
             lin = gsvk.Scatter(lambda r_, k: {{e: r_[i % M] for i, e in enumerate(jet)}},
                                components=C)
@@ -425,43 +600,79 @@ class Knobs(unittest.TestCase):
                                                     ** 2 for cc in range(C)}})
             out = dev.zeros(c.primal.shape)
             ins_np = [want[0].astype(np.float32)]
-            errs = [rel_err(r.numpy(), want[0]), rel_err(sq.numpy(), want[1])]
             for s in (lin, sqr):
                 s(c.tpbs, c.x, out, ins=[r], accumulate=False)
                 errs.append(rel_err(out.numpy(), ref.scatter(s, *oracle_args(c), c.primal.shape,
                                                              ins=ins_np)))
+            note()
             worst = max([worst] + errs)
+        acc = gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)
+        adj = gsvk.Scatter(lambda d, k: {{(0, 0): d[0]}}, components=1)
+        for name, C in (('2d_tables_nan', 57), ('3d_ns', 8), ('32d_order1', 5)):
+            c, _, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
+            tpb = c.tpbs[0]
+            P = dev.tensor((0.5 * rng.standard_normal((*c.primal.shape[:-1], C)))
+                           .astype(np.float32))
+            d0 = rng.standard_normal((c.n, C)).astype(np.float32)
+            a, gd = dev.tensor(d0), dev.tensor(d0)
+            gsvk.apply(tpb, c.x, P, a)
+            acc([tpb], c.x, P, [gd], ins=[gd], masked='keep')
+            pa, pg, D = dev.zeros(P.shape), dev.zeros(P.shape), dev.tensor(d0)
+            gsvk.apply(tpb, c.x, pa, D, adjoint=True)
+            adj([tpb], c.x, pg, ins=[D])
+            note()
+            worst = max(worst, rel_err(gd.numpy(), a.numpy()), rel_err(pg.numpy(), pa.numpy()))
         print('WORST', worst)
+        print('FEATURES', dev.sm_count, *sorted(feats))
     '''
 
     def test_knob_grid(self):
         from tests.common import REPO
-        grid = [
-            {'GS_VK_TUNED_TILE_K': '1'},
-            {'GS_VK_TUNED_TILE_K': '2'},
-            {'GS_VK_TUNED_TILE_K': '2', 'GS_VK_TUNED_CA_MAX_NCH': '256'},
-            {'GS_VK_TUNED_TILE_K': '1', 'GS_VK_TUNED_CA_MAX_NCH': '0'},
-            {'GS_VK_TUNED_WG_SIZE': '64'},
-            {'GS_VK_TUNED_WG_SIZE': '128', 'GS_VK_TUNED_TILE_K': '2'},
-            {'GS_VK_TUNED_FORCE_CAS': '1'},
-            {'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'},
-            {'GS_VK_TUNED_GROUP_REDUCE': '0'},
-            {'GS_VK_TUNED_SMEM_CAP': '0'},
+        T = 'GS_VK_TUNED_'
+        grid = [                                    # (knobs, the paths they must take)
+            ({}, ()),
+            ({T + 'TILE_K': '1'}, ()),
+            ({T + 'TILE_K': '2'}, ()),
+            ({T + 'TILE_K': '2', T + 'CA_MAX_NCH': '256'}, ()),
+            ({T + 'TILE_K': '1', T + 'CA_MAX_NCH': '0'}, ()),
+            ({T + 'WG_SIZE': '64'}, ()),
+            ({T + 'WG_SIZE': '128', T + 'TILE_K': '2'}, ()),
+            ({T + 'FORCE_CAS': '1'}, ()),
+            ({T + 'FORCE_NO_SUBGROUP': '1'}, ()),
+            ({T + 'GROUP_REDUCE': '0'}, ()),
+            ({T + 'SMEM_CAP': '0'}, ()),
+            ({T + 'MAX_CACHED_CH': '6', T + 'MAX_REGISTER_CH': '2', T + 'WG_SIZE': '64'},
+             ('smem',)),
+            ({T + 'MAX_CACHED_CH': '3', T + 'MAX_REGISTER_CH': '1', T + 'TILE_K': '2',
+              T + 'WG_SIZE': '64'}, ('smem',)),
+            ({T + 'MAX_CACHED_CH': '3'}, ()),
+            ({T + 'CHUNK_SPLIT': '3', T + 'MAX_CACHED_CH': '2'}, ('grid_y',)),
+            ({T + 'COALESCE_DUAL': '1'}, ('coalesce',)),
+            ({T + 'COALESCE_DUAL': '0', T + 'COMBO_SPLIT': '1'}, ()),
+            ({T + 'COMBO_SPLIT': '4'}, ('split',)),
+            ({T + 'COMBO_SPLIT': '16', T + 'COALESCE_DUAL': '1'}, ('split', 'coalesce')),
+            ({T + 'DIM0_CACHE': '1'}, ('dim0',)),
+            ({T + 'DIM0_CACHE': '0'}, ()),
+            ({T + 'RESIDENCY': '1', T + 'WG_SIZE': '32', T + 'TILE_K': '1'}, ('queue',)),
         ]
-        for env in grid:
+        for env, paths in grid:
             with self.subTest(**env):
                 r = run_isolated(self.CODE.format(repo=str(REPO)), env)
                 self.assertEqual(r.returncode, 0, r.stderr[-3000:])
                 line = [ln for ln in r.stdout.splitlines() if ln.startswith('WORST')][-1]
                 self.assertLess(float(line.split()[1]), TOL, line)
+                feats = [ln for ln in r.stdout.splitlines() if ln.startswith('FEATURES')][-1]
+                sm, got = int(feats.split()[1]), set(feats.split()[2:])
+                want = {'fold', *paths} - ({'queue'} if sm == 0 else set())
+                self.assertEqual(want - got, set(), feats)
 
 
 class Abi(unittest.TestCase):
     """Host constants vs the committed gather / scatter SPIR-V (no GPU)."""
 
-    FWD = ('kernel_fit_fwd',)
-    ADJ = ('kernel_fit_adj', 'kernel_fit_adj_af', 'kernel_fit_adj_nosg', 'kernel_fit_adj_af_nosg',
-           'kernel_fit_adj_grp', 'kernel_fit_adj_af_grp')
+    FWD = ('kernel_gather',)
+    ADJ = ('kernel_scatter', 'kernel_scatter_af', 'kernel_scatter_nosg', 'kernel_scatter_af_nosg',
+           'kernel_scatter_grp', 'kernel_scatter_af_grp')
 
     @staticmethod
     def glsl_name(field: str) -> str:
@@ -471,21 +682,26 @@ class Abi(unittest.TestCase):
     def test_bindings(self):
         from gsvk import _abi as A
         from tests.test_abi import _kinds, reflect
-        kinds = _kinds(A._FIT_BINDINGS)
+        kinds = _kinds(A._PROG_BINDINGS)
+        self.assertEqual(len(kinds), A.PROG_QUEUE_BINDING + 1)
         for spv in self.FWD + self.ADJ:
             with self.subTest(spv):
-                # The forward declares every binding; the adjoint not its outputs
-                # (10) nor the forward's in2 (11): its in2 is binding 2.
-                want = kinds if spv in self.FWD else {i: kinds[i] for i in range(10)}
+                # The gather declares every binding; the scatter not the
+                # gather's out1 (10) nor its in2 (11): the scatter's in2 is
+                # binding 2.
+                want = (kinds if spv in self.FWD
+                        else {i: t for i, t in kinds.items() if i not in (10, 11)})
                 self.assertEqual(reflect(spv)['bindings'], want)
 
     def test_spec_ids(self):
-        """Every spec id a fit module declares is the host's field at that id;
-        the adjoint declares all but the outputs' widths, the forward all but
-        the scatter's."""
+        """Every spec id a module declares is the host's field at that id;
+        the gather declares all but the scatter's (cluster add, full
+        subgroups, runs, the linear tap), the scatter all but the gather's
+        staging (coalesce, combo split, the inputs loaded before the walk)."""
         from gsvk import _abi as A
         from tests.test_abi import reflect
-        want = {i: self.glsl_name(f) for f, i in A.FIT_SPEC}
+        self.assertEqual(len(set(A.PROG_SPEC_IDS)), len(A.PROG_SPEC_IDS))
+        want = {i: self.glsl_name(f) for f, i in A.PROG_SPEC}
         want[3] = '?'                       # WG_SIZE: the WorkgroupSize builtin, unnamed
         for spv in self.FWD + self.ADJ:
             with self.subTest(spv):
@@ -494,10 +710,10 @@ class Abi(unittest.TestCase):
                 spec = r['spec']
                 self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
                 missing = set(want) - set(spec)
-                self.assertEqual(missing, {66, 137} if spv in self.ADJ else {6, 21, 28})
+                self.assertEqual(missing, {13, 14, 15, 281} if spv in self.ADJ else {6, 21, 28, 212})
 
     def test_nan_preserve_strip(self):
-        """The fit modules declare the IEEE-exact mode, and strip_nan_preserve
+        """The gather and scatter modules declare the IEEE-exact mode, and strip_nan_preserve
         removes exactly its capability and execution-mode instructions."""
         import struct
         from gsvk._pipeline import _load_spv, strip_nan_preserve
@@ -511,8 +727,8 @@ class Abi(unittest.TestCase):
                     found.append(op)
                 i += n
             return found
-        for name in ('kernel_fit_fwd', 'kernel_fit_adj', 'kernel_fit_adj_af_grp',
-                     'kernel_fit_adj_nosg'):
+        for name in ('kernel_gather', 'kernel_scatter', 'kernel_scatter_af_grp',
+                     'kernel_scatter_nosg'):
             spv = _load_spv(name)
             self.assertEqual(sorted(marks(spv)), [16, 17], name)
             out = strip_nan_preserve(spv)
@@ -551,10 +767,10 @@ class Abi(unittest.TestCase):
         used = {i[0] for t in (g.tape, s.tape, s.tap_tape, sq.tap_tape) for i in t.instrs}
         arith = {v for v in _trace._ARITH.values()}
         self.assertEqual(arith - used, set())                      # every op is exercised
-        mods = {'gather': _spirv.splice(_load_spv('kernel_fit_fwd'),
+        mods = {'gather': _spirv.splice(_load_spv('kernel_gather'),
                                         fwd=(g.tape.instrs, g.tape.literals))}
         for name, prog in (('scatter', s), ('square', sq)):
-            mods[name] = _spirv.splice(_load_spv('kernel_fit_adj_af_grp'),
+            mods[name] = _spirv.splice(_load_spv('kernel_scatter_af_grp'),
                                        adj=(prog.tape.instrs, prog.tape.literals),
                                        tap_tape=(prog.tap_tape.instrs, prog.tap_tape.literals))
         val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
@@ -569,37 +785,40 @@ class Abi(unittest.TestCase):
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f'{name}: {r.stdout}{r.stderr}')
 
-    def test_pack_fit_tables(self):
-        """The decode below is the shader's fit_opvar / fit_vdeg / fit_nvar / fit_jop / fit_jch."""
+    def test_pack_prog_tables(self):
+        """The decode below is the shader's prog_opvar / prog_vdeg / prog_nvar /
+        prog_jop / prog_jch, over every dim (MAX_NDIM) and op."""
         from gsvk import _abi as A
         rng = np.random.default_rng(0)
-        ndim, n_ops = 8, 16
+        ndim, n_ops = A.MAX_NDIM, A.PROG_MAX_OPS
         vdeg = [list(rng.integers(1, 16, rng.integers(1, 5))) for _ in range(ndim)]
         opvar = [[int(rng.integers(0, len(vdeg[d]))) for d in range(ndim)] for _ in range(n_ops)]
-        jet = [(int(rng.integers(0, 16)), int(rng.integers(0, 16))) for _ in range(64)]
-        w = A.pack_fit_tables(opvar, vdeg, jet)
+        jet = [(int(rng.integers(0, 16)), int(rng.integers(0, 16))) for _ in range(A.PROG_MAX_JET)]
+        w = A.pack_prog_tables(opvar, vdeg, jet)
+        self.assertEqual(set(w), {f for f, _ in A.PROG_SPEC if f.startswith(
+            ('prog_nvar_', 'prog_opvar_', 'prog_vdeg_', 'prog_jetw_'))})
         for j in range(n_ops):
             for d in range(ndim):
-                e = j * 8 + d
-                self.assertEqual((w[f'fit_opvar_{e // 16}'] >> (2 * (e & 15))) & 3, opvar[j][d])
+                e = j * 32 + d
+                self.assertEqual((w[f'prog_opvar_{e // 16}'] >> (2 * (e & 15))) & 3, opvar[j][d])
         for d in range(ndim):
-            self.assertEqual(((w['fit_nvar'] >> (2 * d)) & 3) + 1, len(vdeg[d]))
+            self.assertEqual(((w[f'prog_nvar_{d // 16}'] >> (2 * (d & 15))) & 3) + 1, len(vdeg[d]))
             for v, g in enumerate(vdeg[d]):
                 e = d * 4 + v
-                self.assertEqual((w[f'fit_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15, g)
+                self.assertEqual((w[f'prog_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15, g)
         for e, (op, ch) in enumerate(jet):
-            b = (w[f'fit_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
+            b = (w[f'prog_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
             self.assertEqual((b & 15, b >> 4), (op, ch))
         for v in w.values():
             self.assertTrue(-2 ** 31 <= v < 2 ** 31)
 
     def test_grouped_builds_have_no_integer_reductions(self):
-        """The grouped fit adjoint classifies with ballots, shuffles and votes
+        """The grouped scatter classifies with ballots, shuffles and votes
         only: no integer subgroup reductions, the source of the NVIDIA 595
         REDUX fault (TUNING §1.11)."""
         from importlib.resources import files
         integer_reductions = {349, 351, 353, 354, 356, 357, 359, 360, 361}
-        for spv in ('kernel_fit_adj_grp', 'kernel_fit_adj_af_grp'):
+        for spv in ('kernel_scatter_grp', 'kernel_scatter_af_grp'):
             data = (files('gsvk') / 'shaders' / 'spirv' / f'{spv}.spv').read_bytes()
             words = memoryview(data).cast('I')
             found, i = set(), 5

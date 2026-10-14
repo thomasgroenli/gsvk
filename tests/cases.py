@@ -87,6 +87,19 @@ CASES = {
                          program=lambda E, p, k: [E[0][0] * E[1][0] - p[0]], P=1,
                          tables=[np.array([[0, 1, 3], [2, 2, 1]], np.int32),
                                  np.array([[0, 1, 2]], np.int32)]),
+    # MAX_NDIM dims, three active (unsorted orders: the host sorts them) and
+    # 29 of order 1 folded into per-tpb tails, two of them with a second
+    # piece in some tpb.
+    '32d_order1': dict(extents=(5, 2, 4, 2, 6) + (1,) * 27, orders=(3, 1, 2, 1, 4) + (1,) * 27,
+                       C=2, n=1000, P=2,
+                       variants=[[0] * 32, [1] + [0] * 31, [0] * 3 + [1] + [0] * 28,
+                                 [0] * 31 + [2]],
+                       program=lambda E, p, k: [E[0][0] * E[1][1] - E[2][0] - p[0],
+                                                E[3][1] + E[2][1] * E[0][1] - p[1]]),
+    # Eight active dims: deep combo odometer (384 combos a sample).
+    '8d': dict(extents=(4, 3, 3, 3, 3, 3, 3, 3), orders=(3,) + (2,) * 7, C=1, n=400,
+               variants=[[0] * 8, [0] * 7 + [1]], P=1,
+               program=lambda E, p, k: [E[0][0] - E[1][0] ** 2 - p[0]]),
 }
 
 
@@ -121,9 +134,21 @@ def make_case(dev, rng, extents, orders, C, n, variants, program, P=0, consts=No
         tpbs=[[bases[(d, v)] for d, v in enumerate(row)] for row in variants],
         x=dev.tensor(x), payload=None if pay is None else dev.tensor(pay),
         primal=(0.5 * rng.standard_normal((*extents, C))).astype(np.float32),
-        program=program, consts=dict(consts or {}), C=C, n=n, P=P,
+        program=program, consts=dict(consts or {}), C=C, n=n, P=P, B=1,
         coefs=[[pieces[(d, v)] for d, v in enumerate(row)] for row in variants],
         strides=strides, tables=tabs, x_np=x, pay_np=pay)
+
+
+def grouped(dev, case, B: int, rng):
+    """The case with B groups: a primal of B x C channels, a per-group
+    payload (n, B x P)."""
+    case.B = B
+    case.primal = (0.5 * rng.standard_normal((*case.primal.shape[:-1], B * case.C))) \
+        .astype(np.float32)
+    if case.P:
+        case.pay_np = rng.standard_normal((case.n, B * case.P)).astype(np.float32)
+        case.payload = dev.tensor(case.pay_np)
+    return case
 
 
 def scalars(dev, case):

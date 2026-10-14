@@ -1,9 +1,9 @@
 /* gsvk scatter, declarations: the adjoint aggregator spec constants, the
  * per-sample layout constants and the scattered-to buffer at binding 1.
- * Shared by the apply adjoint and the fit adjoint, which include it right
- * after kernel_apply_common.glsl and declare their own binding 2 next;
- * kernel_apply_scatter.glsl follows. Textual include: the apply adjoint
- * builds to the same SPIR-V as when this text was inline. */
+ * Shared by the apply adjoint and the scatter (kernel_scatter), which
+ * include it right after kernel_apply_common.glsl and declare their own
+ * binding 2 next; kernel_apply_scatter.glsl follows. Textual include: the
+ * apply adjoint builds to the same SPIR-V as when this text was inline. */
 
 /* Adjoint atomic-add aggregator. Picker-chosen by the host based on
  * n_channels (and disabled entirely when the device doesn't expose

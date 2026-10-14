@@ -1,6 +1,6 @@
 # gsvk core — design
 
-**Status: every decision ruled (2026-10-13, §9). Phase 1 built (§7.1) and through its gate (§7.2); not merged.**
+**Status: every decision ruled (2026-10-13, §9; decision 5 settled 2026-10-14). Phase 1 built (§7.1) and through its gate (§7.2); phase 2 built (§7.3) and measured (§7.4): `apply` is pruned on branch `prune-apply`. Not merged.**
 
 The owner's rule (2026-10-12): gsvk's kernels are **programmable gather and
 scatter through tpbs**. Everything else belongs at a higher level. The aim
@@ -455,6 +455,91 @@ measured equal.**
   layer, `Kron`) call the identity program. Otherwise `apply` stays,
   with the rows that keep it recorded.
 
+### 7.3 Phase 2 as built (2026-10-13)
+
+gsvk branch `phase2`; rowsolve needs no change.
+
+- **The channel loop.** B groups of K components run through apply's
+  loop: chunks of groups over grid y (`CHUNK_SPLIT`) with a tail chunk,
+  a register tier and a shared-memory tier (`MAX_CACHED_CH`,
+  `MAX_REGISTER_CH`). The gather's tiers count groups, a group's jet being
+  its accumulators; the scatter's count channels. The default tap through
+  one tpb scatters as apply's adjoint does (per channel the sum of its G
+  entries times the weight, both tiers); a tap program keeps each group's
+  G in registers (register tier only).
+- **The dims.** ndim to 32. The host sorts dims by descending order, as
+  apply; the order-1 dims fold into a factor per tpb as a sample loads
+  (TUNING §9.3 said this needed per-tpb tails: they are there now). The
+  forward's `DIM0_CACHE`, `COMBO_SPLIT` and `COALESCE_DUAL` (the staged
+  store, where the programs run cooperatively over the tile), and the
+  adjoint's `CLUSTER_ADD`, `RUNS`, `SG_FULL`, chunk queue and residency
+  cap, are apply's, chosen by apply's knob functions.
+- **The call:** `shared=` (inputs every group reads) and, on `Gather`,
+  `masked='zero' | 'keep'`. Outputs and per-group inputs are `(n, B·w)`.
+- **Kernels renamed:** `kernel_gather` (one build) and `kernel_scatter`
+  (apply's adjoint's six), with their per-chunk fragments,
+  `kernel_prog_common.glsl` and `kernel_prog_samples.glsl`;
+  `_fitkernel.py` is `_progkernel.py`. 27 SPIR-V modules, as before.
+- **Found by measuring against apply** (§7.4 has the sweep):
+  - the program's input columns load through a generated `prog_inputs`,
+    in batches ahead of the programs that read them; the store phase
+    issued one dependent load at a time;
+  - variant 0's coefficient offset comes from apply's meta, so a call
+    whose dims have one piece each never reads the program meta UBO
+    (0.4–2 µs a dispatch);
+  - the chunk's primal base is computed once a combo, as apply's, so loads
+    take immediate offsets (3D 4 ch +4% → +1%);
+  - the host keeps a validated-call cache, as apply's: a repeated call
+    costs 0.5–0.9 µs more than an apply instead of 24 µs. A 1D call with
+    one piece binds it directly, without the concat.
+- **Tests:** `Groups` (B up to 70, shared inputs, `masked='keep'`),
+  `Identity` (the identity programs against `gsvk.apply`), MAX_NDIM and
+  8-dim cases, and a knob grid of 22 forced configurations that each must
+  show their path in the calls' variants (shared-memory tier, coalesced
+  store, combo split, dim-0 cache, chunk queue, grid y, folded dims).
+  The bench is `bench/bench_identity.py`: both on one problem in one
+  process, interleaved.
+
+### 7.4 Phase 2's measurement (2026-10-13/14): apply is pruned
+
+`bench/bench_identity.py` runs apply and the identity programs on one
+problem in one process, interleaved (ABBA windows), with GPU timestamps
+for both: bench_apply's sweep (ndim 1–4; 4, 32 and 256 channels; 1, 16,
+64 and 256 samples per cell; 1e6 sorted samples, order 4; sync and async),
+the accumulating forms (apply's default) and the overwriting ones, and
+the many-channel case. Ratios are identity / apply, GPU time.
+
+- **RTX 3090, the 178 rows whose windows spread ≤ 5%** (of 288): median
+  0.989, 10th percentile 0.948, 90th 1.017; 20 rows below 0.95, 145 in
+  0.95–1.03, 13 above. The forward at 32 and 256 channels in 2D and 3D is
+  the identity's best (0.89–0.93).
+- **The rows that stay slower,** in every run, with tight windows:
+
+  | Rows | Ratio |
+  |---|---|
+  | 1D forward, accumulating, 32 ch, 16–256 per cell | 1.09–1.12 |
+  | 1D adjoint, 256 per cell, 4 and 256 ch, both forms | 1.10–1.15 |
+  | 4D forward, 4 ch, 15–244 per cell, both forms | 1.05–1.09 |
+  | 2D forward, accumulating, 256 ch, 64 per cell | 1.03 |
+
+  Both take the same variant on every problem; the differences are code
+  (TUNING §9.7): where the accumulating forward's input loads go (a knob
+  each way wins somewhere), the walk's address arithmetic in 4D, and the
+  1D adjoint's per-group arithmetic in a 40 µs kernel.
+- **Many channels** (1D along axis 0 of a 100⁴ grid, 10⁶ channels, 100
+  samples, 400 MB each way): 0.97–1.007 on the 3090 in all eight rows
+  (forward 5.3 ms accumulating, 3.3 ms overwriting; adjoint 22 ms); 0.98–1.02
+  async on the A6000.
+- **The A6000's sweep is not a measurement:** another user's jobs shared
+  the card that night, and most of its windows spread past 10%. Its slow
+  rows are to be rerun on a free card.
+- **llvmpipe** (1e5 samples; a fallback and CI device, not a target):
+  1.1–1.8×, the same variants; Mesa / LLVM's code for these modules.
+- **Ruled (owner, 2026-10-14):** the rows are not slow enough to keep a
+  second kernel family. Apply is pruned (branch `prune-apply`); its
+  callers use the identity programs, and the rows above are the
+  programmable kernels' tuning items.
+
 **Phase 3 (optional).** `Map` as a gather with no tpbs: one per-sample
 program kernel with optional stencil and reductions. It only pays if it
 runs as `Map` does now, at copy bandwidth (MAP §4).
@@ -495,7 +580,10 @@ runs as `Map` does now, at copy bandwidth (MAP §4).
    time, unbounded); an input marked shared or per group at the call.
 4. **`Map` stays in the core.**
 5. **`apply` is dropped if phase 2 measures the identity program equal;**
-   otherwise it stays, with the rows that keep it recorded.
+   otherwise it stays, with the rows that keep it recorded. Settled
+   2026-10-14 (§7.4): equal on balance, with a few rows 3–15% slower on
+   the 3090; the owner judged those not enough to keep it. It is pruned,
+   and the rows are tuning items.
 6. **The capture hook:** generic replay hooks in place of the Fit's (their
    exact form is E).
 7. **Phase order:** phase 1 now; phase 2 next, on its own branch, gated on

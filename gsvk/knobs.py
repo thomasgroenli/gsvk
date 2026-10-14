@@ -150,7 +150,7 @@ def _max_wgs_env() -> int | None:
 
 
 def max_workgroups(device_max: int) -> int:
-    """Most apply / fit workgroups along x: the device's
+    """Most apply / gather / scatter workgroups along x: the device's
     maxComputeWorkGroupCount[0], or GS_VK_TUNED_MAX_WGS below it. Callers
     dispatch the natural count (one chunk per workgroup) up to this, and the
     grid-stride loop covers the rest. Striding hands a workgroup chunks a

@@ -172,9 +172,17 @@ const bool USE_SMEM = (SMEM_FLOATS > 1);
  * the register-only path at small n_ch) the spec const folds out the
  * whole block and the size-1 dummy `acc_smem` slot is never touched. */
 const int MAX_SMEM_CH = MAX_CACHED_CH - MAX_REGISTER_CH;
+#ifdef ACC_SM_WIDTH
+/* An includer with ACC_SM_WIDTH floats per shared-memory-tier slot (the
+ * gather: a group's jet) sizes the tier by it; apply's build is unchanged. */
+const int ACC_SMEM_SIZE = (MAX_SMEM_CH > 0)
+    ? TILE_K * MAX_SMEM_CH * ACC_SM_WIDTH * int(WG_SIZE)
+    : 1;
+#else
 const int ACC_SMEM_SIZE = (MAX_SMEM_CH > 0)
     ? TILE_K * MAX_SMEM_CH * int(WG_SIZE)
     : 1;
+#endif
 shared float acc_smem[ACC_SMEM_SIZE];
 #define ACC_SM(K, SI) acc_smem[(K) * MAX_SMEM_CH * int(WG_SIZE) + (SI) * int(WG_SIZE) + int(tid)]
 
@@ -187,7 +195,11 @@ shared float acc_smem[ACC_SMEM_SIZE];
  * start on chunks far behind the queue. One counter per grid row y, zeroed
  * before each dispatch. 0: the grid-stride loop. */
 layout(constant_id = 30) const int QUEUE = 0;
+#ifdef QUEUE_BINDING   /* an includer that has binding 6 for something else */
+layout(set = 0, binding = QUEUE_BINDING, std430) buffer QueueBuffer { uint queue[]; };
+#else
 layout(set = 0, binding = 6, std430) buffer QueueBuffer { uint queue[]; };
+#endif
 shared uint s_queue_next;
 
 /* The workgroup's next chunk_base. Every invocation calls it, in uniform

@@ -1,19 +1,19 @@
 """Programs as straight-line SPIR-V, spliced into the prebuilt modules.
 
-The fit and map shaders call stub functions where a program runs
-(kernel_fit_fwd's ``fit_prog``, kernel_fit_adj's ``fit_prog_adj`` and
-``fit_prog_tap``, kernel_map's ``map_prog``). At pipeline creation this
-module replaces each stub's body with the tape's instructions, one SPIR-V
+The programmable shaders call stub functions where a program runs
+(kernel_gather's ``prog_gather`` and ``prog_inputs``, kernel_scatter's
+``prog_scatter`` and ``prog_tap``, kernel_map's ``map_prog``). At pipeline creation this module
+replaces each stub's body with the tape's instructions, one SPIR-V
 instruction (or a short sequence) per tape instruction, in SSA form: the
-tape's registers become SPIR-V ids. The
-driver then sees straight-line code whatever the program, so no unrolling
-decision stands between a program and its compiled form (on NVIDIA 595 a
-tape interpreter stops unrolling once its dispatch chain times the tape
-length passes a threshold; see docs/TUNING.md §9).
+tape's registers become SPIR-V ids. The driver then sees straight-line
+code whatever the program, so no unrolling decision stands between a
+program and its compiled form (on NVIDIA 595 a tape interpreter stops
+unrolling once its dispatch chain times the tape length passes a
+threshold; see docs/TUNING.md §9).
 
-The tapes come from gsvk/_trace.py (Tape.instrs, Tape.literals, and
-tap_phase for the per-tap words); the semantics are _trace._EVAL's, with the
-modules IEEE-exact (SignedZeroInfNanPreserve, kernel_fit_common.glsl).
+The tapes come from gsvk/_trace.py (Tape.instrs, Tape.literals); the
+semantics are _trace._EVAL's, with the modules IEEE-exact
+(SignedZeroInfNanPreserve, kernel_prog_common.glsl).
 """
 
 from __future__ import annotations
@@ -37,9 +37,10 @@ _StorageBuffer, _Function = 12, 7
 _RoundEven, _FAbs, _FSign, _Sin, _Cos, _Atan2, _Pow, _Exp, _Log = 2, 4, 6, 13, 14, 25, 26, 27, 28
 _Sqrt, _InverseSqrt, _FMin, _FMax = 31, 32, 37, 40
 
-_STUBS = {'fwd': 'fit_prog(', 'adj': 'fit_prog_adj(', 'tap': 'fit_prog_tap(', 'map': 'map_prog('}
-_BUFFERS = {'in0': 'In0Buffer', 'in1': 'In1Buffer', 'in2': 'In2Buffer', 'out0': 'Out0Buffer',
-            'out1': 'Out1Buffer'}
+_STUBS = {'fwd': 'prog_gather(', 'fin': 'prog_inputs(', 'adj': 'prog_scatter(',
+          'tap': 'prog_tap(', 'map': 'map_prog('}
+_IN_OPS = {T.OP_LDP: 0, T.OP_LDA: 1, T.OP_LDS: 2}     # a tape's input loads: input n
+_BUFFERS = {'in0': 'In0Buffer', 'in1': 'In1Buffer', 'in2': 'In2Buffer'}
 
 
 def _string(words) -> str:
@@ -80,7 +81,7 @@ class _Module:
                 self.consts.setdefault((x[1], x[3]), x[2])
         self.ty = ty
         # Buffers: block struct (OpName) -> StorageBuffer pointer -> variable;
-        # the fit's by their names in the tapes.
+        # the programs' inputs by their names in the tapes.
         ptr = {x[1]: x[3] for x in self.ins if x[0] == _OpTypePointer and x[2] == _StorageBuffer}
         self.blocks = {}
         for x in self.ins:
@@ -260,40 +261,58 @@ class _Body:
         raise AssertionError(f'no SPIR-V for opcode {op}')
 
 
-def _tape_body(m: _Module, instrs, literals, phase: str, params) -> list:
-    """The per-sample phase: 'fwd' (fit_prog: E, K, i0, i1, i2, o0, o1) or
-    'adj' (fit_prog_adj: K, i0, i1, i2, G). LDP / LDA / LDS a load column a of
-    the sample's row in input 0 / 1 / 2, STS / ST1 a store column a of
-    output 0 / 1, STG a writes G[a], LDK a reads the scalar K[a]."""
+def input_slots(instrs) -> list:
+    """The (input, column) pairs a tape reads, in the order of the gather's
+    P array (prog_inputs)."""
+    return sorted({(_IN_OPS[op], a) for op, _, a, _ in instrs if op in _IN_OPS})
+
+
+def _inputs_body(m: _Module, pre, params) -> list:
+    """The gather's input loads (prog_inputs: i0, i1, i2, P): P[i] =
+    column a of the group's row in input n, for (n, a) = pre[i]."""
+    b = _Body(m)
+    rows = [b.emit(_OpLoad, m.ty['uint'], x) for x in params[:3]]
+    P = params[3]
+    for i, (n, a) in enumerate(pre):
+        v = b.load('sb_float', *b.buf(f'in{n}', rows[n], a))
+        b.store('fn_float', P, m.const('int', i), value=v)
+    return b.out
+
+
+def _tape_body(m: _Module, instrs, literals, phase: str, params, pre=()) -> list:
+    """The per-sample phase: 'fwd' (prog_gather: E, P, Kv, O0, O1) or 'adj'
+    (prog_scatter: Kv, i0, i1, i2, G). LDP / LDA / LDS a load column a of the
+    group's row in input 0 / 1 / 2: the scatter's from the buffer, the
+    gather's from P, which prog_inputs filled (slot pre.index((n, a))). STS /
+    ST1 a write O0[a] / O1[a], the group's output values, STG a writes G[a],
+    LDK a reads the scalar Kv[a]."""
     b = _Body(m)
     u = m.ty['uint']
     if phase == 'fwd':
-        jet, K = params[:2]
-        rows = [b.emit(_OpLoad, u, x) for x in params[2:7]]
+        jet, P, K, O0, O1 = params
         G = None
+        slot = {e: i for i, e in enumerate(pre)}
     else:
         jet, K, G = None, params[0], params[4]
-        rows = [b.emit(_OpLoad, u, x) for x in params[1:4]] + [None, None]
-    i0, i1, i2, o0, o1 = rows
+        i0, i1, i2 = (b.emit(_OpLoad, u, x) for x in params[1:4])
+        O0 = O1 = None
     reg = {}
     zero = m.fconst(0.0)
     for op, dst, a, bb in instrs:
         if op == T.OP_STS:
-            b.store('sb_float', *b.buf('out0', o0, a), value=reg[bb])
+            b.store('fn_float', O0, m.const('int', a), value=reg[bb])
         elif op == T.OP_ST1:
-            b.store('sb_float', *b.buf('out1', o1, a), value=reg[bb])
+            b.store('fn_float', O1, m.const('int', a), value=reg[bb])
         elif op == T.OP_STG:
             b.store('fn_float', G, m.const('int', a), value=reg[bb])
         elif op == T.OP_STQ:
             pass
         elif op == T.OP_LDE:
             reg[dst] = b.load('fn_float', jet, m.const('int', a))
-        elif op == T.OP_LDP:
-            reg[dst] = b.load('sb_float', *b.buf('in0', i0, a))
-        elif op == T.OP_LDA:
-            reg[dst] = b.load('sb_float', *b.buf('in1', i1, a))
-        elif op == T.OP_LDS:
-            reg[dst] = b.load('sb_float', *b.buf('in2', i2, a))
+        elif op in _IN_OPS and phase == 'fwd':
+            reg[dst] = b.load('fn_float', P, m.const('int', slot[(_IN_OPS[op], a)]))
+        elif op in _IN_OPS:
+            reg[dst] = b.load('sb_float', *b.buf(f'in{_IN_OPS[op]}', (i0, i1, i2)[_IN_OPS[op]], a))
         elif op == T.OP_LDK:
             reg[dst] = b.load('fn_float', K, m.const('int', a))
         elif op == T.OP_LIT:
@@ -306,9 +325,9 @@ def _tape_body(m: _Module, instrs, literals, phase: str, params) -> list:
 
 
 def _tap_tape_body(m: _Module, instrs, literals, params) -> list:
-    """A traced tap program (fit_prog_tap: G, W, K, D): LDE a loads G[a], LDA
-    a the tap's weight in op a (W[a]), LDK a the scalar K[a]; STS c adds the
-    value to D[c], the tap's scatter value for channel c."""
+    """A traced tap program (prog_tap: G, W, Kv, D): LDE a loads G[a], LDA
+    a the tap's weight in op a (W[a]), LDK a the scalar Kv[a]; STS c adds
+    the value to D[c], the tap's scatter value for component c."""
     b = _Body(m)
     G, W, K, D = params
     reg = {}
@@ -374,13 +393,16 @@ def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
 
 def splice(spv: bytes, fwd=None, adj=None, tap_tape=None) -> bytes:
     """The module with its program stubs replaced: fwd / adj / tap_tape are
-    the (instrs, literals) of a Tape (gsvk/_trace.py): a gather's program, a
-    scatter's per-sample program and its tap program."""
+    the (instrs, literals) of a Tape (gsvk/_trace.py): a gather's program
+    (its input loads go to prog_inputs, in input_slots order), a scatter's
+    per-sample program and its tap program."""
     m = _Module(spv)
     if tap_tape is not None:
         m.replace_body(_STUBS['tap'], lambda p: _tap_tape_body(m, tap_tape[0], tap_tape[1], p))
     if fwd is not None:
-        m.replace_body(_STUBS['fwd'], lambda p: _tape_body(m, fwd[0], fwd[1], 'fwd', p))
+        pre = input_slots(fwd[0])
+        m.replace_body(_STUBS['fin'], lambda p: _inputs_body(m, pre, p))
+        m.replace_body(_STUBS['fwd'], lambda p: _tape_body(m, fwd[0], fwd[1], 'fwd', p, pre))
     if adj is not None:
         m.replace_body(_STUBS['adj'], lambda p: _tape_body(m, adj[0], adj[1], 'adj', p))
     return m.bytes()

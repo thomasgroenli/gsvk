@@ -22,8 +22,9 @@ grouped scatter, which also needs subgroup shuffle and ballot). The host
 loads the first of _grp, plain, _nosg whose declared subgroup operations
 the device supports.
 
-Gather and Scatter (gsvk/gather.py) are kernel_fit_fwd and kernel_fit_adj.
-The gather shares the apply includes plus kernel_fit_common.glsl and has
+Gather and Scatter (gsvk/gather.py) are kernel_gather and kernel_scatter,
+apply's forward and adjoint with programs: they share apply's includes
+plus kernel_prog_common.glsl and kernel_prog_samples.glsl. The gather has
 one build; its program stub is replaced at pipeline creation
 (gsvk/_spirv.py). The scatter also includes the apply adjoint's scatter
 (kernel_apply_scatter_head.glsl, kernel_apply_scatter.glsl,
@@ -56,13 +57,13 @@ VARIANTS = [
     ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_grp', ['-DSG_GROUP']),
     ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_af_grp', ['-DUSE_ATOMIC_FLOAT',
                                                                   '-DSG_GROUP']),
-    ('kernel_fit_fwd',           'kernel_fit_fwd',           []),
-    ('kernel_fit_adj',           'kernel_fit_adj',           []),
-    ('kernel_fit_adj',           'kernel_fit_adj_af',        ['-DUSE_ATOMIC_FLOAT']),
-    ('kernel_fit_adj',           'kernel_fit_adj_nosg',      ['-DNO_SUBGROUP']),
-    ('kernel_fit_adj',           'kernel_fit_adj_af_nosg',   ['-DUSE_ATOMIC_FLOAT', '-DNO_SUBGROUP']),
-    ('kernel_fit_adj',           'kernel_fit_adj_grp',       ['-DSG_GROUP']),
-    ('kernel_fit_adj',           'kernel_fit_adj_af_grp',    ['-DUSE_ATOMIC_FLOAT', '-DSG_GROUP']),
+    ('kernel_gather',            'kernel_gather',            []),
+    ('kernel_scatter',           'kernel_scatter',           []),
+    ('kernel_scatter',           'kernel_scatter_af',        ['-DUSE_ATOMIC_FLOAT']),
+    ('kernel_scatter',           'kernel_scatter_nosg',      ['-DNO_SUBGROUP']),
+    ('kernel_scatter',           'kernel_scatter_af_nosg',   ['-DUSE_ATOMIC_FLOAT', '-DNO_SUBGROUP']),
+    ('kernel_scatter',           'kernel_scatter_grp',       ['-DSG_GROUP']),
+    ('kernel_scatter',           'kernel_scatter_af_grp',    ['-DUSE_ATOMIC_FLOAT', '-DSG_GROUP']),
     ('kernel_map',               'kernel_map',               []),
     ('kernel_encode_tuned',      'kernel_encode_tuned',      []),
     ('kernel_count_tuned',       'kernel_count_tuned',       []),

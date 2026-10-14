@@ -2,15 +2,17 @@
 (docs/CORE.md §3.1).
 
     g = gsvk.Gather(fn, components=4, k=('nu',))
-    g(tpbs, x, primal, outs, ins=(), k=S, at={'nu': 0})
-    # per sample s:  E[j][c] = (A_j primal[..., c])(x_s)          c < K
-    #                outs[o][s] = fn(E, *[t[s] for t in ins], k)[o]
+    g(tpbs, x, primal, outs, ins=(), k=S, at={'nu': 0}, shared=(), masked='zero')
+    # per sample s and group b:
+    #   E[j][c] = (A_j primal[..., b K + c])(x_s)                  c < K
+    #   outs[o][s, b W_o : (b + 1) W_o] = fn(E, *[t[s] for t in ins], k)[o]
+    #   (an input's row: its group's W columns, or the row of a shared one)
 
     s = gsvk.Scatter(fn, components=4, tap=None, k=())
-    s(tpbs, x, out, ins=(), k=S, at={}, accumulate=True)
-    # per sample s:  G = fn(*[t[s] for t in ins], k)
-    # per tap i:     out[i, c] += tap(G, w, k)[c]                  w[j]: tpb j's weight
-    #                default tap (G a dict {(j, c): value}): sum_j G[(j, c)] * w[j]
+    s(tpbs, x, out, ins=(), k=S, at={}, accumulate=True, shared=())
+    # per sample s and group b:  G = fn(*[t[s] for t in ins], k)
+    # per tap i:  out[i, b K + c] += tap(G, w, k)[c]               w[j]: tpb j's weight
+    #             default tap (G a dict {(j, c): value}): sum_j G[(j, c)] * w[j]
 
 A program is a Python function in the program language (gsvk/_trace.py:
 ``+ - * /``, ``**``, ``abs``, ``round``, comparisons for gsvk.ops.where,
@@ -24,25 +26,28 @@ from gsvk.vjp, gsvk.jvp and gsvk.Derivatives (gsvk/ad.py).
 
 Channels are K components (the program's, ``components=K``) by B groups:
 the primal has B * K channels, components innermost, and the program runs
-for each group. This version runs B = 1 (the primal has K channels) and
-ndim <= 8; the API is the one B > 1 will take (CORE.md §7, phase 2).
+for each group. The groups go through apply's channel loop: chunks of
+groups over the grid's y, register and shared-memory tiers (TUNING §9.7).
 
 - **tpbs** share their addressing in every dim (order, coef_period,
   stride, the same table tensor) and may differ in their pieces; one walk
   over the stencil serves them all. They are passed per call, as for
   gsvk.apply.
 - **Per-sample tensors:** up to 3 inputs and (Gather) 2 outputs, float32
-  ``(n, width)`` with rows in x's order. A Gather returns one list of
-  values (one output) or a tuple of two lists (two outputs).
+  ``(n, B width)`` with rows in x's order, group b's values at columns
+  b width .. (b + 1) width; an input in ``shared`` is ``(n, width)``, read
+  by every group. A Gather returns one list of values (one output) or a
+  tuple of two lists (two outputs).
 - **Masking:** a sample with a NaN fraction in x is masked: its output
-  rows are written as zeros, and the scatter skips it.
+  rows are written as zeros (masked='zero') or left as they are ('keep'),
+  and the scatter skips it.
 - **Taps that share a coefficient:** when the tap is not linear in w, taps
   of one sample that address one coefficient reach it as one tap with their
   summed weight (dims where the tables can map two taps to one coefficient,
   read from the tables and checked again when they change). A linear tap,
   the default included, needs no merging.
 
-Limits: ndim <= 8, B = 1, K <= 16; per program <= 16 tpbs, <= 4 distinct
+Limits: ndim <= MAX_NDIM (32), K <= 16; per program <= 16 tpbs, <= 4 distinct
 pieces per dim, degp1 <= 15, a jet of <= 64 (tpb, component) entries, a G
 of <= 128 values, <= 16 scalars, tapes of <= 512 instructions; the order
 of the highest-order dim <= 16. Needs VK_KHR_push_descriptor.
@@ -57,45 +62,51 @@ import weakref
 
 import numpy as np
 
-from . import knobs
+from . import _spirv, knobs
 from ._abi import (
     _AM,
-    _FIT_BINDINGS,
+    _PROG_BINDINGS,
     APPLY_META_INTS,
-    FIT_MAX_CH,
-    FIT_MAX_JET,
-    FIT_MAX_K,
-    FIT_MAX_NDIM,
-    FIT_MAX_OPS,
-    FIT_MAX_ORDER0,
-    FIT_MAX_VAR,
-    FIT_META_KMAP,
-    FIT_META_TOTAL,
-    FIT_SPEC_FIELDS,
+    APPLY_QUEUE_ROWS,
     INT32_MAX,
+    PROG_MAX_COMP,
+    PROG_MAX_JET,
+    PROG_MAX_K,
+    PROG_MAX_OPS,
+    PROG_MAX_ORDER0,
+    PROG_MAX_VAR,
+    PROG_META_KMAP,
+    PROG_META_TOTAL,
+    PROG_QUEUE_BINDING,
+    PROG_SPEC_FIELDS,
     pack_degp1,
-    pack_fit_tables,
     pack_identity_mask,
+    pack_prog_tables,
     pack_x_col,
 )
-from ._fitkernel import fit_kernel_for
 from ._kernel import PREP_CACHE_MAX, kernel_for
+from ._progkernel import prog_kernel_for
 from ._ring import (
     _COMPUTE,
+    _MB_C2TC,
     _MB_T2C_RW,
+    _ST_BOTTOM,
     _ST_COMPUTE,
+    _ST_TOP,
     _ST_TRANSFER,
     _WHOLE,
     _barrier,
     _vkCmdBindPipeline,
     _vkCmdDispatch,
     _vkCmdFillBuffer,
+    _vkCmdResetQueryPool,
+    _vkCmdWriteTimestamp,
 )
 from ._trace import _ARITH, MAX_G, OP_LDA, OP_LDE, Graph, Sym, Tape
 from .device import Tensor, _bump, _writable
 from .encoded import ENCODED
-from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError, UnsupportedError
-from .validate import validate_tpb
+from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
+from .validate import MAX_NDIM, validate_tpb
 
 __all__ = ['Gather', 'Scatter']
 
@@ -123,8 +134,8 @@ class _E:
 
     def __getitem__(self, j):
         j = _index(j, 'gather program: E[j]: the tpb')
-        if j >= FIT_MAX_OPS:
-            raise InvalidError(f'gather program: E[{j}]: at most {FIT_MAX_OPS} tpbs')
+        if j >= PROG_MAX_OPS:
+            raise InvalidError(f'gather program: E[{j}]: at most {PROG_MAX_OPS} tpbs')
         g, K = self._g, self._K
 
         class _Row:
@@ -179,8 +190,8 @@ class _W:
 
     def __getitem__(self, j):
         j = _index(j, 'tap program: w[j]: the tpb')
-        if j >= FIT_MAX_OPS:
-            raise InvalidError(f'tap program: w[{j}]: at most {FIT_MAX_OPS} tpbs')
+        if j >= PROG_MAX_OPS:
+            raise InvalidError(f'tap program: w[{j}]: at most {PROG_MAX_OPS} tpbs')
         return Sym(self._g, self._g.node(('w', j)))
 
 
@@ -191,15 +202,15 @@ def _names(k, what: str) -> tuple:
             raise InvalidError(f'{what}: scalar name {nm!r} is not an identifier')
     if len(set(names)) != len(names):
         raise InvalidError(f'{what}: scalar names {list(names)} repeat')
-    if len(names) > FIT_MAX_K:
-        raise InvalidError(f'{what}: {len(names)} scalars, at most {FIT_MAX_K}')
+    if len(names) > PROG_MAX_K:
+        raise InvalidError(f'{what}: {len(names)} scalars, at most {PROG_MAX_K}')
     return names
 
 
 def _components(K, what: str) -> int:
     if isinstance(K, (bool, np.bool_)) or not isinstance(K, (int, np.integer)) \
-            or not 1 <= K <= FIT_MAX_CH:
-        raise InvalidError(f'{what}: components must be an int in 1..{FIT_MAX_CH}, not {K!r}')
+            or not 1 <= K <= PROG_MAX_COMP:
+        raise InvalidError(f'{what}: components must be an int in 1..{PROG_MAX_COMP}, not {K!r}')
     return int(K)
 
 
@@ -327,35 +338,44 @@ class Gather:
         if not self.jet:
             raise InvalidError('gather program: the outputs read no E[j][c] (a program over '
                                'per-sample tensors alone is a gsvk.Map)')
-        if len(self.jet) > FIT_MAX_JET:
+        if len(self.jet) > PROG_MAX_JET:
             raise InvalidError(f'gather program: a jet of {len(self.jet)} (tpb, component) '
-                               f'entries, at most {FIT_MAX_JET}')
+                               f'entries, at most {PROG_MAX_JET}')
         self.ops = sorted({j for j, _ in self.jet})
         self.in_cols = _in_cols(nodes, live, self.n_in)
         self.widths = [len(v) for v in groups]
         leafmap = {('E',) + e: (OP_LDE, i) for i, e in enumerate(self.jet)}
         self.tape = Tape(g, outs, 'gather', leafmap)
+        #: The (input, column) pairs the program reads: the kernel loads them
+        #: into P (gsvk/_spirv.py prog_inputs) before the walk where it can.
+        self.pre = _spirv.input_slots(self.tape.instrs)
         self._uid = next(_uids)
-        self._slots = weakref.WeakKeyDictionary()   # FitKernel -> its pipeline slot
+        self._slots = weakref.WeakKeyDictionary()   # ProgKernel -> its pipeline slot
 
     def __repr__(self):
         return (f'<gsvk.Gather K={self.K} jet {len(self.jet)}, {self.n_in} in, '
                 f'out {self.widths}, k={list(self.names)}: {len(self.tape.instrs)} instructions>')
 
-    def _slot(self, fk):
-        s = self._slots.get(fk)
+    def _slot(self, pk):
+        s = self._slots.get(pk)
         if s is None:
-            s = self._slots[fk] = fk.program('fwd', fwd=(self.tape.instrs, self.tape.literals))
+            s = self._slots[pk] = pk.program('fwd', fwd=(self.tape.instrs, self.tape.literals))
         return s
 
-    def __call__(self, tpbs, x, primal, outs, ins=(), k=None, at=None, shared=()) -> None:
-        """outs[o][s] = output o of the program at sample s (zeros for a
-        masked sample). Returns once the work is queued."""
+    def __call__(self, tpbs, x, primal, outs, ins=(), k=None, at=None, shared=(),
+                 masked: str = 'zero') -> None:
+        """outs[o][s, b w : (b + 1) w] = output o of the program at sample s and
+        group b. A masked sample's rows are zeros (masked='zero') or left as
+        they are ('keep'). Returns once the work is queued."""
+        if _fast(self, 'gather', tpbs, x, primal, outs, ins, k, at, shared, True, masked, outs):
+            return
         outs, ins = _tensors(outs, 'outs', 'Gather'), _tensors(ins, 'ins', 'Gather')
         if len(outs) != len(self.widths):
             raise InvalidError(f'Gather: {len(outs)} outputs, the program writes '
                                f'{len(self.widths)}')
-        _call(self, 'gather', tpbs, x, primal, outs, ins, k, at, shared, True)
+        if masked not in ('zero', 'keep'):
+            raise InvalidError(f"Gather: masked={masked!r}: 'zero' or 'keep'")
+        _call(self, 'gather', tpbs, x, primal, outs, ins, k, at, shared, True, masked=masked)
 
 
 class Scatter:
@@ -392,8 +412,8 @@ class Scatter:
                 if c >= self.K:
                     raise InvalidError(f'scatter program: key {key}: the program has '
                                        f'{self.K} components')
-                if j >= FIT_MAX_OPS:
-                    raise InvalidError(f'scatter program: key {key}: at most {FIT_MAX_OPS} tpbs')
+                if j >= PROG_MAX_OPS:
+                    raise InvalidError(f'scatter program: key {key}: at most {PROG_MAX_OPS} tpbs')
                 keys.append((j, c))
             keys = sorted(set(keys))
             vals = [G[key] for key in keys]
@@ -439,7 +459,11 @@ class Scatter:
         self.tape = Tape(g, gouts, 'scatter')
         opmap = {j: i for i, j in enumerate(self.ops)}
         self.tap_tape = Tape(tg, touts, 'tap', {('w', j): (OP_LDA, opmap[j]) for j in self.ops})
-        self.jet = []
+        # The default tap through one tpb scatters as apply's adjoint: per
+        # channel the sum of its G entries times the tap's weight. G's keys
+        # (tpb, component) are then the kernel's jet table.
+        self.tap_linear = tap is None and len(self.ops) == 1
+        self.jet = keys if self.tap_linear else []
         self._uid = next(_uids)
         self._slots = weakref.WeakKeyDictionary()
 
@@ -448,10 +472,10 @@ class Scatter:
                 f'k={list(self.names)}, {"linear" if self.linear else "nonlinear"} tap: '
                 f'{len(self.tape.instrs)} + {len(self.tap_tape.instrs)} instructions>')
 
-    def _slot(self, fk):
-        s = self._slots.get(fk)
+    def _slot(self, pk):
+        s = self._slots.get(pk)
         if s is None:
-            s = self._slots[fk] = fk.program(
+            s = self._slots[pk] = pk.program(
                 'adj', adj=(self.tape.instrs, self.tape.literals),
                 tap_tape=(self.tap_tape.instrs, self.tap_tape.literals))
         return s
@@ -460,6 +484,9 @@ class Scatter:
                  shared=()) -> None:
         """out[i, c] (+)= the program's taps (module docstring). Returns once
         the work is queued."""
+        if self.linear and _fast(self, 'scatter', tpbs, x, out, (), ins, k, at, shared,
+                                 accumulate, None, (out,)):
+            return
         ins = _tensors(ins, 'ins', 'Scatter')
         tables = None
         while True:
@@ -590,7 +617,8 @@ def _scalars(prog, k, at, outs, op: str):
     return ()
 
 
-def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tables=None):
+def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tables=None,
+          masked: str | None = None):
     """Validate, prepare (cached) and queue one call. False when a table a
     nonlinear tap's merge depends on changed since it was read: read again;
     'zero' when a scatter with no samples must clear out (a transfer: the
@@ -598,8 +626,10 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
     op = 'Gather' if kind == 'gather' else 'Scatter'
     if not isinstance(x, Tensor):
         raise InvalidError(f'{op}: x: expected gsvk.Tensor, got {type(x).__name__}')
+    mask_zero = masked != 'keep'
     dev = x.device
     with dev._lock:
+        epoch = dev.free_epoch                  # before the liveness checks
         for name, t in (('x', x), ('primal' if kind == 'gather' else 'out', field)):
             if not isinstance(t, Tensor):
                 raise InvalidError(f'{op}: {name}: expected gsvk.Tensor, got {type(t).__name__}')
@@ -618,42 +648,61 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
         ndim = field.ndim - 1
         if ndim < 1:
             raise NdimError(f'{op}: {fname}: shape {field.shape}, expected (*extents, channels)')
-        if ndim > FIT_MAX_NDIM:
-            raise UnsupportedError(f'{op}: {ndim} dims: this version runs ndim <= '
-                                   f'{FIT_MAX_NDIM} (docs/CORE.md §7, phase 2)')
+        if ndim > MAX_NDIM:
+            raise NdimError(f'{op}: {ndim} dims, at most {MAX_NDIM}')
         C = field.shape[-1]
-        if C % prog.K:
+        if C == 0 or C % prog.K:
             raise ShapeError(f'{op}: {fname} has {C} channels, not a multiple of the '
                              f'program\'s {prog.K} components')
-        B = C // prog.K
-        if B != 1:
-            raise UnsupportedError(f'{op}: {B} groups of {prog.K} components: this version '
-                                   'runs one (docs/CORE.md §7, phase 2)')
+        B = C // prog.K                                  # groups
         if x.ndim != 2 or x.shape[1] != ndim:
             raise ShapeError(f'{op}: x: shape {x.shape}, expected (n, {ndim})')
         n = x.shape[0]
         if len(ins) != prog.n_in:
             raise InvalidError(f'{op}: {len(ins)} inputs, the program takes {prog.n_in}')
+        if isinstance(shared, (str, bytes)) or not hasattr(shared, '__iter__'):
+            raise InvalidError(f'{op}: shared is a list of input indices')
+        shared = list(shared)
+        for i in shared:
+            if isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) \
+                    or not 0 <= i < len(ins):
+                raise InvalidError(f'{op}: shared[...] = {i!r}: an index into ins')
+        # An input is per group, (n, B w), unless shared by the groups, (n, w).
+        widths, grouped = [], 0
         for i, t in enumerate(ins):
             if t.dtype != _F32 or t.ndim != 2 or t.shape[0] != n:
                 raise ShapeError(f'{op}: ins[{i}]: {t.shape} {t.dtype}, expected ({n}, width) '
                                  'float32')
-            if t.shape[1] < max(prog.in_cols[i], 1):
-                raise ShapeError(f'{op}: ins[{i}] has {t.shape[1]} columns, the program reads '
+            if i in shared:
+                w = t.shape[1]
+            else:
+                grouped |= 1 << i
+                if t.shape[1] % B:
+                    raise ShapeError(f'{op}: ins[{i}] has {t.shape[1]} columns, not a multiple '
+                                     f'of the {B} groups (or mark it shared)')
+                w = t.shape[1] // B
+            if w < max(prog.in_cols[i], 1):
+                raise ShapeError(f'{op}: ins[{i}] has {w} columns a group, the program reads '
                                  f'column {prog.in_cols[i] - 1}')
-        if isinstance(shared, (str, bytes)) or not hasattr(shared, '__iter__'):
-            raise InvalidError(f'{op}: shared is a list of input indices')
-        for s in shared:
-            if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) \
-                    or not 0 <= s < len(ins):
-                raise InvalidError(f'{op}: shared[...] = {s!r}: an index into ins')
+            widths.append(w)
         for o, t in enumerate(outs):
-            if t.dtype != _F32 or t.shape != (n, prog.widths[o]):
+            if t.dtype != _F32 or t.shape != (n, B * prog.widths[o]):
                 raise ShapeError(f'{op}: outs[{o}]: {t.shape} {t.dtype}, expected '
-                                 f'({n}, {prog.widths[o]}) float32')
+                                 f'({n}, {B * prog.widths[o]}) float32 ({B} groups of '
+                                 f'{prog.widths[o]})')
             _writable(t, op)
             if t.aliases(field) or t.aliases(x):
                 raise InvalidError(f'{op}: outs[{o}] is the primal or x')
+            # An output that is an input: each (sample, group) row is read
+            # before it is written, so the input must have the output's
+            # layout and be read per group (a shared row is every group's).
+            for i, u in enumerate(ins):
+                if t.aliases(u) and not (t.shape == u.shape and (
+                        B == 1 or (i not in shared and widths[i] == prog.widths[o]))):
+                    raise InvalidError(
+                        f'{op}: outs[{o}] overlaps ins[{i}]: an output can be an input only '
+                        'with its shape, read per group (not shared), so that each row is '
+                        'read before it is written')
         if len(outs) == 2 and outs[0].aliases(outs[1]):
             raise InvalidError(f'{op}: the two outputs are one tensor')
         if kind == 'scatter':
@@ -677,23 +726,89 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
         if n == 0:
             return 'zero' if kind == 'scatter' and not accumulate else True
         kern = kernel_for(dev)
-        fk = fit_kernel_for(kern)
+        pk = prog_kernel_for(kern)
         key = (prog._uid, kind, tuple(tuple((b.coefficients.uid, b.table.uid, b.stride)
                                             for b in tpbs[j]) for j in prog.ops),
                x.uid, field.uid, tuple(t.uid for t in ins), tuple(t.uid for t in outs),
-               k.uid if isinstance(k, Tensor) else 0, kmap, bool(accumulate), merge)
-        # Every tensor is validated on every call, so a cached prep (keyed on
-        # uids, which are never reused) is always for live tensors.
-        prep = fk.preps.get(key)
+               k.uid if isinstance(k, Tensor) else 0, kmap, bool(accumulate), merge, grouped,
+               bool(mask_zero))
+        # This path validates every tensor, so a cached prep (keyed on uids,
+        # which are never reused) is for live tensors.
+        prep = pk.preps.get(key)
         if prep is None:
-            prep = _prepare(prog, kind, kern, fk, tpbs, x, field, ins, outs, kmap, merge)
-            if len(fk.preps) >= PREP_CACHE_MAX:
-                fk.preps.clear()
-            fk.preps[key] = prep
+            prep = _prepare(prog, kind, kern, pk, tpbs, x, field, widths, grouped, kmap, merge,
+                            mask_zero)
+            if len(pk.preps) >= PREP_CACHE_MAX:
+                pk.preps.clear()
+            pk.preps[key] = prep
+        if tables is None:                      # the next identical call: _fast
+            ck = _call_key(prog, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked)
+            if len(pk.calls) >= PREP_CACHE_MAX:
+                pk.calls.clear()
+            pk.calls[ck] = [prep, epoch]
         if tables is not None and dev.capturing:
             dev.current_capture.check(('merge', prog._uid, tuple(t.t.uid for t in tables)),
-                                   *_merge_check(tables, merge, perm))
-        _run(prep, kind, kern, fk, tpbs, x, field, ins, outs, k, accumulate)
+                                      *_merge_check(tables, merge, perm))
+        _run(prep, kind, kern, pk, tpbs, x, field, ins, outs, k, accumulate)
+    return True
+
+
+def _call_key(prog, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked):
+    """A call's identity as passed: the program, the tensors' uids (never
+    reused), the arguments as given, then the tpbs' (piece, table, stride)
+    per op and dim (the one variable-length part, last)."""
+    return (prog._uid, x.uid, field.uid, 0 if k is None else k.uid, accumulate, masked,
+            tuple([t.uid for t in ins]), tuple([t.uid for t in outs]),
+            tuple(at.items()) if at else None, tuple(shared) if shared else None,
+            *[(b.coefficients.uid, b.table.uid, b.stride) for j in prog.ops for b in tpbs[j]])
+
+
+_SEQ = (list, tuple)
+
+
+def _fast(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked,
+          written) -> bool:
+    """Run a call validated before with the same tensors and arguments
+    (ProgKernel.calls), as apply's validated-call cache: directly while
+    nothing on the device has been freed since, else once its tensors are
+    found alive. False when it is not such a call: the caller validates
+    (and reports). Not for a nonlinear tap, whose merge reads the tables."""
+    try:
+        if type(ins) not in _SEQ or type(outs) not in _SEQ or type(shared) not in _SEQ:
+            return False                        # (an iterator is read once, by validation)
+        ck = _call_key(prog, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked)
+        dev = x.device
+        kern = dev.kernel
+        ent = kern.prog.calls.get(ck)
+    except (AttributeError, TypeError, IndexError, KeyError):
+        return False
+    if ent is None:
+        return False
+    with dev._lock:
+        if dev.kernel is not kern:              # released meanwhile
+            return False
+        epoch = dev.free_epoch
+        if ent[1] != epoch:
+            if not _alive(prog, tpbs, x, field, outs, ins, k):
+                return False
+            ent[1] = epoch
+        for t in written:
+            if t.read_only:
+                return False
+        _run(ent[0], kind, kern, kern.prog, tpbs, x, field, ins, outs, k, accumulate)
+    return True
+
+
+def _alive(prog, tpbs, x, field, outs, ins, k) -> bool:
+    for t in (x, field, *outs, *ins):
+        if not t.alive:
+            return False
+    if k is not None and not k.alive:
+        return False
+    for j in prog.ops:
+        for b in tpbs[j]:
+            if not (b.coefficients.alive and b.table.alive):
+                return False
     return True
 
 
@@ -728,18 +843,56 @@ class _Prep:
     """A call's derived state. No tensor references: ``parts`` names the
     concat's sources as (tpb, dim, 'coefficients' | 'table', byte offset),
     taken from the call's tpbs when it runs."""
-    __slots__ = ('uid', 'pipe', 'meta', 'fmeta', 'parts', 'concat_key', 'concat_bytes',
-                 'coefs_bytes', 'table_base', 'table_bytes', 'groups', 'variant')
+    __slots__ = ('uid', 'pipe', 'meta', 'pmeta', 'parts', 'concat_key', 'concat_bytes',
+                 'coefs_bytes', 'table_base', 'table_bytes', 'groups', 'queue', 'variant',
+                 'direct')
 
 
-def _prepare(prog, kind, k, fk, tpbs, x, field, ins, outs, kmap, merge) -> _Prep:
-    """Everything a call derives from its validated inputs (the old Fit's
-    per-term plan): shader dims, variants, the coefficient and table
-    concat, the metas, the specialisation and the grid."""
+#: Accumulator floats a lane may hold for the gather's jets (TILE_K x
+#: register groups x jet) or the general scatter's G and tap values: apply's
+#: largest register tier, 16 channels at TILE_K 2.
+REG_BUDGET = 32
+
+
+def _tiers(prog, kind, B: int, ndim: int, cpu: bool) -> tuple:
+    """(chunk, register tier) in the module's unit: the gather's groups, the
+    scatter's channels. With one component and a one-entry jet (or the linear
+    one-tpb tap) apply's channel tiers exactly (knobs.channel_tier); a wider
+    jet takes as many groups as apply's tier has channels' worth of
+    accumulators, at least one; the general scatter's tap holds each
+    register group's G, register tier only."""
+    K = prog.K
+    if kind == 'gather':
+        J = len(prog.jet)
+        mcc, reg = knobs.channel_tier(B * J, ndim, cpu)
+        cg = max(1, mcc // J)
+        rg = cg if reg >= mcc else reg // J
+        return cg, rg
+    if prog.tap_linear:
+        mcc, reg = knobs.channel_tier(B * K, ndim, cpu)
+        cg = max(1, mcc // K)
+        rg = cg if reg >= mcc else reg // K
+        return cg * K, rg * K
+    env = knobs._max_cached_ch_env()
+    cg = max(1, env // K) if env is not None else \
+        max(1, min(B, REG_BUDGET // (prog.n_g + K)))
+    return cg * K, cg * K
+
+
+def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
+             mask_zero) -> _Prep:
+    """Everything a call derives from its validated inputs, apply's prepare
+    with programs: shader dims (descending order, order-1 dims last and
+    folded), variants, the coefficient and table concat, the metas, the
+    channel tiers, combo split, dim-0 cache, staged store, grid, chunk queue
+    and residency, and the specialisation."""
     dev = k.dev
     ndim, C = field.ndim - 1, field.shape[-1]
+    K = prog.K
+    B = C // K
     n = x.shape[0]
     adjoint = kind == 'scatter'
+    cpu = dev.type == 'cpu'
     ops = prog.ops
     opmap = {j: i for i, j in enumerate(ops)}
     jet = [(opmap[j], c) for j, c in prog.jet]
@@ -756,32 +909,35 @@ def _prepare(prog, kind, k, fk, tpbs, x, field, ins, outs, kmap, merge) -> _Prep
                 v = len(vs)
                 vs.append(c)
             opvar[oi][i] = v
-        if len(vs) > FIT_MAX_VAR:
+        if len(vs) > PROG_MAX_VAR:
             raise InvalidError(f'{kind}: dim {d} has {len(vs)} distinct pieces among the tpbs, '
-                               f'more than {FIT_MAX_VAR}')
+                               f'more than {PROG_MAX_VAR}')
         variants.append(vs)
         vdeg.append([c.shape[2] for c in vs])
     b0 = tpbs[ops[0]]
     orders = [b0[d].coefficients.shape[1] for d in perm]
-    if orders[0] > FIT_MAX_ORDER0:
-        raise InvalidError(f'{kind}: order {orders[0]} > {FIT_MAX_ORDER0}')
+    if orders[0] > PROG_MAX_ORDER0:
+        raise InvalidError(f'{kind}: order {orders[0]} > {PROG_MAX_ORDER0}')
     combos = math.prod(orders)
     if combos > INT32_MAX:
         raise InvalidError(f'{kind}: Π(order) = {combos} > INT32_MAX')
+    # Dims with order > 1 come first after the sort; the order-1 dims after
+    # them fold into a per-op tail as a sample loads (apply's SPEC_NACT).
+    nact = max(1, sum(1 for o in orders if o > 1))
 
     # Coefficient / table concat: every variant of every dim, then the tables.
-    fmeta = np.zeros(fk.meta_ints - fk.fmeta_off // 4, np.int32)
+    pmeta = np.zeros(pk.meta_ints - pk.pmeta_off // 4, np.int32)
     parts, srcs, nc = [], [], 0
     for i, vs in enumerate(variants):
         d = perm[i]
         for v, c in enumerate(vs):
-            fmeta[i * FIT_MAX_VAR + v] = nc
+            pmeta[i * PROG_MAX_VAR + v] = nc
             j = next(ops[oi] for oi in range(len(ops)) if opvar[oi][i] == v)
             parts.append((c, 4 * nc))
             srcs.append((j, d, 'coefficients', 4 * nc))
             nc += c.nbytes // 4
-    fmeta[FIT_META_TOTAL] = nc
-    fmeta[FIT_META_KMAP:FIT_META_KMAP + len(kmap)] = kmap
+    pmeta[PROG_META_TOTAL] = nc
+    pmeta[PROG_META_KMAP:PROG_META_KMAP + len(kmap)] = kmap
     table_base = -(-4 * nc // k.ssbo_align) * k.ssbo_align
     table_offs, nt = [], 0
     for d in perm:
@@ -792,15 +948,18 @@ def _prepare(prog, kind, k, fk, tpbs, x, field, ins, outs, kmap, merge) -> _Prep
         nt += tb.nbytes // 4
     p = _Prep()
     p.uid = next(_uids)
-    p.parts, p.fmeta = srcs, fmeta
-    p.concat_key = ('fit', tuple(t.uid for t, _ in parts))
+    p.parts, p.pmeta = srcs, pmeta
+    p.concat_key = ('prog', tuple(t.uid for t, _ in parts))
     p.concat_bytes = table_base + 4 * nt
     p.coefs_bytes, p.table_base, p.table_bytes = 4 * nc, table_base, 4 * nt
+    # One piece and one table (1D, one variant): bound as they are, as
+    # apply's 1D, with no concat. (tpb, dim) of each.
+    p.direct = (srcs[0][0], srcs[0][1], srcs[1][0], srcs[1][1]) if len(srcs) == 2 else None
     if p.concat_bytes > dev.max_ssbo_bytes:
         raise InvalidError(f'{kind}: coefficients and tables exceed maxStorageBufferRange')
 
     meta = np.zeros(APPLY_META_INTS, np.int32)
-    meta[0], meta[1], meta[2] = n, C, combos
+    meta[0], meta[1], meta[2], meta[3] = n, C, combos, int(adjoint)
     for i, d in enumerate(perm):
         b = b0[d]
         meta[_AM['coef_period']][i] = b.coefficients.shape[0]
@@ -810,78 +969,147 @@ def _prepare(prog, kind, k, fk, tpbs, x, field, ins, outs, kmap, merge) -> _Prep
         meta[_AM['table_period']][i] = b.table.shape[0]
         meta[_AM['primal_extent']][i] = field.shape[d]
         meta[_AM['pstride']][i] = field.strides[d]
-        meta[_AM['coef_offset']][i] = fmeta[i * FIT_MAX_VAR]
+        meta[_AM['coef_offset']][i] = pmeta[i * PROG_MAX_VAR]
         meta[_AM['table_offset']][i] = table_offs[i]
     p.meta = meta
 
-    periods = {b.table.shape[0] for b in b0}
-    strides = {b.stride for b in b0}
+    # Channel tiers (the gather's in groups, the scatter's in channels).
+    mcc, reg = _tiers(prog, kind, B, ndim, cpu)
+    unit = len(jet) if kind == 'gather' else 1           # floats a tier slot holds
+    J = len(jet)
+    smem_floats = knobs.smem_floats_for_call(0, nc, k.max_smem_floats_per_wg)
+    wg = knobs.wg_size_value(ndim, adjoint, reg >= mcc)
     spc = n / max(1, math.prod(field.shape[:ndim]))
-    widths = [t.shape[1] for t in ins] + [1] * (_MAX_IN - len(ins))
-    base = dict(ndim=ndim, max_cached_ch=C, max_register_ch=C,
-                smem_floats=knobs.smem_floats_for_call(0, nc, k.max_smem_floats_per_wg),
-                table_period=periods.pop() if len(periods) == 1 else 0,
-                stride=strides.pop() if len(strides) == 1 else INT32_MAX,
-                identity_mask=pack_identity_mask(b0[d].table.identity for d in perm),
-                dim0_cache=0, nact=ndim, queue=0,
-                **pack_degp1([g_[0] for g_ in vdeg]), **pack_x_col(perm),
-                fit_nops=len(ops), fit_jet=max(len(jet), 1),
-                fit_nout0=prog.widths[0] if not adjoint else 1,
-                fit_nout1=(prog.widths[1] if len(prog.widths) > 1 else 0) if not adjoint else 0,
-                fit_nin0=widths[0], fit_nin1=widths[1], fit_nin2=widths[2], fit_nk=len(kmap),
-                fit_order0=orders[0], fit_merge=merge if adjoint else 0,
-                **pack_fit_tables(opvar, vdeg, jet))
     if adjoint:
         cluster_add = knobs.cluster_add_env_decision(C)
         if cluster_add is None:
             # From the samples' measured order, as apply's adjoint (docs/ORDER.md §4.1).
             pairs, changes, _, _ = k._order_stats(b0, x, field, ())
             cluster_add = knobs.cluster_add_default(C, changes / pairs if pairs else 1.0,
-                                                    fk.group_reduce, k.subgroup_size)
-        if not fk.cluster_add_ok:
+                                                    pk.group_reduce, k.subgroup_size)
+        if not pk.cluster_add_ok:
             cluster_add = 0
-        wg = knobs.wg_size_value(ndim, True, True)
-        tk = knobs.tile_k_value(ndim, bool(cluster_add) and fk.group_reduce, C, spc,
+        tk = knobs.tile_k_value(ndim, bool(cluster_add) and pk.group_reduce, C, spc,
                                 2 * k.subgroup_size)
-        if prog.n_g > 32 and knobs._tile_k_env() is None:
-            tk = 1                                           # G[TILE_K][n_g]: register budget
-        runs = knobs.runs_scatter(cluster_add, fk.group_reduce, tk, spc, k.subgroup_size)
-        v = dict(base, wg_size=wg, tile_k=tk, runs=runs, cluster_add=cluster_add,
-                 fit_ng=prog.n_g,
-                 sg_full=knobs.full_subgroups(wg, k.subgroup_size, cluster_add, fk.group_reduce))
+        # The general tap's G and values per register group: K 1 past the budget.
+        if not prog.tap_linear and knobs._tile_k_env() is None \
+                and tk * (mcc // K) * (prog.n_g + K) > REG_BUDGET:
+            tk = 1
     else:
-        wg = knobs.wg_size_value(ndim, False, True)
-        tk = knobs._tile_k_env() or 1
-        v = dict(base, wg_size=wg, tile_k=tk, runs=0, cluster_add=0, fit_ng=1, sg_full=0)
+        cluster_add = 0
+        tk = knobs.tile_k_value(ndim, False, C, spc, 2 * k.subgroup_size)
+        if knobs._tile_k_env() is None and tk * max(reg, 1) * J > REG_BUDGET:
+            tk = 1
+    periods = {b.table.shape[0] for b in b0}
+    strides = {b.stride for b in b0}
+    out_cols = B * prog.widths[0] if kind == 'gather' else C
+    coalesce = knobs.coalesce_dual(out_cols, ndim, adjoint, mcc, reg, cpu)
+    cs0, cs1 = knobs.combo_split(ndim, adjoint, n, orders, tk, wg, mcc, reg, cpu)
+    npre = len(prog.pre) if kind == 'gather' else 0
+    if kind == 'gather' and (coalesce or cs0 * cs1 > 1):
+        # The staging tile holds a row of every group's jet a lane.
+        stage = tk * wg * (mcc * J + 1)
+        if 4 * (smem_floats + stage) > k.max_smem_bytes:
+            coalesce, cs0, cs1 = 0, 1, 1
+    nvar0 = len(vdeg[0])
+    dim0 = knobs.dim0_cache(ndim, orders[0], cs0, tk, adjoint, mcc * unit)
+    if dim0 and nvar0 * dim0 * tk > knobs.DIM0_CACHE_MAX:
+        dim0 = 0
+    chunk = wg // (cs0 * cs1) * tk
+    n_chunks = -(-n // chunk)
+    group_x = min(n_chunks, knobs.max_workgroups(k.max_group_x))
+    if adjoint:
+        cap = k._adjoint_cap(b0, x, field, wg, chunk, combos, C, bool(cluster_add))
+    else:
+        cap = (knobs.residency_override() or 0) * max(0, dev.sm_count)
+    if cap:
+        group_x = min(group_x, cap)
+    units = B if kind == 'gather' else C
+    group_y = min(knobs.chunk_split(units, mcc, group_x, cpu), k.max_group_y, APPLY_QUEUE_ROWS)
+    if cap:
+        group_x = max(1, min(group_x, cap // group_y))
+    queue = int(bool(cap) and group_x < n_chunks)
+
+    v = dict(ndim=ndim, max_cached_ch=mcc, max_register_ch=reg, tile_k=tk, wg_size=wg,
+             smem_floats=smem_floats,
+             table_period=periods.pop() if len(periods) == 1 else 0,
+             stride=strides.pop() if len(strides) == 1 else INT32_MAX,
+             identity_mask=pack_identity_mask(b0[d].table.identity for d in perm),
+             dim0_cache=dim0, nact=nact, queue=queue,
+             **pack_degp1([g_[0] for g_ in vdeg]), **pack_x_col(perm),
+             coalesce_dual=coalesce, combo_split0=cs0, combo_split1=cs1,
+             cluster_add=cluster_add, runs=0, sg_full=0,
+             prog_k=K, prog_nops=len(ops), prog_jet=max(J, 1),
+             prog_ng=getattr(prog, 'n_g', 1), prog_nk=len(kmap),
+             prog_nout0=prog.widths[0] if kind == 'gather' else 1,
+             prog_nout1=(prog.widths[1] if len(prog.widths) > 1 else 0) if kind == 'gather'
+             else 0,
+             prog_nin0=(widths + [1, 1, 1])[0], prog_nin1=(widths + [1, 1, 1])[1],
+             prog_nin2=(widths + [1, 1, 1])[2], prog_grouped=grouped,
+             prog_merge=merge if adjoint else 0,
+             prog_tap_linear=int(adjoint and prog.tap_linear),
+             prog_mask_zero=int(mask_zero), prog_order0=orders[0], prog_npre=npre,
+             **pack_prog_tables(opvar, vdeg, jet))
+    if adjoint:
+        v['sg_full'] = knobs.full_subgroups(wg, k.subgroup_size, cluster_add, pk.group_reduce)
+        v['runs'] = knobs.runs_scatter(cluster_add, pk.group_reduce, tk, spc, k.subgroup_size)
+    _check_resources(k, v, unit, kind)
     p.variant = v
-    p.pipe = prog._slot(fk).get(tuple(v[f] for f in FIT_SPEC_FIELDS))
-    g = max(1, min(-(-n // (wg * tk)), knobs.max_workgroups(k.max_group_x)))
-    if adjoint and not v['cluster_add']:
-        # Per-lane atomics: residency from the samples' measured working set,
-        # as apply's adjoint (TUNING §1.4).
-        cap = k._adjoint_cap(b0, x, field, wg, wg * tk, combos, C, False)
-        g = min(g, cap) if cap else g
-    p.groups = g
+    p.pipe = prog._slot(pk).get(tuple(v[f] for f in PROG_SPEC_FIELDS))
+    p.groups = (group_x, group_y)
+    p.queue = bool(queue)
     return p
 
 
-def _run(p: _Prep, kind, k, fk, tpbs, x, field, ins, outs, kt, accumulate) -> None:
+def _check_resources(k, v: dict, unit: int, kind: str) -> None:
+    """A variant must fit the device's workgroup and shared-memory limits
+    (knob overrides can exceed them, and the driver then fails or hangs)."""
+    wg = v['wg_size']
+    if wg > min(k.max_wg_invocations, k.max_wg_size_x):
+        raise InvalidError(f'{kind}: WG_SIZE={wg} exceeds the device limit '
+                           f'{min(k.max_wg_invocations, k.max_wg_size_x)}')
+    smem_slots = v['max_cached_ch'] - v['max_register_ch']
+    acc = v['tile_k'] * smem_slots * unit * wg if smem_slots > 0 else 1
+    staged = (v['coalesce_dual'] or v['combo_split0'] * v['combo_split1'] > 1) \
+        and smem_slots <= 0 and kind == 'gather'
+    stage = v['tile_k'] * wg * (v['max_cached_ch'] * unit + 1) if staged else 1
+    need = 4 * (v['smem_floats'] + acc + stage)
+    if need > k.max_smem_bytes:
+        raise InvalidError(f'{kind}: the variant needs {need} bytes of shared memory, the '
+                           f'device has {k.max_smem_bytes} (TILE_K={v["tile_k"]}, '
+                           f'WG_SIZE={wg}, MAX_CACHED_CH={v["max_cached_ch"]}, '
+                           f'MAX_REGISTER_CH={v["max_register_ch"]}); lower the '
+                           'GS_VK_TUNED_* overrides')
+
+
+def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> None:
     """Refresh the concat buffer, replay or record the call, submit."""
     dev = k.dev
     op = 'Gather' if kind == 'gather' else 'Scatter'
-    parts = [(getattr(tpbs[j][d], what), off) for j, d, what, off in p.parts]
-    c = k._concat_for(p.concat_key, parts, p.concat_bytes, op)
+    capturing = getattr(dev._tls, 'capture', None) is not None
+    # GPU timestamps around the recording when the kernel takes them
+    # (Kernel.timestamps: GS_VK_TUNED_DEBUG, or a bench), as apply's.
+    do_ts = k.timestamps and not capturing
+    if p.direct is not None:
+        j, d, jt, dt = p.direct
+        cb, tb = tpbs[j][d].coefficients, tpbs[jt][dt].table
+        srcs = (cb, tb)
+        key = (p.uid, do_ts)
+    else:
+        parts = [(getattr(tpbs[j][d], what), off) for j, d, what, off in p.parts]
+        c = k._concat_for(p.concat_key, parts, p.concat_bytes, op)
+        srcs = [t for t, _ in parts]
+        key = (p.uid, c.id, do_ts)
     adjoint = kind == 'scatter'
     fill = adjoint and not accumulate
-    key = (p.uid, c.id)
-    uses = [x, field] + list(ins) + list(outs) + ([kt] if kt is not None else []) \
-        + [t for t, _ in parts]
-    slot, hit = k._claim(fk.ring, fk.index, key, op, uses)
+    uses = ([x, field, *ins, *outs, *srcs] + ([kt] if kt is not None else [])
+            if capturing else ())             # a capture records what the call reads
+    slot, hit = k._claim(pk.ring, pk.index, key, op, uses)
     if not hit:
         mv = slot.meta_view
         mv[:APPLY_META_INTS] = p.meta
-        off = fk.fmeta_off // 4
-        mv[off:off + len(p.fmeta)] = p.fmeta
+        off = pk.pmeta_off // 4
+        mv[off:off + len(p.pmeta)] = p.pmeta
         items = slot.dbi_items
         dummy = x.buffer
         if adjoint:
@@ -896,21 +1124,42 @@ def _run(p: _Prep, kind, k, fk, tpbs, x, field, ins, outs, kt, accumulate) -> No
             t = bound.get(b)
             items[b].buffer, items[b].offset, items[b].range = \
                 (t.buffer if t is not None else dummy), 0, _WHOLE
-        items[3].buffer, items[3].offset, items[3].range = c.buf, 0, max(p.coefs_bytes, 4)
-        items[4].buffer, items[4].offset, items[4].range = c.buf, p.table_base, \
-            max(p.table_bytes, 4)
+        if p.direct is not None:
+            items[3].buffer, items[3].offset, items[3].range = cb.buffer, 0, _WHOLE
+            items[4].buffer, items[4].offset, items[4].range = tb.buffer, 0, _WHOLE
+        else:
+            items[3].buffer, items[3].offset, items[3].range = c.buf, 0, max(p.coefs_bytes, 4)
+            items[4].buffer, items[4].offset, items[4].range = c.buf, p.table_base, \
+                max(p.table_bytes, 4)
         items[8].buffer, items[8].offset, items[8].range = \
-            slot.meta_ubo, slot.meta_offset + fk.fmeta_off, 4 * len(p.fmeta)
+            slot.meta_ubo, slot.meta_offset + pk.pmeta_off, 4 * len(p.pmeta)
+        q = items[PROG_QUEUE_BINDING]
+        q.buffer, q.offset, q.range = k.apply_queue.buf, 0, _WHOLE
         cmd = slot.cmd
         flags = slot.begin(op)
+        ts_lo = 2 * slot.index
+        if do_ts:
+            _vkCmdResetQueryPool(cmd, k.query_pool, ts_lo, 2)
+            _vkCmdWriteTimestamp(cmd, _ST_TOP, k.query_pool, ts_lo)
+        if p.queue:
+            _barrier(cmd, _ST_COMPUTE, _ST_TRANSFER, _MB_C2TC)
+            _vkCmdFillBuffer(cmd, k.apply_queue.buf, 0, 4 * p.groups[1], 0)
         if fill:
             _vkCmdFillBuffer(cmd, field.buffer, 0, field.nbytes, 0)
+        if fill or p.queue:
             _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
         _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe)
-        k.push_descriptor(cmd, _COMPUTE, fk.fwd.pll, 0, len(_FIT_BINDINGS), slot.writes)
-        _vkCmdDispatch(cmd, p.groups, 1, 1)
+        k.push_descriptor(cmd, _COMPUTE, pk.layout.pll, 0, len(_PROG_BINDINGS), slot.writes)
+        _vkCmdDispatch(cmd, p.groups[0], p.groups[1], 1)
+        if do_ts:
+            _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, k.query_pool, ts_lo + 1)
         slot.end(op, dev.uma)
-        k._commit(slot, fk.index, key, flags)
-    for t in ([field] if adjoint else outs):
-        _bump(t)
+        k._commit(slot, pk.index, key, flags)
+    if adjoint:
+        _bump(field)
+    else:
+        for t in outs:
+            _bump(t)
     slot.submit(op, wait=not knobs.async_dispatch())
+    if do_ts:                  # read when the slot is reclaimed, or by wait_idle
+        slot.ts_pending = (adjoint, field.ndim - 1, x.shape[0])

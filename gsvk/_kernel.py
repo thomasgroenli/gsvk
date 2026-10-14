@@ -53,6 +53,7 @@ from ._pipeline import (
     pipeline_stats_fns,
     required_subgroup_ops,
 )
+from ._progkernel import PROG_RECORDINGS
 from ._ring import (
     _COMPUTE,
     _MB_C2TC,
@@ -313,7 +314,8 @@ class Kernel:
                 self.enc_rings[name] = ring
                 self._enc_index[name] = {}
 
-        # Timestamp query pool: 2 per apply slot. §5 (GS_VK_TUNED_DEBUG).
+        # Timestamp query pool: 2 per apply slot, then 2 per gather / scatter
+        # slot (ProgKernel's ring indices follow apply's). §5 (GS_VK_TUNED_DEBUG).
         self.ts_period_ns = float(props.limits.timestampPeriod)
         self.query_pool = vk.VkQueryPool()
         self.ts_supported = False
@@ -324,7 +326,7 @@ class Kernel:
         if int(qfp[dev.queue_family].timestampValidBits) > 0:
             qpci = vk.VkQueryPoolCreateInfo(sType=vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                             queryType=vk.VK_QUERY_TYPE_TIMESTAMP,
-                                            queryCount=2 * APPLY_RECORDINGS)
+                                            queryCount=2 * (APPLY_RECORDINGS + PROG_RECORDINGS))
             if vk.vkCreateQueryPool(d, qpci.ref, None, self.query_pool.ref) is vk.VK_SUCCESS:
                 self.ts_supported = True
         self._ts = (ctypes.c_uint64 * 2)()
@@ -341,8 +343,8 @@ class Kernel:
 
         # Reusable scratch for apply metas and recorded copy regions.
         #: gsvk.Gather / Scatter's pipelines and recordings, made on first use
-        #: (_fitkernel.fit_kernel_for).
-        self.fit = None
+        #: (_progkernel.prog_kernel_for).
+        self.prog = None
         #: gsvk.Map's pipelines and recordings, made on first use (_mapkernel.map_kernel_for).
         self.map = None
         #: Live captures (gsvk/capture.py), told when the kernel goes, and the
@@ -486,7 +488,8 @@ class Kernel:
         gpu_ns = (self._ts[1] - self._ts[0]) * self.ts_period_ns
         self.gpu_times.append((adjoint, ndim, n_samples, idx, gpu_ns))
         if knobs.debug_enabled():
-            print(f'[vk_tuned] apply  GPU={gpu_ns / 1000.0:7.2f} us  (adjoint={int(adjoint)} '
+            what = 'apply' if idx < APPLY_RECORDINGS else 'prog '
+            print(f'[vk_tuned] {what}  GPU={gpu_ns / 1000.0:7.2f} us  (adjoint={int(adjoint)} '
                   f'ndim={ndim} n={n_samples} slot={idx})', file=sys.stderr)
 
     def _concat_for(self, key, parts, nbytes: int, op: str) -> _Concat:
@@ -1228,9 +1231,11 @@ class Kernel:
         self.collect_timestamps()
 
     def collect_timestamps(self) -> None:
-        """Read the timestamps of every retired apply still holding them."""
+        """Read the timestamps of every retired apply, gather or scatter still
+        holding them."""
         done = self.dev.completed_value()
-        for s in sorted(self.apply_ring, key=lambda s: s.signal_value):
+        ring = self.apply_ring + (self.prog.ring if self.prog is not None else [])
+        for s in sorted(ring, key=lambda s: s.signal_value):
             if s.ts_pending is not None and s.signal_value <= done:
                 self._read_ts(s)
 
@@ -1255,8 +1260,8 @@ class Kernel:
             self._order_slot.destroy()
             self.dev.destroy_buffer(*self._order_result)
             self.dev.destroy_buffer(*self._order_readback[:2])
-        if self.fit is not None:
-            self.fit.release()
+        if self.prog is not None:
+            self.prog.release()
         if self.map is not None:
             self.map.release()
         self.adj_slot.destroy()     # shares fwd_slot's layouts: destroy it first

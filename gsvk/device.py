@@ -201,7 +201,7 @@ def _sm_count(phys, exts: set[str]) -> int:
 
 def _nan_preserve32(phys) -> bool:
     """shaderSignedZeroInfNanPreserveFloat32 (float controls, core in 1.2): the
-    fit modules' IEEE-exact mode (kernel_fit_common.glsl) is allowed."""
+    programmable modules' IEEE-exact mode (kernel_prog_common.glsl) is allowed."""
     props = vk.VkPhysicalDeviceProperties()
     vk.vkGetPhysicalDeviceProperties(phys, props.ref)
     if int(props.apiVersion) < vk.VK_API_VERSION_1_2:

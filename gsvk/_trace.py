@@ -54,7 +54,7 @@ _ARITH = {**_UNARY, **_BINARY, **_TERNARY}
 
 # Each op's value, on numpy scalars or arrays: the float64 reference and the
 # trace-time folding of literals (in float32). The semantics are the shaders'
-# (gsvk/_spirv.py writes them; the fit modules run IEEE-exact, SignedZeroInfNanPreserve):
+# (gsvk/_spirv.py writes them; the modules run IEEE-exact, SignedZeroInfNanPreserve):
 # a NaN operand propagates through min, max and sign as through arithmetic,
 # comparisons with NaN are false, round is half to even, and wrap is
 # a - b round(a / b), into [-b/2, b/2].

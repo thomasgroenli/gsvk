@@ -110,21 +110,23 @@ APPLY_QUEUE_ROWS = 16384
 # Encode-family DSL: 4 SSBO, meta UBO at 4, SSBO at 5 (unused slots dummy-bound).
 _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
 
-# ---- gather / scatter (gsvk.Gather, gsvk.Scatter): kernel_fit_*.glsl (programs spliced in
-# by gsvk/_spirv.py) --------------------------------------------------------------------------
+# ---- gather / scatter (gsvk.Gather, gsvk.Scatter): kernel_gather / kernel_scatter
+# (programs spliced in by gsvk/_spirv.py) -------------------------------------------------------
 
-FIT_MAX_NDIM, FIT_MAX_OPS, FIT_MAX_VAR, FIT_MAX_JET, FIT_MAX_CH, FIT_MAX_ORDER0 = 8, 16, 4, 64, 16, 16
-FIT_MAX_TAPE, FIT_MAX_LIT, FIT_MAX_K = 512, 32, 16
-# Fit DSL: x, primal (forward) / output (adjoint), out0 (forward) / in2
-# (adjoint), coefs, table (SSBO), apply meta (UBO), in0, the scalars (SSBO),
-# fit meta (UBO), in1, out1 (forward), in2 (forward) (SSBO). A binding a
-# module does not declare is bound to any buffer.
-_FIT_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _SSBO)
-# Fit meta UBO (binding 8): var_off[FIT_MAX_NDIM * FIT_MAX_VAR],
-# total_coef_floats, kmap[FIT_MAX_K] (the scalars' elements of binding 7).
-FIT_META_TOTAL = FIT_MAX_NDIM * FIT_MAX_VAR
-FIT_META_KMAP = FIT_META_TOTAL + 1
-FIT_META_INTS = FIT_META_KMAP + FIT_MAX_K
+PROG_MAX_OPS, PROG_MAX_VAR, PROG_MAX_JET, PROG_MAX_COMP, PROG_MAX_ORDER0 = 16, 4, 64, 16, 16
+PROG_MAX_TAPE, PROG_MAX_LIT, PROG_MAX_K = 512, 32, 16
+# DSL: x, primal (gather) / out (scatter), out0 (gather) / in2 (scatter),
+# coefs, table (SSBO), apply meta (UBO), in0, the scalars (SSBO), program
+# meta (UBO), in1, out1 (gather), in2 (gather), the chunk queue's counters
+# (SSBO, QUEUE). A binding a module does not declare is bound to any buffer.
+_PROG_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO, _UBO, _SSBO, _SSBO,
+                  _SSBO, _SSBO)
+PROG_QUEUE_BINDING = 12
+# Program meta UBO (binding 8): var_off[MAX_NDIM * PROG_MAX_VAR],
+# total_coef_floats, kmap[PROG_MAX_K] (the scalars' elements of binding 7).
+PROG_META_TOTAL = MAX_NDIM * PROG_MAX_VAR
+PROG_META_KMAP = PROG_META_TOTAL + 1
+PROG_META_INTS = PROG_META_KMAP + PROG_MAX_K
 # ---- map (gsvk.Map): kernel_map.comp.glsl (programs spliced in by gsvk/_spirv.py) ------
 
 MAP_MAX_T, MAP_MAX_K = 16, 16      # distinct tensors a call binds; scalars a program reads
@@ -139,43 +141,48 @@ MAP_WG = 256                       # kernel_map's local_size_x
 # lane it fixes the order of the sum's additions (kernel_map.comp.glsl).
 MAP_RED_GROUPS = 1024
 
-# Fit spec constants: the apply adjoint's tuple (the fit forward ignores
-# CLUSTER_ADD and SG_FULL), then the fit's own ids.
-_FIT_OWN_SPEC = (
-    ('fit_nops', 64), ('fit_jet', 65), ('fit_nout0', 66), ('fit_nin0', 67),
-    ('fit_order0', 71),
-    ('fit_nvar', 72),
-    *((f'fit_opvar_{i}', 73 + i) for i in range(8)),
-    *((f'fit_vdeg_{i}', 81 + i) for i in range(4)),
-    *((f'fit_jetw_{i}', 85 + i) for i in range(16)),
-    ('fit_nin1', 133), ('fit_ng', 134), ('fit_merge', 136), ('fit_nout1', 137),
-    ('fit_nin2', 138), ('fit_nk', 139),
+# Gather / scatter spec constants: apply's common tuple, the forward's
+# staging (coalesce, combo split) and the adjoint's scatter ids, then the
+# programmable kernels' own (kernel_prog_common.glsl, 200 on). A module
+# ignores the ids it does not declare.
+_PROG_OWN_SPEC = (
+    ('prog_k', 200), ('prog_nops', 201), ('prog_jet', 202), ('prog_ng', 203), ('prog_nk', 204),
+    ('prog_nout0', 205), ('prog_nout1', 206), ('prog_nin0', 207), ('prog_nin1', 208),
+    ('prog_nin2', 209), ('prog_grouped', 210), ('prog_merge', 211), ('prog_tap_linear', 212),
+    ('prog_mask_zero', 213), ('prog_order0', 214),
+    *((f'prog_nvar_{i}', 215 + i) for i in range(2)),
+    *((f'prog_opvar_{i}', 217 + i) for i in range(32)),
+    *((f'prog_vdeg_{i}', 249 + i) for i in range(16)),
+    *((f'prog_jetw_{i}', 265 + i) for i in range(16)),
+    ('prog_npre', 281),
 )
-FIT_SPEC = ADJ_SPEC + _FIT_OWN_SPEC
-FIT_SPEC_FIELDS = tuple(f for f, _ in FIT_SPEC)
-FIT_SPEC_IDS = tuple(i for _, i in FIT_SPEC)
+PROG_SPEC = _APPLY_COMMON_SPEC + (('coalesce_dual', 13), ('combo_split0', 14),
+                                  ('combo_split1', 15), ('cluster_add', 6), ('sg_full', 21),
+                                  ('runs', 28)) + _PROG_OWN_SPEC
+PROG_SPEC_FIELDS = tuple(f for f, _ in PROG_SPEC)
+PROG_SPEC_IDS = tuple(i for _, i in PROG_SPEC)
 
 
-def pack_fit_tables(opvar, vdeg, jet) -> dict[str, int]:
-    """The fit's table spec words. opvar[j][d]: the variant of shader dim d in
-    op j (2 bits, entry j * 8 + d); vdeg[d][v]: degp1 of variant v of dim d (4
-    bits, entry d * 4 + v); jet: (op, channel) per entry (8 bits, 4 a word);
-    nvar(d) - 1 in 2 bits per dim."""
-    ow, dw, jw = [0] * 8, [0] * 4, [0] * 16
+def pack_prog_tables(opvar, vdeg, jet) -> dict[str, int]:
+    """The programmable kernels' table spec words. opvar[j][d]: the variant
+    of shader dim d in op j (2 bits, entry j * 32 + d, 16 a word);
+    vdeg[d][v]: degp1 of variant v of dim d (4 bits, entry d * 4 + v, 8 a
+    word); nvar(d) - 1 in 2 bits per dim (16 a word); jet: (op, component)
+    per entry (8 bits, 4 a word)."""
+    ow, dw, jw, nw = [0] * 32, [0] * 16, [0] * 16, [0] * 2
     for j, row in enumerate(opvar):
         for d, v in enumerate(row):
-            e = j * 8 + d
+            e = j * 32 + d
             ow[e // 16] |= v << (2 * (e % 16))
-    nvar = 0
     for d, degs in enumerate(vdeg):
-        nvar |= (len(degs) - 1) << (2 * d)
+        nw[d // 16] |= (len(degs) - 1) << (2 * (d % 16))
         for v, g in enumerate(degs):
             e = d * 4 + v
             dw[e // 8] |= g << (4 * (e % 8))
     for e, (op, ch) in enumerate(jet):
         jw[e // 4] |= (op | (ch << 4)) << (8 * (e % 4))
-    out = {'fit_nvar': _int32(nvar)}
-    out.update({f'fit_opvar_{i}': _int32(w) for i, w in enumerate(ow)})
-    out.update({f'fit_vdeg_{i}': _int32(w) for i, w in enumerate(dw)})
-    out.update({f'fit_jetw_{i}': _int32(w) for i, w in enumerate(jw)})
+    out = {f'prog_nvar_{i}': _int32(w) for i, w in enumerate(nw)}
+    out.update({f'prog_opvar_{i}': _int32(w) for i, w in enumerate(ow)})
+    out.update({f'prog_vdeg_{i}': _int32(w) for i, w in enumerate(dw)})
+    out.update({f'prog_jetw_{i}': _int32(w) for i, w in enumerate(jw)})
     return out

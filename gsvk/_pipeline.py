@@ -48,9 +48,9 @@ def required_subgroup_ops(spv: bytes) -> int:
 def strip_nan_preserve(spv: bytes) -> bytes:
     """The module without its SignedZeroInfNanPreserve execution mode (mode
     4461) and capability (4466), for a device that does not support them
-    (float controls): the fit modules then run with the device's default
-    NaN handling. Nothing refers to either instruction, so they drop out of
-    the word stream with no other change."""
+    (float controls): the gather, scatter and map modules then run with the
+    device's default NaN handling. Nothing refers to either instruction, so
+    they drop out of the word stream with no other change."""
     words = memoryview(spv).cast('I')
     out, i = list(words[:5]), 5
     while i < len(words):

@@ -172,10 +172,18 @@ def _walk(tpbs, ops, strides, tables, x, extents):
     return rows, combos
 
 
-def _program_leaf(prog, ins, k, rows):
-    """A Gather / Scatter program's input and scalar leaves at ``rows``."""
+def _program_leaf(prog, ins, k, rows, b: int = 0, B: int = 1, shared=()):
+    """A Gather / Scatter program's input and scalar leaves at ``rows`` for
+    group b of B: a per-group input's columns b w .. (b + 1) w, a shared
+    input's own."""
     from .gather import _IN_LEAF
-    vals = [np.asarray(t, np.float64) for t in ins]
+    vals = []
+    for i, t in enumerate(ins):
+        a = np.asarray(t, np.float64)
+        if i not in shared:
+            w = a.shape[1] // B
+            a = a[:, b * w:(b + 1) * w]
+        vals.append(a)
     kv = [float((k or {})[nm]) for nm in prog.names]
 
     def leaf(t):
@@ -187,74 +195,83 @@ def _program_leaf(prog, ins, k, rows):
     return leaf
 
 
-def gather(prog, tpbs, strides, tables, x_encoded, primal, ins=(), k=None):
+def gather(prog, tpbs, strides, tables, x_encoded, primal, ins=(), k=None, shared=()):
     """Float64 oracle of :class:`gsvk.Gather` ``prog`` on numpy arrays: the
-    list of its outputs, (n, width) each, zeros for a masked sample.
+    list of its outputs, (n, B width) each (B = channels / components groups),
+    zeros for a masked sample.
 
     tpbs    : per tpb, the per-dim coefficient arrays (coef_period, order, degp1)
     strides, tables : per dim, shared by the tpbs
-    ins     : the input arrays, (n, width) each;  k : {name: value}
+    ins     : the input arrays, (n, B width) each, or (n, width) for the
+              indices in ``shared``;  k : {name: value}
     """
     from ._trace import evaluate
     x = _encoded(x_encoded)
     n = x.shape[0]
     primal = np.asarray(primal)
     C = primal.shape[-1]
+    B = C // prog.K
     pflat = primal.astype(np.float64).reshape(-1, C)
     rows, combos = _walk(tpbs, prog.ops, strides, tables, x, primal.shape[:-1])
-    E = {}
-    for j, c in prog.jet:
-        E[(j, c)] = sum(w[j] * pflat[prim, c] for prim, w in combos)
-    base = _program_leaf(prog, ins, k, rows)
-    leaf = lambda t: E[t[1:]] if t[0] == 'E' else base(t)
     tp = prog.tape
-    vals = evaluate(tp.g, [o[2] for o in tp.outs], leaf, len(rows))
-    out = [np.zeros((n, w)) for w in prog.widths]
-    for (kind, c, _), v in zip(tp.outs, vals):
-        out[0 if kind == 'sts' else 1][rows, c] = v
+    out = [np.zeros((n, B * w)) for w in prog.widths]
+    for b in range(B):
+        E = {}
+        for j, c in prog.jet:
+            E[(j, c)] = sum(w[j] * pflat[prim, b * prog.K + c] for prim, w in combos)
+        base = _program_leaf(prog, ins, k, rows, b, B, shared)
+        leaf = lambda t: E[t[1:]] if t[0] == 'E' else base(t)
+        vals = evaluate(tp.g, [o[2] for o in tp.outs], leaf, len(rows))
+        for (kind, c, _), v in zip(tp.outs, vals):
+            o = 0 if kind == 'sts' else 1
+            out[o][rows, b * prog.widths[o] + c] = v
     return out
 
 
-def scatter(prog, tpbs, strides, tables, x_encoded, shape, ins=(), k=None):
+def scatter(prog, tpbs, strides, tables, x_encoded, shape, ins=(), k=None, shared=()):
     """Float64 oracle of :class:`gsvk.Scatter` ``prog`` on numpy arrays: its
-    taps scattered into zeros of ``shape`` (``(*extents, channels)``). A tap
-    that is not linear in w sees each coefficient once per sample, with the
-    summed weight of the sample's taps that address it."""
+    taps scattered into zeros of ``shape`` (``(*extents, channels)``), per
+    group of the program's components. A tap that is not linear in w sees
+    each coefficient once per sample, with the summed weight of the sample's
+    taps that address it."""
     from ._trace import evaluate
     x = _encoded(x_encoded)
     shape = tuple(shape)
     C = shape[-1]
+    K = prog.K
+    B = C // K
     rows, combos = _walk(tpbs, prog.ops, strides, tables, x, shape[:-1])
-    base = _program_leaf(prog, ins, k, rows)
-    tp = prog.tape
-    G = np.stack(evaluate(tp.g, [o[2] for o in tp.outs], base, len(rows)), 1) \
-        if tp.outs else np.zeros((len(rows), 0))
     out = np.zeros((int(np.prod(shape[:-1])), C))
-    tt = prog.tap_tape
+    tp, tt = prog.tape, prog.tap_tape
     kv = [float((k or {})[nm]) for nm in prog.names]
-
-    def tap(sel, weights):
-        def leaf(t):
-            if t[0] == 'lde':
-                return G[sel, t[1]]
-            if t[0] == 'w':
-                return weights[t[1]]
-            if t[0] == 'ldk':
-                return kv[t[1]]
-            raise KeyError(t)
-        return evaluate(tt.g, [o[2] for o in tt.outs], leaf, len(sel))
-    if prog.linear:
-        everyone = np.arange(len(rows))
-        for prim, w in combos:
-            for (_, c, _), v in zip(tt.outs, tap(everyone, w)):
-                np.add.at(out[:, c], prim, v)
-    else:
+    if not prog.linear:
         ncoef = out.shape[0]
         local = np.arange(len(rows), dtype=np.int64)
         keys = np.concatenate([local * ncoef + prim for prim, _ in combos])
         u, inv = np.unique(keys, return_inverse=True)
         summed = {j: np.bincount(inv, np.concatenate([w[j] for _, w in combos]), len(u))
                   for j in prog.ops}
-        for (_, c, _), v in zip(tt.outs, tap(u // ncoef, summed)):
-            np.add.at(out[:, c], u % ncoef, v)
+    for b in range(B):
+        base = _program_leaf(prog, ins, k, rows, b, B, shared)
+        G = np.stack(evaluate(tp.g, [o[2] for o in tp.outs], base, len(rows)), 1) \
+            if tp.outs else np.zeros((len(rows), 0))
+
+        def tap(sel, weights):
+            def leaf(t):
+                if t[0] == 'lde':
+                    return G[sel, t[1]]
+                if t[0] == 'w':
+                    return weights[t[1]]
+                if t[0] == 'ldk':
+                    return kv[t[1]]
+                raise KeyError(t)
+            return evaluate(tt.g, [o[2] for o in tt.outs], leaf, len(sel))
+        if prog.linear:
+            everyone = np.arange(len(rows))
+            for prim, w in combos:
+                for (_, c, _), v in zip(tt.outs, tap(everyone, w)):
+                    np.add.at(out[:, b * K + c], prim, v)
+        else:
+            for (_, c, _), v in zip(tt.outs, tap(u // ncoef, summed)):
+                np.add.at(out[:, b * K + c], u % ncoef, v)
     return out.reshape(shape)

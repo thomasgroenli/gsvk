@@ -1793,11 +1793,12 @@ The final tree passed the following gates:
 - the seeded stress test at 4 × 1500 ops on both GPUs;
 - an 8-thread correctness run on both GPUs, in both modes.
 
-## 9. Fit kernels (`gsvk.fit`)
+## 9. The programmable kernels (`gsvk.Gather`, `gsvk.Scatter`)
 
-The fit kernels are gsvk.Gather / gsvk.Scatter's (docs/GATHER.md); the
-least-squares Fit moved to rowsolve (its docs/FIT.md). This section keeps the measurements
-behind it: RTX 3090 (595.91), 1e6 samples sorted by cell, a periodic uniform
+`kernel_gather` and `kernel_scatter` (docs/GATHER.md) began as the fit
+kernels; the least-squares Fit moved to rowsolve (its docs/FIT.md). §9.1–9.6
+keep the measurements from the fit's time, §9.7 phase 2's (docs/CORE.md
+§7.3), when the pair took apply's channel loop and dims. §9.1–9.6: RTX 3090 (595.91), 1e6 samples sorted by cell, a periodic uniform
 cubic with value / first / second-derivative variants, 4 channels. The
 prototypes are in the 2026-09-29/30 session scratchpad (`nop/`, `delayed/`).
 
@@ -1933,10 +1934,11 @@ It is now emitted with the rest of the adjoint program.
   - unsorted (per-lane atomics): the rule's 1 per SM takes 634 ms, the
     natural grid 1208.
 
-  With CLUSTER_ADD the fit keeps the natural grid until its kernels take
-  their chunks from the queue.
-- **Order-1 dims stay in the combo loop.** Folding them at load, as apply
-  does, would need per-tpb tails.
+  With CLUSTER_ADD the fit kept the natural grid until its kernels took
+  their chunks from the queue. Since phase 2 they do, and the cap is
+  apply's (§1.4).
+- **Order-1 dims fold at load** since phase 2, as apply's, into a factor
+  per tpb (each distinct piece evaluated once).
 
 ### 9.4 Schemes measured and rejected
 
@@ -2015,4 +2017,58 @@ np.sign), and comparisons with NaN are false, as on the host.
   operand: `min(x, NaN)` gave x on 60 of 300 rows.
 - The mode cost nothing measurable here. The 3090, A6000 and llvmpipe all
   support it.
+
+### 9.7 Phase 2: apply's channel loop and dims, against apply
+
+The identity programs at K = 1 (`Gather(E + d)` with `masked='keep'` for
+apply's accumulating forward, `Gather(E)` for its overwriting one,
+`Scatter({(0, 0): d})` for its adjoint) take the same variant as apply on
+every problem measured: the same tiers, TILE_K, workgroup, coalesce,
+combo split, dim-0 cache, CLUSTER_ADD and RUNS. What differs is the code
+around them. RTX 3090 (595.99), 1e6 sorted samples, order 4, GPU
+timestamps, in-process and interleaved, clocks held up by load
+(`bench/bench_identity.py`; the A/B script interleaves 6 rounds of
+0.25 s of load and 20 timed calls each).
+
+- **The program meta UBO.** Every weight read its coefficient offset from
+  the program meta (binding 8), a second UBO beside apply's meta. Variant
+  0's offset is apply's `coef_offset`, so it comes from there now, and the
+  coefficient staging uses apply's total when every dim has one piece. At
+  n = 64 (a dispatch's floor) the identity's GPU time over apply's went from
+  +0.4–2.1 µs to +0.06–0.32 µs (1D–3D, both directions).
+- **The program's inputs.** The gather's program read its input rows in
+  the store phase: the cooperative store (the coalesced path) loops over
+  its entries, so each invocation issued one dependent load at a time,
+  after the barrier. Apply's forward loads the dual rows it accumulates
+  into per lane, before the walk. Accumulating forward, identity / apply:
+
+  | Inputs load | 1D 32 ch | 2D 32 ch | 2D 256 ch |
+  |---|---|---|---|
+  | in the store phase, one at a time | 1.22 | 0.95 | 1.14 |
+  | per lane before the walk, into the tile | 0.90 | 1.12 | 1.02 |
+  | in the store phase, batched (**kept**) | 1.12 | 0.91 | 1.04 |
+  | batched, before the barrier | 1.17 | 1.00 | 1.04 |
+
+  64 samples per cell. Loading before the walk needs the tile to carry
+  the inputs to the invocation that runs the program: 9 → 17 floats a row
+  at 32 channels, which costs 2D's 64-wide workgroups their occupancy;
+  1D's 96-wide ones gain from the overlap. The overwriting forward reads no
+  input and is within 1% of apply at all three.
+- **The chunk's primal base.** The gather formed each group's primal
+  address as `(prim + g_base + g) · K` per load; apply adds `prim +
+  ch_base` once a combo and loads at immediate offsets. Hoisted as apply's:
+  3D 4 ch 1.04 → 1.01, 4D 4 ch 1.12 → 1.07 (both forms).
+- **The host.** A call validated every argument (24 µs over apply's
+  10 µs a call at n = 64, async). Apply's validated-call cache, keyed on
+  the arguments as passed and the device's free epoch, brings a repeated
+  call to 0.5–0.9 µs over apply's host time (2.5–4.6 µs, submission
+  stubbed out); the rest is the list arguments and the wider key.
+- **Left:** 4D 4 ch forward +7% (more predicated moves and address
+  arithmetic across the walk in the SASS, no single cause), 1D adjoint at
+  high density +14% (4 ch, 256 per cell, a 40 µs kernel: per-group
+  address arithmetic, an IEEE-exact `0 + G` add per group, a few more
+  per-thread shared-memory spills). On llvmpipe the identity runs
+  1.2–1.37× apply in both directions with the same variants, with or
+  without the IEEE-exact mode: Mesa / LLVM's code for the programmable
+  modules, not the tiers.
 
