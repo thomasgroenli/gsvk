@@ -8,8 +8,8 @@ import numpy as np
 
 import gsvk
 from gsvk import _pool
-from tests.common import (device_under_test, expected, random_problem, rel_err, run_isolated,
-                          upload_tpb)
+from tests.common import (apply, device_under_test, expected, random_problem, rel_err,
+                          run_isolated, upload_tpb)
 
 
 class _FakeMem:
@@ -87,12 +87,12 @@ class Pool(unittest.TestCase):
         X, P = self.dev.tensor(x), self.dev.tensor(primal)
         for _ in range(3):
             D = self.dev.zeros(dual.shape)
-            gsvk.apply(tpb, X, P, D)           # queued (async); writes D
+            apply(tpb, X, P, D)           # queued (async); writes D
             D.free()
             fresh = self.dev.tensor(np.full(dual.shape, 7.0, np.float32))
             np.testing.assert_array_equal(fresh.numpy(), 7.0)
         out = self.dev.zeros(dual.shape)
-        gsvk.apply(tpb, X, P, out)
+        apply(tpb, X, P, out)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(out.numpy(), want), 2e-5)
 

@@ -19,8 +19,10 @@ import gsvk
 import gsvk._abi
 import gsvk._kernel
 import gsvk._pipeline
-from gsvk import knobs
-from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
+import gsvk._progkernel
+import gsvk.gather
+from gsvk import _identity, knobs
+from tests.common import (apply, device_under_test, expected, knob_env, random_problem, rel_err,
                           reset_knobs, run_isolated, upload_tpb)
 
 
@@ -38,9 +40,9 @@ class Knobs(unittest.TestCase):
         tpb = upload_tpb(dev, coefs, strides, tables)
         X = dev.tensor(x)
         D = dev.zeros(dual.shape)
-        gsvk.apply(tpb, X, dev.tensor(primal), D)
+        apply(tpb, X, dev.tensor(primal), D)
         P = dev.zeros(primal.shape)
-        gsvk.apply(tpb, X, P, dev.tensor(dual), adjoint=True)
+        apply(tpb, X, P, dev.tensor(dual), adjoint=True)
         gsvk.wait_idle()
         self.assertLess(rel_err(D.numpy(), expected(coefs, strides, tables, x, primal, dual, False)), 2e-5)
         self.assertLess(rel_err(P.numpy(), expected(coefs, strides, tables, x, primal, dual, True)), 2e-5)
@@ -182,8 +184,7 @@ class Knobs(unittest.TestCase):
         self.assertEqual(f(64, 64, 1, True), 1)
 
     def test_fallbacks(self):
-        for env in ({'GS_VK_TUNED_FORCE_CAS': '1'}, {'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'},
-                    {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
+        for env in ({'GS_VK_TUNED_FORCE_CAS': '1'}, {'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'}):
             with self.subTest(env=env), self.knob_env(env):
                 self.probe()
 
@@ -193,28 +194,36 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GS_VK_TUNED_FORCE_NO_SUBGROUP': '1'}):
             self.probe()
             k = gsvk.kernel.kernel_for(self.dev)
-            self.assertTrue(k.adj_slot.name.endswith('_nosg'), k.adj_slot.name)
-            for slot in (k.adj_slot, k.fwd_slot):
+            self.assertTrue(k.scatter_spv_name.endswith('_nosg'), k.scatter_spv_name)
+            for name in (k.scatter_spv_name, 'kernel_gather'):
                 self.assertEqual(gsvk._pipeline.required_subgroup_ops(
-                    gsvk._pipeline._load_spv(slot.name)), 0)
-            ca = gsvk._abi.ADJ_SPEC_FIELDS.index('cluster_add')
-            self.assertTrue(all(spec[ca] == 0 for spec in k.adj_slot.variants))
+                    gsvk._pipeline._load_spv(name)), 0)
+            pk = gsvk.gather.prog_kernel_for(k)
+            ca = gsvk._abi.PROG_SPEC_FIELDS.index('cluster_add')
+            variants = _identity._T._slots[pk].variants
+            self.assertTrue(variants)
+            self.assertTrue(all(spec[ca] == 0 for spec in variants))
 
     def test_shared_memory_budget(self):
         """Overrides that need more shared memory than the device has are
         refused before a pipeline is built (MCC=64, WG=256 hung the 3090)."""
         k = gsvk.kernel.kernel_for(self.dev)
         with self.assertRaises(gsvk.InvalidError):
-            k._check_apply_resources(dict(max_cached_ch=64, tile_k=2, wg_size=256,
-                                          smem_floats=1, max_register_ch=4))
+            gsvk.gather._check_resources(k, dict(max_cached_ch=64, tile_k=2, wg_size=256,
+                                                 smem_floats=1, max_register_ch=4,
+                                                 coalesce_dual=0, combo_split0=1,
+                                                 combo_split1=1), 1, 'gather')
         with self.knob_env({'GS_VK_TUNED_MAX_CACHED_CH': '64', 'GS_VK_TUNED_MAX_REGISTER_CH': '4',
                             'GS_VK_TUNED_WG_SIZE': '256'}):
             with self.assertRaises(gsvk.InvalidError):
                 self.probe()
 
-    def test_no_push_descriptor_disables_encode(self):
+    def test_no_push_descriptor_is_unsupported(self):
+        """Without VK_KHR_push_descriptor the gather, the scatter and the
+        encode family say so."""
         with self.knob_env({'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
-            self.probe()
+            with self.assertRaises(gsvk.UnsupportedError):
+                self.probe()
             axes = [gsvk.upload_axis(self.dev, np.arange(5, dtype=np.float32))]
             with self.assertRaises(gsvk.UnsupportedError):
                 gsvk.encode(axes, self.dev.zeros((3, 1)), self.dev.zeros((3, 1), gsvk.ENCODED))
@@ -224,7 +233,7 @@ class Knobs(unittest.TestCase):
             tpb, X, coefs, strides, tables, x, primal, dual = self.probe()
             D2 = self.dev.zeros(dual.shape)
             for _ in range(9):
-                gsvk.apply(tpb, X, self.dev.tensor(primal), D2)
+                apply(tpb, X, self.dev.tensor(primal), D2)
             gsvk.wait_idle()
             want = 9 * expected(coefs, strides, tables, x, primal, dual, False)
             self.assertLess(rel_err(D2.numpy(), want), 2e-5)
@@ -237,10 +246,10 @@ class Knobs(unittest.TestCase):
             dev = self.dev
             tpb, X, *_ , dual = self.probe()
             P = dev.tensor(np.ones((6, 5, 4), np.float32))
-            n = gsvk._kernel.APPLY_RECORDINGS  # each call misses: up to n in flight
+            n = gsvk._progkernel.PROG_RECORDINGS  # each call misses: up to n in flight
             for _ in range(10 * n):
                 d = dev.empty(dual.shape)
-                gsvk.apply(tpb, X, P, d)
+                apply(tpb, X, P, d)
                 del d
             self.assertLessEqual(len(dev._graveyard), n + 2)
             gsvk.wait_idle()
@@ -251,7 +260,7 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GS_VK_TUNED_ASYNC': '0'}):
             tpb, X, *_, primal, dual = self.probe()
             D = self.dev.zeros(dual.shape)
-            gsvk.apply(tpb, X, self.dev.tensor(primal), D)
+            apply(tpb, X, self.dev.tensor(primal), D)
             self.assertEqual(self.dev.completed_value(), self.dev.last_signal)
 
     def test_wait_modes(self):
@@ -281,31 +290,6 @@ class Knobs(unittest.TestCase):
         if 'GPU=' not in err.getvalue():
             self.skipTest('device exposes no timestamp support')
 
-    def test_perf_query_is_harmless(self):
-        with self.knob_env({'GS_VK_TUNED_PERF': '1'}), contextlib.redirect_stderr(io.StringIO()):
-            self.probe()
-
-    def test_profiled_dispatch_is_the_call(self):
-        """GS_VK_TUNED_PERF: when the profiler reports it dispatched the call,
-        apply must not dispatch again (it used to accumulate twice). The
-        extension is rare, so the profiler is faked."""
-        dev = self.dev
-        rng = np.random.default_rng(0)
-        coefs, strides, tables, x, primal, dual = random_problem(rng, [6], 3, 200, 2)
-        tpb = upload_tpb(dev, coefs, strides, tables)
-        X, P = dev.tensor(x), dev.tensor(primal)
-        k = gsvk.kernel.kernel_for(dev)
-        for handled, factor in ((True, 0), (False, 1)):
-            with self.subTest(handled=handled):
-                D = dev.zeros(dual.shape)
-                k.perf = mock.Mock(maybe_profile=mock.Mock(return_value=handled))
-                try:
-                    gsvk.apply(tpb, X, P, D)
-                finally:
-                    k.perf = None
-                want = factor * expected(coefs, strides, tables, x, primal, dual, False)
-                np.testing.assert_allclose(D.numpy(), want, rtol=2e-5, atol=1e-6)
-
     def test_pipeline_disk_cache(self):
         with tempfile.TemporaryDirectory() as d:
             with self.knob_env({'GS_VK_TUNED_CACHE_DIR': d}):
@@ -324,7 +308,7 @@ class KnobsFreshProcess(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             r = run_isolated('''
 import numpy as np, gsvk
-from gsvk import knobs
+from gsvk import _identity, knobs
 from tests.common import device_under_test
 assert knobs.async_dispatch()
 dev = device_under_test()

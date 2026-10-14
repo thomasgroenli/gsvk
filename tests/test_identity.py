@@ -1,4 +1,6 @@
-"""apply(): the C apply_cases golden tests plus randomized oracle comparisons."""
+"""The identity programs (gsvk/_identity.py, through tests.common.apply, which
+keeps gsvk.apply's signature): the C apply_cases golden tests plus randomized
+oracle comparisons of the walk and the scatter."""
 
 from __future__ import annotations
 
@@ -13,8 +15,10 @@ import volkano as vk
 
 import gsvk
 import gsvk._kernel
-from tests.common import (device_under_test, expected, knob_env, overwritten, random_problem,
-                          rel_err, tent_coefficients, upload_tpb)
+import gsvk._progkernel
+import gsvk.gather
+from tests.common import (apply, device_under_test, expected, knob_env, last_prep, last_variant,
+                          overwritten, random_problem, rel_err, tent_coefficients, upload_tpb)
 
 TOL = 2e-5
 
@@ -29,7 +33,7 @@ class GoldenCases(unittest.TestCase):
     def forward(self, basis, primal):
         p = self.dev.tensor(np.asarray(primal, np.float32).reshape(-1, 1))
         d = self.dev.zeros((4, 1))
-        gsvk.apply([basis], self.x, p, d)
+        apply([basis], self.x, p, d)
         return d.numpy()[:, 0]
 
     def test_forward(self):
@@ -40,7 +44,7 @@ class GoldenCases(unittest.TestCase):
         b = gsvk.upload_basis(self.dev, tent_coefficients(4))
         p = self.dev.zeros((4, 1))
         d = self.dev.tensor(np.ones((4, 1), np.float32))
-        gsvk.apply([b], self.x, p, d, adjoint=True)
+        apply([b], self.x, p, d, adjoint=True)
         # Each sample splits 0.5/0.5 between its two cells; every cell gets 1.
         np.testing.assert_allclose(p.numpy()[:, 0], [1, 1, 1, 1], rtol=1e-6)
 
@@ -64,7 +68,7 @@ class GoldenCases(unittest.TestCase):
         b = gsvk.upload_basis(self.dev, tent_coefficients(4))
         p = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         d = self.dev.tensor(np.full((4, 1), 100, np.float32))
-        gsvk.apply([b], self.x, p, d)
+        apply([b], self.x, p, d)
         np.testing.assert_allclose(d.numpy()[:, 0], [115, 125, 135, 125], rtol=1e-6)
 
     def test_overwrite(self):
@@ -73,18 +77,18 @@ class GoldenCases(unittest.TestCase):
         p = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         d = self.dev.tensor(np.full((4, 1), 100, np.float32))
         for _ in range(2):
-            gsvk.apply([b], self.x, p, d, accumulate=False)
+            apply([b], self.x, p, d, accumulate=False)
             np.testing.assert_allclose(d.numpy()[:, 0], [15, 25, 35, 25], rtol=1e-6)
         dual = self.dev.tensor(np.ones((4, 1), np.float32))
         for _ in range(2):
-            gsvk.apply([b], self.x, p, dual, adjoint=True, accumulate=False)
+            apply([b], self.x, p, dual, adjoint=True, accumulate=False)
             np.testing.assert_allclose(p.numpy()[:, 0], [1, 1, 1, 1], rtol=1e-6)
         # A NaN sample is masked: nothing is written for it, so its row keeps
         # what it held.
         x = self.dev.tensor(gsvk.pack_encoded([[0.5], [np.nan], [2.5], [3.5]]))
         pp = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         d = self.dev.tensor(np.full((4, 1), 100, np.float32))
-        gsvk.apply([b], x, pp, d, accumulate=False)
+        apply([b], x, pp, d, accumulate=False)
         np.testing.assert_allclose(d.numpy()[:, 0], [15, 100, 35, 25], rtol=1e-6)
 
     def test_nan_skips_sample(self):
@@ -92,12 +96,12 @@ class GoldenCases(unittest.TestCase):
         x = self.dev.tensor(gsvk.pack_encoded([[0.5], [np.nan], [2.5], [3.5]]))
         p = self.dev.tensor(np.array([[10], [20], [30], [40]], np.float32))
         d = self.dev.zeros((4, 1))
-        gsvk.apply([b], x, p, d)
+        apply([b], x, p, d)
         np.testing.assert_allclose(d.numpy()[:, 0], [15, 0, 35, 25], rtol=1e-6)
 
 
 class Validation(unittest.TestCase):
-    """Error classes stand in for the C validator's status codes."""
+    """The error classes a bad call raises (gsvk.Gather / Scatter's checks)."""
 
     def setUp(self):
         self.dev = dev = device_under_test()
@@ -107,90 +111,48 @@ class Validation(unittest.TestCase):
         self.d = dev.zeros((4, 1))
 
     def test_ok(self):
-        gsvk.apply([self.b], self.x, self.p, self.d)
-
-    def test_fast_validator_is_a_subset(self):
-        """The fast validator accepts nothing the detailed one rejects."""
-        from gsvk import validate as V
-        dev, b = self.dev, self.b
-        freed = dev.zeros((4, 1))
-        freed.free()
-        enc = gsvk.ENCODED
-        mismatched = gsvk.Basis1D(dev.tensor(tent_coefficients(4)), 1,
-                                  dev.tensor(np.zeros((1, 3), np.int32)))  # width 3 != order 2
-        bad = {
-            'x dtype': ([b], dev.zeros((4, 1), np.int32), self.p, self.d),
-            'x float32': ([b], dev.zeros((4, 1)), self.p, self.d),
-            'x ndim': ([b], dev.zeros((4,), enc), self.p, self.d),
-            'x width': ([b], dev.zeros((4, 2), enc), self.p, self.d),
-            'rows': ([b], self.x, self.p, dev.zeros((5, 1))),
-            'channels': ([b], self.x, dev.zeros((4, 2)), self.d),
-            'primal rank': ([b], self.x, dev.zeros((4,)), self.d),
-            'freed dual': ([b], self.x, self.p, freed),
-            'empty tpb': ([], self.x, self.p, self.d),
-            'table width': ([mismatched], self.x, self.p, self.d),
-            'second basis': ([b, mismatched], dev.zeros((4, 2), enc), dev.zeros((4, 4, 1)),
-                             self.d),
-            'not a tensor': ([b], np.zeros((4, 1), np.float32), self.p, self.d),
-            'combos': self.orders_call([4] * 15 + [2]),
-        }
-        for name, args in bad.items():
-            with self.subTest(name):
-                with self.assertRaises(gsvk.GsError):
-                    V._validate_apply_inputs_detailed(*args)
-                try:
-                    fast = V._apply_fast(*args)
-                except Exception:
-                    fast = None
-                self.assertIsNone(fast)
-        limit = dev.max_ssbo_bytes
-        dev.max_ssbo_bytes = 8
-        try:
-            self.assertIsNone(V._apply_fast([b], self.x, self.p, self.d))
-        finally:
-            dev.max_ssbo_bytes = limit
-        self.assertIs(V._apply_fast([b], self.x, self.p, self.d), dev)
+        apply([self.b], self.x, self.p, self.d)
 
     def test_empty_tpb(self):
         with self.assertRaises(gsvk.NdimError):
-            gsvk.apply([], self.x, self.p, self.d)
+            apply([], self.x, self.p, self.d)
 
     def test_primal_rank(self):
         with self.assertRaises(gsvk.NdimError):
-            gsvk.apply([self.b], self.x, self.dev.zeros((4,)), self.d)
+            apply([self.b], self.x, self.dev.zeros((4,)), self.d)
 
     def test_sample_count_mismatch(self):
         with self.assertRaises(gsvk.ShapeError):
-            gsvk.apply([self.b], self.dev.zeros((5, 1), gsvk.ENCODED), self.p, self.d)
+            apply([self.b], self.dev.zeros((5, 1), gsvk.ENCODED), self.p, self.d)
 
     def test_x_width(self):
         with self.assertRaises(gsvk.ShapeError):
-            gsvk.apply([self.b], self.dev.zeros((4, 2), gsvk.ENCODED), self.p, self.d)
+            apply([self.b], self.dev.zeros((4, 2), gsvk.ENCODED), self.p, self.d)
 
     def test_channel_mismatch(self):
         with self.assertRaises(gsvk.ShapeError):
-            gsvk.apply([self.b], self.x, self.dev.zeros((4, 2)), self.d)
+            apply([self.b], self.x, self.dev.zeros((4, 2)), self.d)
 
     def test_table_width(self):
         bad = gsvk.upload_basis(self.dev, tent_coefficients(4), table=[[0, 1, 2]])
         with self.assertRaises(gsvk.ShapeError):
-            gsvk.apply([bad], self.x, self.p, self.d)
+            apply([bad], self.x, self.p, self.d)
 
     def test_dtype(self):
         for dt in (np.int32, np.float32):   # float32: genspline's interval + frac
             with self.assertRaises(gsvk.InvalidError):
-                gsvk.apply([self.b], self.dev.zeros((4, 1), dt), self.p, self.d)
+                apply([self.b], self.dev.zeros((4, 1), dt), self.p, self.d)
 
     def test_freed(self):
         x = self.dev.zeros((4, 1), gsvk.ENCODED)
         x.free()
         with self.assertRaises(gsvk.InvalidError):
-            gsvk.apply([self.b], x, self.p, self.d)
+            apply([self.b], x, self.p, self.d)
 
     def test_too_many_dims(self):
         tpb = [self.b] * (gsvk.MAX_NDIM + 1)
         with self.assertRaises(gsvk.NdimError):
-            gsvk.apply(tpb, self.x, self.p, self.d)
+            apply(tpb, self.x, self.p, self.d)
 
     def orders_call(self, orders):
         """Apply arguments with one basis per order, on a one-cell primal."""
@@ -199,14 +161,10 @@ class Validation(unittest.TestCase):
         return tpb, dev.zeros((4, n), gsvk.ENCODED), dev.zeros((1,) * n + (1,)), self.d
 
     def test_combo_count(self):
-        """Π order, the combos per sample, is an int32 on the device: 2^30
-        passes, 2^31 is refused (it overflowed the meta)."""
-        from gsvk import validate as V
-        fits = self.orders_call([4] * 15 + [1])
-        self.assertIs(V._apply_fast(*fits), self.dev)
-        self.assertIs(V._validate_apply_inputs_detailed(*fits), self.dev)
+        """Π order, the combos per sample, is an int32 on the device: 2^31 is
+        refused (it overflowed the meta)."""
         with self.assertRaises(gsvk.InvalidError):
-            gsvk.apply(*self.orders_call([4] * 15 + [2]))
+            apply(*self.orders_call([4] * 15 + [2]))
 
 
 class Randomized(unittest.TestCase):
@@ -226,10 +184,10 @@ class Randomized(unittest.TestCase):
                               adjoint=adjoint, **{k: str(v) for k, v in kw.items()}):
                 if adjoint:
                     out, other = self.dev.zeros(primal.shape), self.dev.tensor(dual)
-                    gsvk.apply(tpb, X, out, other, adjoint=True)
+                    apply(tpb, X, out, other, adjoint=True)
                 else:
                     other, out = self.dev.tensor(primal), self.dev.zeros(dual.shape)
-                    gsvk.apply(tpb, X, other, out)
+                    apply(tpb, X, other, out)
                 want = expected(coefs, strides, tables, x, primal, dual, adjoint)
                 self.assertLess(rel_err(out.numpy(), want), TOL)
 
@@ -246,7 +204,7 @@ class Randomized(unittest.TestCase):
             for accumulate in (True, False):
                 with self.subTest(ndim=ndim, n_channels=n_channels, accumulate=accumulate):
                     D = self.dev.tensor(dual)
-                    gsvk.apply(tpb, X, P, D, accumulate=accumulate)
+                    apply(tpb, X, P, D, accumulate=accumulate)
                     want = expected(coefs, strides, tables, x, primal, dual, False)
                     want = want + dual if accumulate else overwritten(want, dual, x)
                     self.assertLess(rel_err(D.numpy(), want), TOL)
@@ -262,12 +220,12 @@ class Randomized(unittest.TestCase):
             with self.subTest(split=split), knob_env(self.dev, {'GS_VK_TUNED_CHUNK_SPLIT': split}):
                 for accumulate in (True, False):
                     D = self.dev.tensor(dual)
-                    gsvk.apply(tpb, X, self.dev.tensor(primal), D, accumulate=accumulate)
+                    apply(tpb, X, self.dev.tensor(primal), D, accumulate=accumulate)
                     want = expected(coefs, strides, tables, x, primal, dual, False)
                     self.assertLess(rel_err(D.numpy(), want + dual if accumulate
                                             else overwritten(want, dual, x)), TOL)
                     P = self.dev.tensor(primal)
-                    gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True, accumulate=accumulate)
+                    apply(tpb, X, P, self.dev.tensor(dual), adjoint=True, accumulate=accumulate)
                     want = expected(coefs, strides, tables, x, primal, dual, True)
                     self.assertLess(rel_err(P.numpy(), want + primal if accumulate else want), TOL)
 
@@ -290,14 +248,11 @@ class Randomized(unittest.TestCase):
             with self.subTest(cluster_add=ca, sms=sms, sorted=srt), knob_env(self.dev, env), \
                     mock.patch.object(self.dev, 'sm_count', sms):
                 P = self.dev.tensor(primal)
-                gsvk.apply(tpb, self.dev.tensor(xs), P, self.dev.tensor(ds), adjoint=True,
-                           accumulate=False)
-                k = gsvk._kernel.kernel_for(self.dev)
-                preps = [p for p in k.preps.values() if p.adjoint]
-                self.assertEqual(len(preps), 1)
-                gx, gy = preps[0].groups
+                apply(tpb, self.dev.tensor(xs), P, self.dev.tensor(ds), adjoint=True,
+                      accumulate=False)
+                gx, gy = last_prep(self.dev).groups
                 self.assertLessEqual(gx * gy, max(sms, gy))
-                self.assertEqual(k.last_apply_variant['queue'], 1)
+                self.assertEqual(last_variant(self.dev)['queue'], 1)
                 self.assertLess(rel_err(P.numpy(), want_sorted if srt else want), TOL)
 
     def test_queue(self):
@@ -316,11 +271,11 @@ class Randomized(unittest.TestCase):
                     want = expected(coefs, strides, tables, x, primal, dual, adjoint)
                     out = self.dev.tensor(primal if adjoint else dual)
                     if adjoint:
-                        gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True, accumulate=False)
+                        apply(tpb, X, out, self.dev.tensor(dual), adjoint=True, accumulate=False)
                     else:
-                        gsvk.apply(tpb, X, self.dev.tensor(primal), out, accumulate=False)
+                        apply(tpb, X, self.dev.tensor(primal), out, accumulate=False)
                         want = overwritten(want, dual, x)
-                    self.assertEqual(gsvk._kernel.kernel_for(self.dev).last_apply_variant['queue'], 1)
+                    self.assertEqual(last_variant(self.dev)['queue'], 1)
                     self.assertLess(rel_err(out.numpy(), want), TOL)
 
     def test_combo_split(self):
@@ -341,7 +296,7 @@ class Randomized(unittest.TestCase):
                         knob_env(self.dev, {'GS_VK_TUNED_COMBO_SPLIT': split}):
                     for accumulate in (True, False):
                         D = self.dev.tensor(dual)
-                        gsvk.apply(tpb, X, P, D, accumulate=accumulate)
+                        apply(tpb, X, P, D, accumulate=accumulate)
                         self.assertLess(rel_err(D.numpy(), want + dual if accumulate
                                                 else overwritten(want, dual, x)), TOL)
 
@@ -365,11 +320,11 @@ class Randomized(unittest.TestCase):
                     for adjoint in (False, True):
                         if adjoint:
                             out = self.dev.zeros(primal.shape)
-                            gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
+                            apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
                         else:
                             out = self.dev.zeros(dual.shape)
-                            gsvk.apply(tpb, X, self.dev.tensor(primal), out)
-                        variant = gsvk._kernel.kernel_for(self.dev).last_apply_variant
+                            apply(tpb, X, self.dev.tensor(primal), out)
+                        variant = last_variant(self.dev)
                         self.assertEqual(variant['dim0_cache'] > 0, cache == '1')
                         want = expected(coefs, strides, tables, x, primal, dual, adjoint)
                         self.assertLess(rel_err(out.numpy(), want), TOL)
@@ -408,16 +363,15 @@ class Randomized(unittest.TestCase):
                 pp = np.ascontiguousarray(primal.transpose(*perm, 3))
                 tpb, X = upload_tpb(self.dev, pc, ps, pt), self.dev.tensor(px)
                 D = self.dev.zeros(dual.shape)
-                gsvk.apply(tpb, X, self.dev.tensor(pp), D)
-                k = gsvk._kernel.kernel_for(self.dev)
-                v = dict(k.last_apply_variant)
+                apply(tpb, X, self.dev.tensor(pp), D)
+                v = dict(last_variant(self.dev))
                 self.assertEqual([((v['x_col_0'] >> (5 * d)) & 31) for d in range(3)],
                                  [perm.index(c) for c in (0, 1, 2)])
                 variants.add(tuple(sorted((f, x) for f, x in v.items() if not f.startswith('x_col'))))
                 forwards.append(D.numpy())
                 self.assertLess(rel_err(forwards[-1], expected(pc, ps, pt, px, pp, dual, False)), TOL)
                 P = self.dev.zeros(pp.shape)
-                gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True)
+                apply(tpb, X, P, self.dev.tensor(dual), adjoint=True)
                 self.assertLess(rel_err(P.numpy(), expected(pc, ps, pt, px, pp, dual, True)), TOL)
         self.assertEqual(len(variants), 1, variants)
         for f in forwards[1:]:
@@ -437,10 +391,10 @@ class Randomized(unittest.TestCase):
                 with self.subTest(orders=orders, adjoint=adjoint):
                     if adjoint:
                         out = self.dev.zeros(primal.shape)
-                        gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
+                        apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
                     else:
                         out = self.dev.zeros(dual.shape)
-                        gsvk.apply(tpb, X, self.dev.tensor(primal), out)
+                        apply(tpb, X, self.dev.tensor(primal), out)
                     want = expected(coefs, strides, tables, x, primal, dual, adjoint)
                     self.assertLess(rel_err(out.numpy(), want), TOL)
 
@@ -488,11 +442,11 @@ class Randomized(unittest.TestCase):
                 with self.subTest(ndim=nd, adjoint=adjoint):
                     if adjoint:
                         out = self.dev.zeros(primal.shape)
-                        gsvk.apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
+                        apply(tpb, X, out, self.dev.tensor(dual), adjoint=True)
                     else:
                         out = self.dev.zeros(dual.shape)
-                        gsvk.apply(tpb, X, self.dev.tensor(primal), out)
-                    v = gsvk._kernel.kernel_for(self.dev).last_apply_variant
+                        apply(tpb, X, self.dev.tensor(primal), out)
+                    v = last_variant(self.dev)
                     self.assertEqual(v['nact'], 4)
                     if nd == 32:
                         self.assertLess(v['identity_mask'], 0)
@@ -539,7 +493,7 @@ class Randomized(unittest.TestCase):
         x = x[np.argsort(gsvk.unpack_encoded(x)[:, 0])]
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         out = self.dev.zeros(primal.shape)
-        gsvk.apply(tpb, self.dev.tensor(x), out, self.dev.tensor(dual), adjoint=True)
+        apply(tpb, self.dev.tensor(x), out, self.dev.tensor(dual), adjoint=True)
         want = expected(coefs, strides, tables, x, primal, dual, True)
         self.assertLess(rel_err(out.numpy(), want), TOL)
 
@@ -576,10 +530,10 @@ class LargeIntervals(unittest.TestCase):
         tpb = [gsvk.upload_basis(dev, coefs)]
         X = dev.tensor(x)
         D = dev.zeros(dual.shape)
-        gsvk.apply(tpb, X, dev.tensor(primal), D)
+        apply(tpb, X, dev.tensor(primal), D)
         self.assertLess(rel_err(D.numpy(), want_f), 1e-5)
         P = dev.zeros(primal.shape)
-        gsvk.apply(tpb, X, P, dev.tensor(dual), adjoint=True)
+        apply(tpb, X, P, dev.tensor(dual), adjoint=True)
         self.assertLess(rel_err(P.numpy(), want_a), 1e-5)
 
 
@@ -594,13 +548,13 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        record = mock.patch.object(gsvk._kernel.Kernel, '_record_apply_body', autospec=True,
-                                   side_effect=gsvk._kernel.Kernel._record_apply_body)
+        record = mock.patch.object(gsvk.gather, '_vkCmdDispatch',
+                                   side_effect=gsvk.gather._vkCmdDispatch)
         with record as rec:
-            for _ in range(3 * 4 + 1):  # cycle every ring slot several times
-                gsvk.apply(tpb, X, P, D)
-        # Identical calls replay recordings: at most one recording per slot.
-        self.assertLessEqual(rec.call_count, gsvk._kernel.RING_SIZE)
+            for _ in range(3 * 4 + 1):  # replays as often as the ring could cycle
+                apply(tpb, X, P, D)
+        # Identical calls replay their recording: it is recorded once.
+        self.assertEqual(rec.call_count, 1)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), 13 * want), TOL)
 
@@ -610,17 +564,17 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, A = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        n = gsvk._kernel.RING_SIZE
-        for _ in range(n):   # every slot records the call on A
-            gsvk.apply(tpb, X, P, A)
+        n = gsvk._progkernel.PROG_RECORDINGS
+        for _ in range(n):   # the call on A, recorded once and replayed
+            apply(tpb, X, P, A)
         B = self.dev.zeros(dual.shape)
-        with mock.patch.object(gsvk._kernel.Kernel, '_record_apply_body',
+        with mock.patch.object(gsvk.gather, '_vkCmdDispatch',
                                side_effect=RuntimeError('interrupted')):
             with self.assertRaises(RuntimeError):
-                gsvk.apply(tpb, X, P, B)
+                apply(tpb, X, P, B)
         A.zero()
         for _ in range(n):
-            gsvk.apply(tpb, X, P, A)
+            apply(tpb, X, P, A)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(A.numpy(), n * want), TOL)
 
@@ -632,10 +586,10 @@ class RecordingCache(unittest.TestCase):
         oom = int(vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
         with mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
-                gsvk.apply(tpb, X, P, D)   # submitted now if the GPU is idle,
+                apply(tpb, X, P, D)   # submitted now if the GPU is idle,
                 gsvk.flush(self.dev)       # else deferred until this flush
         self.assertEqual(self.dev.last_signal, before)
-        gsvk.apply(tpb, X, P, D)  # would wait forever on the lost value
+        apply(tpb, X, P, D)  # would wait forever on the lost value
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), want), TOL)
 
@@ -645,7 +599,7 @@ class RecordingCache(unittest.TestCase):
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         for _ in range(3 * gsvk._kernel.RING_SIZE):
-            gsvk.apply(tpb, X, P, D)
+            apply(tpb, X, P, D)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), 3 * gsvk._kernel.RING_SIZE * want), TOL)
 
@@ -668,13 +622,13 @@ class RecordingCache(unittest.TestCase):
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         with self._busy_gpu():
-            gsvk.apply(tpb, X, P, D)   # may also queue a concat fill (ndim > 1)
+            apply(tpb, X, P, D)   # may also queue a concat fill (ndim > 1)
             n = self.dev._b_n
-            gsvk.apply(tpb, X, P, D)
+            apply(tpb, X, P, D)
             self.assertEqual(self.dev._b_n, n + 1)
             gsvk.flush(self.dev)
             self.assertEqual(self.dev._b_n, 0)
-            gsvk.apply(tpb, X, P, D)   # deferred, then flushed by the read's wait
+            apply(tpb, X, P, D)   # deferred, then flushed by the read's wait
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), 3 * want), TOL)
 
@@ -688,10 +642,10 @@ class RecordingCache(unittest.TestCase):
         with self._busy_gpu(), mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 for _ in range(gdev.BATCH_MAX):
-                    gsvk.apply(tpb, X, P, D)
+                    apply(tpb, X, P, D)
         self.assertEqual(self.dev.last_signal, before)
         self.assertEqual(self.dev._b_n, 0)
-        gsvk.apply(tpb, X, P, D)
+        apply(tpb, X, P, D)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), want), TOL)
 
@@ -705,7 +659,7 @@ class RecordingCache(unittest.TestCase):
             D = self.dev.zeros(dual.shape)
             for _ in range(4):  # warm every slot's recording, then reuse it
                 D.zero()
-                gsvk.apply(tpb, X, P, D)
+                apply(tpb, X, P, D)
             want = expected([c * scale for c in coefs], strides, tables, x, primal, dual, False)
             self.assertLess(rel_err(D.numpy(), want), TOL)
 
@@ -723,7 +677,7 @@ class RecordingCache(unittest.TestCase):
         for tpb, coefs in ((tpb_a, a[0]), (tpb_b, coefs_b)) * 3:
             for _ in range(4):
                 D.zero()
-                gsvk.apply(tpb, X, P, D)
+                apply(tpb, X, P, D)
             want = expected(coefs, a[1], a[2], a[3], a[4], a[5], False)
             self.assertLess(rel_err(D.numpy(), want), TOL)
 

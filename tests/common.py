@@ -15,7 +15,7 @@ from unittest import mock
 import numpy as np
 
 import gsvk
-from gsvk import knobs
+from gsvk import _identity, knobs
 from gsvk import reference as ref
 
 REPO = Path(__file__).resolve().parent.parent
@@ -56,6 +56,30 @@ def random_problem(rng, extents, order, n_samples, n_channels, degp1=None,
 
 def upload_tpb(dev, coefs, strides, tables):
     return [gsvk.upload_basis(dev, c, s, t) for c, s, t in zip(coefs, strides, tables)]
+
+
+def apply(tpb, x, primal, dual, adjoint: bool = False, accumulate: bool = True) -> None:
+    """One tpb through the identity programs (gsvk/_identity.py), with the
+    signature gsvk.apply had: forward ``dual (+)= A(x) primal``, adjoint
+    ``primal (+)= A(x)^T dual``. Tests of the walk and the scatter keep their
+    cases through it."""
+    if adjoint:
+        _identity.transpose(tpb, x, primal, dual, accumulate=accumulate)
+    else:
+        _identity.forward(tpb, x, primal, dual, accumulate=accumulate)
+
+
+def last_prep(dev):
+    """The device's latest gather or scatter call's prep: ``.variant`` (spec
+    constants by name), ``.groups`` (the grid)."""
+    from gsvk._kernel import kernel_for
+    from gsvk._progkernel import prog_kernel_for
+    return prog_kernel_for(kernel_for(dev)).last_prep
+
+
+def last_variant(dev) -> dict:
+    """The variant of the device's latest gather or scatter call."""
+    return last_prep(dev).variant
 
 
 def expected(coefs, strides, tables, x, primal, dual, adjoint):

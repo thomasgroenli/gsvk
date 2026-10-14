@@ -10,7 +10,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import assert_encodes_like, device_under_test, rel_err
+from tests.common import apply, assert_encodes_like, device_under_test, rel_err
 
 KV = gsvk.KnotVector
 INF = math.inf
@@ -325,7 +325,7 @@ class OnDevice(unittest.TestCase):
         tables = [s.table for s in space]
         primal = self.rng.standard_normal((*space.shape, 2)).astype(np.float32)
         out = dev.zeros((n, 2))
-        gsvk.apply(tpb, xe, dev.tensor(primal), out)
+        apply(tpb, xe, dev.tensor(primal), out)
         want = ref.apply(coefs, [1, 1, 1], tables, xg, primal.copy(), np.zeros((n, 2), np.float32))
         self.assertLess(rel_err(out.numpy(), want), 2e-5)
 

@@ -493,7 +493,7 @@ gsvk branch `phase2`; rowsolve needs no change.
     costs 0.5–0.9 µs more than an apply instead of 24 µs. A 1D call with
     one piece binds it directly, without the concat.
 - **Tests:** `Groups` (B up to 70, shared inputs, `masked='keep'`),
-  `Identity` (the identity programs against `gsvk.apply`), MAX_NDIM and
+  `Identity` (the identity programs against apply, then the oracle), MAX_NDIM and
   8-dim cases, and a knob grid of 22 forced configurations that each must
   show their path in the calls' variants (shared-memory tier, coalesced
   store, combo split, dim-0 cache, chunk queue, grid y, folded dims).
@@ -539,6 +539,35 @@ the many-channel case. Ratios are identity / apply, GPU time.
   second kernel family. Apply is pruned (branch `prune-apply`); its
   callers use the identity programs, and the rows above are the
   programmable kernels' tuning items.
+
+### 7.5 apply pruned (2026-10-14)
+
+gsvk branch `prune-apply`, on `phase2`.
+
+- **Gone:** `gsvk.apply` (`kernel.apply`, its prepare / run / recording ring
+  and pipelines in `_kernel.py`, its validator), its two shader sources
+  (`kernel_apply_fwd_tuned`, `kernel_apply_adj_tuned`) and sample loader,
+  and their 7 SPIR-V modules (27 → 20); its hardware-counter profiler
+  (`_perf.py`, `GS_VK_TUNED_PERF`, the device's performance-query feature),
+  which only profiled apply; `bench/bench_identity.py`, which compared the
+  two. Public names 53 → 52.
+- **Its callers run the identity programs:** `SortPlan` through
+  `gsvk/_identity.py` (core); the spline layer (`M.apply`, `M.T.apply`,
+  `@`, `Kron`) through its own copy on the public `Gather` / `Scatter`
+  (`spline.py`), as the layer rule asks (tests/test_layers.py).
+- **Gained from apply's reach:** pieces of degp1 past 15 (the Horner loop,
+  the degree from the meta), which apply took and the gather and scatter
+  refused; the order-of-dim-0 ≤ 16 limit, which guarded nothing, is gone.
+- **Changed:** without `VK_KHR_push_descriptor` nothing walks tpbs any more
+  (apply had a descriptor-set path); every driver gsvk targets has it, and
+  Vulkan 1.4 makes it core. The shared walk constants lost apply's name
+  (`WALK_META_INTS`, `QUEUE_ROWS`, `_WALK_SPEC`).
+- **Tests:** apply's suite is `tests/test_identity.py`, through
+  `tests.common.apply`, which keeps apply's signature over the identity
+  programs, so every case of the walk and the scatter stays. Checks of
+  apply's internals moved to the gather's (`last_prep`, the scatter's
+  build, its variants); those of apply's validator went with it.
+  `scripts/pipeline_stats.py` reports the identity programs' variants.
 
 **Phase 3 (optional).** `Map` as a gather with no tpbs: one per-sample
 program kernel with optional stencil and reductions. It only pays if it

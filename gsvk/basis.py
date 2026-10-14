@@ -1,6 +1,6 @@
 """Basis-side types: the Python forms of gs_axis, gs_basis_1d, gs_axes, gs_tpb.
 
-``axes`` (encode side) and ``tpb`` (apply side) are plain sequences of
+``axes`` (encode side) and ``tpb`` (gather / scatter side) are plain sequences of
 :class:`Axis` / :class:`Basis1D`; the three integers an axis's interval
 count, a basis's ``coef_period`` and the primal extent are independent
 (ABI v9) and the kernel wraps each modulo its own period.
@@ -68,7 +68,7 @@ def identity_table(device: Device, order: int) -> Tensor:
     t = tables.get(order)
     if t is None or not t._finalizer.alive:
         t = tables[order] = device.tensor(np.arange(order, dtype=np.int32)[None, :])
-        # Shared by every basis that asks, and the apply kernel skips the
+        # Shared by every basis that asks, and the walk skips the
         # table load for it (identity mask), so its contents are fixed.
         t.identity = True
         t.read_only = True

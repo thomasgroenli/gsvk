@@ -8,7 +8,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import (assert_encodes_like, device_under_test, expected, knob_env,
+from tests.common import (apply, assert_encodes_like, device_under_test, expected, knob_env,
                           oracle_encode, overwritten, random_problem, rel_err, tent_coefficients,
                           upload_tpb)
 
@@ -371,7 +371,7 @@ class SortedApply(unittest.TestCase):
                                    atol=1e-6)
         gsvk.histogram(axes, xe, si, bo)
         gsvk.permute(xe, xs, si)
-        gsvk.apply(tpb, xs, primal, dual_s)
+        apply(tpb, xs, primal, dual_s)
         gsvk.permute(dual_s, dual, si, inverse=True)
         np.testing.assert_allclose(dual.numpy()[:, 0], [25, 15, 35, 25], rtol=1e-6)
 
@@ -396,7 +396,7 @@ class SortedApply(unittest.TestCase):
 
         # forward
         P, Ds, D = dev.tensor(primal), dev.zeros(dual.shape), dev.zeros(dual.shape)
-        gsvk.apply(tpb, xs, P, Ds)
+        apply(tpb, xs, P, Ds)
         gsvk.permute(Ds, D, si, inverse=True)
         want = expected(coefs, strides, tables, x_enc, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), want), 2e-5)
@@ -404,7 +404,7 @@ class SortedApply(unittest.TestCase):
         # adjoint: permute dual into sort order, no inverse afterwards
         Dd, Dds, Pa = dev.tensor(dual), dev.zeros(dual.shape), dev.zeros(primal.shape)
         gsvk.permute(Dd, Dds, si)
-        gsvk.apply(tpb, xs, Pa, Dds, adjoint=True)
+        apply(tpb, xs, Pa, Dds, adjoint=True)
         want = expected(coefs, strides, tables, x_enc, primal, dual, True)
         self.assertLess(rel_err(Pa.numpy(), want), 2e-5)
 
@@ -486,9 +486,9 @@ class SortPlanTests(unittest.TestCase):
         b = dual
         r_s = dev.empty(b.shape)
         gsvk.permute(dev.tensor(-b), r_s, plan.sample_indices)   # -b, sorted
-        gsvk.apply(tpb, plan.x_sorted, dev.tensor(primal), r_s)    # r = A p - b, sorted
+        apply(tpb, plan.x_sorted, dev.tensor(primal), r_s)    # r = A p - b, sorted
         g = dev.zeros(primal.shape)
-        gsvk.apply(tpb, plan.x_sorted, g, r_s, adjoint=True)       # g = Aᵀ r
+        apply(tpb, plan.x_sorted, g, r_s, adjoint=True)       # g = Aᵀ r
         r = expected(coefs, strides, tables, x_enc, primal, b, False) - b
         want = expected(coefs, strides, tables, x_enc, primal, r, True)
         self.assertLess(rel_err(g.numpy(), want), 1e-4)

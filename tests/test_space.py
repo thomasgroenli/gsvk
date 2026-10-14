@@ -13,7 +13,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import assert_encodes_like, device_under_test, rel_err
+from tests.common import apply, assert_encodes_like, device_under_test, rel_err
 
 TOL = 2e-5
 INF = math.inf
@@ -268,12 +268,12 @@ class HandBuilt(unittest.TestCase):
         dual = self.rng.standard_normal((len(x), n_ch)).astype(np.float32)
 
         out = dev.zeros(dual.shape)
-        gsvk.apply(tpb, xe, dev.tensor(primal), out)
+        apply(tpb, xe, dev.tensor(primal), out)
         want = ref.apply(coefs, strides, tables, x, primal.copy(), np.zeros_like(dual))
         self.assertLess(rel_err(out.numpy(), want), TOL)
 
         out = dev.zeros(primal.shape)
-        gsvk.apply(tpb, xe, out, dev.tensor(dual), adjoint=True)
+        apply(tpb, xe, out, dev.tensor(dual), adjoint=True)
         want = ref.apply(coefs, strides, tables, x, np.zeros_like(primal), dual.copy(), True)
         self.assertLess(rel_err(out.numpy(), want), TOL)
 

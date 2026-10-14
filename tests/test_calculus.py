@@ -10,7 +10,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test, rel_err
+from tests.common import apply, device_under_test, rel_err
 
 KV = gsvk.KnotVector
 INF = math.inf
@@ -288,7 +288,7 @@ class Spaces(unittest.TestCase):
         gsvk.encode(axes, dev.tensor(x), xe)
         primal = self.rng.standard_normal((*A.shape, 1)).astype(np.float32)
         out = dev.zeros((300, 1))
-        gsvk.apply(dtpb, xe, dev.tensor(primal), out)
+        apply(dtpb, xe, dev.tensor(primal), out)
         want = ref.apply([s.pieces.astype(np.float32) for s in D], [1, 1], [s.table for s in D],
                          xe.numpy(), primal.copy(), np.zeros((300, 1), np.float32))
         self.assertLess(rel_err(out.numpy(), want), 2e-5)

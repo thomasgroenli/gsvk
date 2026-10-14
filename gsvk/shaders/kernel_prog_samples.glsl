@@ -1,5 +1,5 @@
-/* Per-sample state for one grid-stride step of the programmable kernels:
- * kernel_apply_samples.glsl with a tail factor per op. A textual fragment
+/* Per-sample state for one grid-stride step of the programmable kernels,
+ * with a tail factor per op (the loader apply had). A textual fragment
  * each module includes at the top of its grid-stride loop body. From
  * `chunk_base`, `tid`, LANES_WG, SPLIT_CS and SAMPLE_OF(k) it declares
  * sn_k, valid, in_range, ix_int, ix_frac and crow (the coefficient row,

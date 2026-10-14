@@ -74,6 +74,22 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
   and **`gsvk.reference.scatter(prog, ..., shape, ins, k, shared)`** are the
   float64 oracles, on numpy arrays.
 
+**The identity programs** are interpolation and its transpose, what
+`gsvk.apply` did until it was pruned (CORE.md §7.4): one tpb, K = 1, so every
+channel is a group.
+
+```python
+A   = gsvk.Gather(lambda E, k: [E[0][0]], components=1)              # dual  = A(x) c
+Add = gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)    # dual += A(x) c
+AT  = gsvk.Scatter(lambda d, k: {(0, 0): d[0]}, components=1)        # c    += Aᵀ(x) dual
+A([tpb], x, c, [dual], masked='keep')
+Add([tpb], x, c, [dual], ins=[dual], masked='keep')
+AT([tpb], x, c, ins=[dual])                   # accumulate=False overwrites c
+```
+
+The spline layer (`M @ c`, `M.apply`, `M.T.apply`, `Kron`) and
+`SortPlan.apply` run these.
+
 ## 2. The program language
 
 ```python
@@ -210,12 +226,11 @@ tests/test_gather.py `LeastSquares`):
 | Limit | Value |
 |---|---|
 | Primal | ndim ≤ 32 (`MAX_NDIM`); K ≤ 16 components a group, any number of groups |
-| Per program | ≤ 16 tpbs, ≤ 4 distinct pieces per dim, degp1 ≤ 15 |
+| Per program | ≤ 16 tpbs, ≤ 4 distinct pieces per dim (degp1 ≤ 15 unrolled, more in a loop) |
 | Jet | ≤ 64 (tpb, component) pairs |
 | Scatter | G ≤ 128 values |
 | Per-sample tensors | ≤ 3 inputs, ≤ 2 outputs (gather) |
 | Scalars | ≤ 16 |
-| Order | the highest-order dim ≤ 16 |
 | Tapes | ≤ 512 instructions each, ≤ 32 distinct literals, ≤ 256 registers |
 | Device | needs `VK_KHR_push_descriptor` |
 

@@ -10,9 +10,9 @@
 
 ``@`` allocates and overwrites, as numpy does; a sample whose position is
 masked (NaN, or ±∞ on a periodic axis) reads NaN and adds nothing to
-``Aᵀ(x) r``. In loops,
-``M.apply`` / ``M.T.apply`` write into a given tensor with gsvk.apply's
-accumulate convention. The first version does not sort: both directions
+``Aᵀ(x) r``. In loops, ``M.apply`` / ``M.T.apply`` write into a given
+tensor, accumulating unless ``accumulate=False``. Both run the identity
+programs: gsvk.Gather and gsvk.Scatter with one tpb and K = 1. The first version does not sort: both directions
 run over the positions in the caller's order.
 """
 
@@ -25,7 +25,8 @@ import numpy as np
 from .device import Tensor
 from .encoded import ENCODED
 from .errors import ShapeError
-from .kernel import apply, encode
+from .gather import Gather, Scatter
+from .kernel import encode
 from .space import Space
 
 __all__ = ['SpaceMatrix', 'Spline']
@@ -50,11 +51,32 @@ def _coefficients(space: Space, c, what: str) -> Tensor:
     return c
 
 
+# The identity programs on the core's public API (the core keeps its own
+# for SortPlan, gsvk/_identity.py): A(x) c into a sample row, added to it or
+# not (a masked sample's row keeps what it held), and the transpose.
+_ADD = Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)
+_PUT = Gather(lambda E, k: [E[0][0]], components=1)
+_T = Scatter(lambda d, k: {(0, 0): d[0]}, components=1)
+
+
+def _forward(tpb, x_encoded: Tensor, c: Tensor, out: Tensor, accumulate: bool) -> None:
+    """out[s] (+)= (A_tpb c)(x_s), every channel."""
+    if accumulate:
+        _ADD([tpb], x_encoded, c, [out], ins=[out], masked='keep')
+    else:
+        _PUT([tpb], x_encoded, c, [out], masked='keep')
+
+
+def _transpose(tpb, x_encoded: Tensor, out: Tensor, r: Tensor, accumulate: bool) -> None:
+    """out (+)= A_tpb(x)^T r."""
+    _T([tpb], x_encoded, out, ins=[r], accumulate=accumulate)
+
+
 def _evaluate(tpb, x_encoded: Tensor, c: Tensor) -> Tensor:
     """f(x) into a new tensor; NaN where the position is masked."""
     out = c.device.empty((x_encoded.shape[0], c.shape[-1]))
     out.fill_(math.nan)
-    apply(tpb, x_encoded, c, out, accumulate=False)
+    _forward(tpb, x_encoded, c, out, accumulate=False)
     return out
 
 
@@ -100,10 +122,10 @@ class SpaceMatrix:
         return _evaluate(self._tpb, self.x_encoded, _coefficients(self.space, c, 'M @ c'))
 
     def apply(self, c: Tensor, out: Tensor, accumulate: bool = True) -> None:
-        """``out += A(x) c`` (``out = A(x) c`` with ``accumulate=False``), as
-        :func:`gsvk.apply`: a masked sample's row keeps what it held."""
-        apply(self._tpb, self.x_encoded, _coefficients(self.space, c, 'M.apply'), out,
-              accumulate=accumulate)
+        """``out += A(x) c`` (``out = A(x) c`` with ``accumulate=False``): a
+        masked sample's row keeps what it held."""
+        _forward(self._tpb, self.x_encoded, _coefficients(self.space, c, 'M.apply'), out,
+                 accumulate)
 
     def update(self, x) -> None:
         """Re-encode new positions in place (same shape); matrices made by
@@ -147,8 +169,8 @@ class _Adjoint:
     def apply(self, r: Tensor, out: Tensor, accumulate: bool = True) -> None:
         """``out += Aᵀ(x) r`` (``out = Aᵀ(x) r`` with ``accumulate=False``)."""
         m = self._m
-        apply(m._tpb, m.x_encoded, _coefficients(m.space, out, 'M.T.apply'), r,
-              adjoint=True, accumulate=accumulate)
+        _transpose(m._tpb, m.x_encoded, _coefficients(m.space, out, 'M.T.apply'), r,
+                   accumulate)
 
     def __repr__(self):
         return f'{self._m!r}.T'
@@ -156,7 +178,7 @@ class _Adjoint:
 
 class Spline:
     """``f = A @ c``: a space and its coefficient tensor ``(*A.shape,
-    n_ch)``. ``x @ f`` evaluates it: one encode and one forward apply, with
+    n_ch)``. ``x @ f`` evaluates it: one encode and one gather, with
     no plan kept (hoist ``x @ A`` for repeated positions)."""
 
     __array_ufunc__ = None

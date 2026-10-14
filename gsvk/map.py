@@ -37,7 +37,7 @@ Tensors pair up element by element in memory order: every input and output
 is float32 with the same number of elements, whatever their shapes. An
 output may also be an input (each element is read before it is written).
 Outputs are distinct, and the scalar tensor is not one of them. A call
-returns once its work is queued, like gsvk.apply.
+returns once its work is queued, like gsvk.Gather.
 """
 
 from __future__ import annotations

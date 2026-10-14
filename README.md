@@ -30,8 +30,11 @@ x_enc  = dev.tensor(gsvk.pack_encoded(x))             # (n_samples, ndim) gsvk.E
 primal = dev.tensor(grid)                              # (*extents, n_channels)
 dual   = dev.zeros((n_samples, n_channels))
 
-gsvk.apply(tpb, x_enc, primal, dual)                   # dual   += A(x) primal
-gsvk.apply(tpb, x_enc, primal, dual, adjoint=True)     # primal += Aᵀ(x) dual
+# The identity programs: one tpb, K = 1 component, every channel a group.
+A  = gsvk.Gather(lambda E, k: [E[0][0]], components=1)
+AT = gsvk.Scatter(lambda d, k: {(0, 0): d[0]}, components=1)
+A([tpb], x_enc, primal, [dual])                        # dual    = A(x) primal
+AT([tpb], x_enc, primal, ins=[dual])                   # primal += Aᵀ(x) dual
 values = dual.numpy()
 ```
 
@@ -41,14 +44,16 @@ fraction has full float32 precision at any interval index (genspline's C
 ABI stores one float32 `interval + frac`, which keeps 24 − log2(interval)
 bits of the fraction). `gsvk.pack_encoded(x)` splits `interval + frac`
 coordinates, in float64 if you have them; `gsvk.unpack_encoded` joins them.
-A NaN fraction masks a sample: `apply` writes nothing for it, neither its
-dual row (forward) nor any primal coefficient (adjoint). `encode` gives one
-to NaN world coordinates.
+A NaN fraction masks a sample: the gather writes zeros for its rows
+(`masked='keep'` leaves them as they were) and the scatter adds nothing for
+it. `encode` gives one to NaN world coordinates.
 
-`apply` **accumulates** into its output, like every genspline kernel.
-Pass `accumulate=False` for a plain evaluation: the output is overwritten,
-and clearing it costs no separate submission. A masked sample's dual row
-keeps what it held in either mode.
+A gather writes its outputs; to add into one, read it as an input too:
+`gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)` called with
+`ins=[dual]`, `[dual]` as the output and `masked='keep'`. A scatter
+**accumulates** into its output; `accumulate=False` overwrites it, the
+clearing folded into the same submission. gsvk.apply, the kernel these
+replaced, is gone (docs/CORE.md §7.4); docs/GATHER.md has the rest.
 
 Kernel calls return as soon as their work is queued. Reading a result
 (`numpy()`) waits for exactly the work queued before it, so no explicit
@@ -66,7 +71,7 @@ si = dev.zeros((n,), np.int32)
 bo = dev.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
 gsvk.histogram(axes, x_enc, si, bo)                    # counting sort, composite key
 gsvk.permute(x_enc, x_sorted, si)                      # gather into sort order
-gsvk.apply(tpb, x_sorted, primal, dual_sorted)
+A([tpb], x_sorted, primal, [dual_sorted])
 gsvk.permute(dual_sorted, dual, si, inverse=True)      # scatter back (forward only)
 ```
 
@@ -84,7 +89,8 @@ x_world.write(new_positions); plan.update(x_world)     # same shapes, new positi
 ### When sorting pays
 
 A sort (encode, histogram, permute) cost 0.25–0.34 ms for 1e6 samples on
-an RTX 3090. Per call, with 4 channels:
+an RTX 3090. Per call, with 4 channels (measured with gsvk.apply, which
+the identity programs match within ±10%, CORE.md §7.4):
 
 | ms per call | unsorted | `plan.apply` | in sorted space |
 |---|---:|---:|---:|
@@ -106,19 +112,17 @@ an RTX 3090. Per call, with 4 channels:
 ### Working in sorted space
 
 Iterative solvers can keep every per-sample vector in sorted order and
-skip the permutes. Pass `plan.x_sorted` to `gsvk.apply` directly:
+skip the permutes. Pass `plan.x_sorted` to the gather and scatter directly:
 
 ```python
-r = dev.empty(b.shape)
-gsvk.permute(b_neg, r, plan.sample_indices)            # -b, once, in sorted order
-gsvk.apply(tpb, plan.x_sorted, p, r)                   # r = A p - b     (sorted)
-grad.zero()
-gsvk.apply(tpb, plan.x_sorted, grad, r, adjoint=True)  # grad = Aᵀ r
+Ab = gsvk.Gather(lambda E, b, k: [E[0][0] - b[0]], components=1)
+b_s, r = dev.empty(b.shape), dev.empty(b.shape)
+gsvk.permute(b, b_s, plan.sample_indices)              # b, once, in sorted order
+Ab([tpb], plan.x_sorted, p, [r], ins=[b_s])            # r = A p - b     (sorted)
+AT([tpb], plan.x_sorted, grad, ins=[r], accumulate=False)   # grad = Aᵀ r
 ```
 
-Results agree with the unsorted computation to float32 rounding. For
-fixed positions, resetting `r` with `copy_` from a sorted copy of `-b` is
-cheaper than another permute.
+Results agree with the unsorted computation to float32 rounding.
 
 ### Spaces
 
@@ -134,10 +138,10 @@ c = dev.tensor(coefs)                                 # (*A.shape, n_channels)
 M = x_world @ A                                       # encode once (float32 Tensor (n, ndim))
 y = M @ c                                             # f(x): a new tensor
 g = M.T @ r                                           # Aᵀ(x) r: a new tensor
-M.apply(c, d)                                         # d += f(x), as apply
+M.apply(c, d)                                         # d += f(x)
 gx = M.dx(0) @ c                                      # ∂f/∂x₀ on the same encoded positions
 f = A @ c; y = x_eval @ f                             # one-shot evaluation; x_eval may be numpy
-axes, tpb = A.on(dev)                                 # what encode, apply and Term take
+axes, tpb = A.on(dev)                                 # what encode, Gather and Scatter take
 ```
 
 - **Boundaries are the knot vector's.** Plain knots are periodic;
@@ -183,8 +187,8 @@ v = r.view((n, n_ch))                        # one allocation, another shape
 - **`prolongation`** is built from the pieces for any layout and raises
   unless the coarse space lies in the fine one. **`projection`** works for
   any pair; on a ghost interval it keeps the source's constant.
-- **`Kron`** runs one apply per axis. Its pass order is measured on the
-  first apply, which must come before any capture. At 48³×80 with 3 channels
+- **`Kron`** runs one gather per axis. Its pass order is measured on the
+  first `K.apply`, which must come before any capture. At 48³×80 with 3 channels
   a level transfers in 0.5–0.8 ms, about vkjet's `axis_csr`.
 
 ### Programmable gather and scatter
@@ -247,7 +251,8 @@ cg.replay()                                           # the same calls, one subm
 | `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
 | `gs_basis_1d` / `gs_tpb`           | `gsvk.Basis1D` / a list of them                       |
 | `ntm_tensor` on the Vulkan platform| `gsvk.Tensor` (device-local, float32, int32 or ENCODED) |
-| `apply`, `encode`, `histogram`, `permute` | same names, module-level functions             |
+| `apply`                            | the identity `gsvk.Gather` / `gsvk.Scatter` (above)    |
+| `encode`, `histogram`, `permute`   | same names, module-level functions                    |
 | `wait_idle`, `release`             | `gsvk.wait_idle()`, `gsvk.release()`                  |
 | (none)                             | `gsvk.flush()`: submit queued work without waiting    |
 | `gs_encode_host`, cpu_naive        | `gsvk.KnotVector.encode` (the encode oracle), `gsvk.reference.apply` (numpy oracle) |
@@ -268,7 +273,7 @@ each default, and the driver-quirk notes.
 - **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`, `fill_`,
   `copy_`) and `wait_idle` wait outside the device lock, so a large
   `numpy()` in one thread does not stall another thread's kernel calls. On
-  an RTX 3090, an async `apply` loop went from 25–28k to 56–60k calls/s
+  an RTX 3090, an async loop of gsvk.apply calls went from 25–28k to 56–60k calls/s
   next to a thread reading 16 MB in a loop.
 - **Sync mode.** With `GS_VK_TUNED_ASYNC=0`, kernel calls wait under the
   lock. With two threads, waiting outside it measured 0–26% slower for
@@ -315,12 +320,13 @@ each default, and the driver-quirk notes.
   driver, and `GS_VK_TUNED_POOL=0` allocates per tensor as before.
 - **Dispatch-size check.** Encode-family dispatches that would exceed
   `maxComputeWorkGroupCount[0]` raise instead of submitting.
-- **`GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR`** is new. It exercises the
-  allocated-descriptor-set path on hardware that has push descriptors.
+- **`GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR`** is new. It behaves as a device
+  without push descriptors, which the gather, the scatter and the encode
+  family need.
 - Device/extension setup (ntm's `platform_vulkan.c`) lives in
   `gsvk/device.py`. The probed extensions and features are the same:
-  timeline semaphores, std430 UBOs, atomic float, push descriptors,
-  performance query.
+  timeline semaphores, std430 UBOs, atomic float, push descriptors (the
+  performance query went with apply's profiler).
 
 ## Layout
 
@@ -328,19 +334,19 @@ each default, and the driver-quirk notes.
 gsvk/__init__.py   public API
 gsvk/device.py     instance and device registry, Device (queue, timeline, transfers,
                    locks, graveyard), Tensor
-gsvk/kernel.py     public apply / encode / histogram / permute / flush / wait_idle / release
-gsvk/_kernel.py    Kernel: recording and concat caches, validated-call preps
+gsvk/kernel.py     public encode / histogram / permute / flush / wait_idle / release
+gsvk/_kernel.py    Kernel: recording and concat caches, order statistics, the scatter's build
 gsvk/_pipeline.py  shader modules (chosen by declared subgroup ops), PipelineSlot,
                    pipeline disk cache and statistics
 gsvk/_ring.py      RingSlot, kernel-wide scratch, prebound commands, barriers
-gsvk/_perf.py      VK_KHR_performance_query (GS_VK_TUNED_PERF)
 gsvk/_abi.py       meta layouts, bindings, spec-constant order (checked by tests/test_abi.py)
 gsvk/_pool.py      caching tensor allocator
 gsvk/sortplan.py   sort_plan / SortPlan
 gsvk/gather.py     Gather / Scatter: programmable gather and scatter through tpbs (docs/GATHER.md)
 gsvk/ad.py         vjp, jvp, Derivatives: differentiation of programs
 gsvk/_trace.py     programs: the graph, tapes, the float64 evaluator
-gsvk/_fitkernel.py gather / scatter pipelines and recordings per device
+gsvk/_progkernel.py gather / scatter pipelines and recordings per device
+gsvk/_identity.py  the identity programs (one tpb, K = 1), as SortPlan runs them
 gsvk/map.py        Map: traced programs over aligned tensors, with reductions (docs/MAP.md)
 gsvk/_mapkernel.py map pipelines, partials and recordings per device
 gsvk/_spirv.py     programs written into the gather, scatter and map modules as straight-line SPIR-V
@@ -349,7 +355,7 @@ gsvk/capture.py    Capture: calls recorded into one command buffer and replayed 
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
 gsvk/validate.py   gs_validate port
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
-gsvk/reference.py  numpy oracle of apply (cpu_naive); re-exports the builder oracles
+gsvk/reference.py  float64 oracles: A(x) (apply, cpu_naive), gather, scatter; the builder oracles
 gsvk/_reference_builders.py  scalar builder oracles: bspline, ispline, dx, integral
 gsvk/knot_vector.py KnotVector: knots and boundaries; encode is the oracle of gsvk.encode
 gsvk/space.py      Space1D, Space: the contract, per-device uploads, dx, integral (docs/SPACES.md)
@@ -357,11 +363,11 @@ gsvk/builders.py   bspline, ispline: vectorized builders
 gsvk/spline.py     SpaceMatrix, Spline: the x @ A @ c notation
 gsvk/transfers.py  AxisMatrix, prolongation, projection, Kron (docs/TRANSFERS.md)
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
-gsvk/shaders/      GLSL sources; apply is kernel_apply_{fwd,adj}_tuned plus two shared includes
-gsvk/shaders/spirv/  committed SPIR-V builds (adjoint: plain, _af, _nosg, _grp); scripts/build_shaders.py writes them
+gsvk/shaders/      GLSL sources: the gather and scatter, their shared includes, the encode family, map
+gsvk/shaders/spirv/  committed SPIR-V builds (scatter: plain, _af, _nosg, _grp); scripts/build_shaders.py writes them
 scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG or PATH)
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
-bench/bench_apply.py       steady-state apply: wall, GPU time, overhead (--mode, --json)
+bench/bench_apply.py       the identity programs, steady state: wall, GPU time, overhead (--mode, --json)
 bench/bench_host.py        per-call host cost with the GPU stubbed out
 bench/bench_map.py         gsvk.Map against vkCmdCopyBuffer (docs/MAP.md §4)
 bench/bench_capture.py     a CG solve issued call by call against replayed (docs/CAPTURE.md §4)
@@ -378,10 +384,9 @@ python bench/bench_apply.py --device 0 --ndim 4 --mode sync async   # wall + GPU
 python bench/bench_host.py --device 0                              # host cost only
 ```
 
-Shaders compile with `-V --target-env vulkan1.2`. Apply is two modules,
-forward and adjoint, sharing `kernel_apply_common.glsl` and
-`kernel_apply_samples.glsl` through `#include`. The forward needs no subgroup
-or atomic capability and has one build; the adjoint also builds with
+Shaders compile with `-V --target-env vulkan1.2`. The gather and the
+scatter share their walk through `#include`. The gather needs no subgroup or
+atomic capability and has one build; the scatter also builds with
 `-DUSE_ATOMIC_FLOAT` (`_af`), `-DNO_SUBGROUP` (`_nosg`) and `-DSG_GROUP`
 (`_grp`), and in their combinations; `scripts/build_shaders.py` lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
 committed SPIR-V byte for byte, which `tests/test_shaders.py` checks; 15.1

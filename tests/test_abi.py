@@ -8,8 +8,6 @@ runs) and fails with a precise message if a re-sync moved anything.
 
 from __future__ import annotations
 
-import importlib.util
-import os
 import re
 import struct
 import unittest
@@ -74,7 +72,7 @@ def reflect(spv_name: str) -> dict:
             local_size = a[2]
         i += n
 
-    bindings, meta, records = {}, None, {}
+    bindings, meta, metas, records = {}, None, {}, {}
     for vid, (ty, sc) in vars_.items():
         d = deco.get(vid, {})
         if _DEC_BINDING not in d:
@@ -94,33 +92,34 @@ def reflect(spv_name: str) -> dict:
                     records[member_names[(ty, m)]] = (stride[mty], [
                         (member_names[(el, j)], member_off[(el, j)]) for j in range(len(structs[el]))])
             meta = (d[_DEC_BINDING], fields)
+            metas[d[_DEC_BINDING]] = fields
 
     spec = {deco[t][_DEC_SPEC_ID]: names.get(t, '?') for t in deco if _DEC_SPEC_ID in deco[t]}
     for cid, parts in composites.items():  # local_size_x_id: WorkgroupSize builtin
         if deco.get(cid, {}).get(_DEC_BUILTIN) == _BUILTIN_WORKGROUP_SIZE:
             local_size = ('spec', deco[parts[0]][_DEC_SPEC_ID])
-    return dict(bindings=bindings, meta=meta, records=records, spec=spec, local_size=local_size)
+    return dict(bindings=bindings, meta=meta, metas=metas, records=records, spec=spec,
+                local_size=local_size)
 
 
 def _kinds(types) -> dict:
     return {i: 'UBO' if t == A._UBO else 'SSBO' for i, t in enumerate(types)}
 
 
-FWD_SPVS = ('kernel_apply_fwd_tuned',)
-ADJ_SPVS = ('kernel_apply_adj_tuned', 'kernel_apply_adj_tuned_af', 'kernel_apply_adj_tuned_nosg',
-            'kernel_apply_adj_tuned_af_nosg', 'kernel_apply_adj_tuned_grp',
-            'kernel_apply_adj_tuned_af_grp')
-APPLY_SPVS = FWD_SPVS + ADJ_SPVS
+FWD_SPVS = ('kernel_gather',)
+ADJ_SPVS = ('kernel_scatter', 'kernel_scatter_af', 'kernel_scatter_nosg', 'kernel_scatter_af_nosg',
+            'kernel_scatter_grp', 'kernel_scatter_af_grp')
+WALK_SPVS = FWD_SPVS + ADJ_SPVS
 ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
                'kernel_scan_reduce_tuned', 'kernel_scan_add_tuned', 'kernel_indices_tuned',
                'kernel_permute_tuned', 'kernel_unpermute_tuned')
-# GLSL name of each host spec field (gsvk._abi.FWD_SPEC / ADJ_SPEC give the ids).
+# GLSL name of each host spec field (gsvk._abi.PROG_SPEC gives the ids).
 SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K',
              'wg_size': 'WG_SIZE', 'smem_floats': 'SMEM_FLOATS',
              'max_register_ch': 'MAX_REGISTER_CH', 'cluster_add': 'CLUSTER_ADD',
              'table_period': 'SPEC_TABLE_PERIOD', 'stride': 'SPEC_STRIDE',
              'identity_mask': 'SPEC_IDENTITY_MASK',
-             'overwrite': 'OVERWRITE', 'coalesce_dual': 'COALESCE_DUAL',
+             'coalesce_dual': 'COALESCE_DUAL',
              'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
              'dim0_cache': 'DIM0_CACHE', 'nact': 'SPEC_NACT', 'sg_full': 'SG_FULL', 'runs': 'RUNS',
              'queue': 'QUEUE',
@@ -139,20 +138,6 @@ def capabilities(spv: bytes) -> set:
     return caps
 
 
-def opcodes(spv: bytes) -> set:
-    words = memoryview(spv).cast('I')
-    ops, i = set(), 5
-    while i < len(words):
-        ops.add(int(words[i] & 0xFFFF))
-        i += max(words[i] >> 16, 1)
-    return ops
-
-
-# OpGroupNonUniform integer and logical reductions (IAdd, IMul, S/U/F Min and
-# Max, bitwise and logical And / Or / Xor). NVIDIA lowers integer reductions
-# to REDUX, whose guard 595.91 miscompiles (TUNING §1.11).
-_OP_GROUP_INT_REDUCTIONS = {349, 351, 353, 354, 355, 356, 357, 358,
-                            359, 360, 361, 362, 363, 364}
 # Encode family: spec tuples are (ndim,) or ().
 ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 3, 'kernel_indices_tuned': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
@@ -163,19 +148,21 @@ SCAN_GLSL = ('kernel_scan_tuned', 'kernel_scan_reduce_tuned', 'kernel_scan_add_t
 
 class ShaderAbi(unittest.TestCase):
 
-    def test_apply_meta_layout(self):
+    def test_walk_meta_layout(self):
+        """The walk's meta UBO (binding 5) of the gather and scatter builds:
+        4 scalars, then a record per shader dim (gsvk/_abi.py _AM)."""
         want = [(f, 4 * i, 1) for i, f in
                 enumerate(('n_samples', 'n_channels', 'num_combos', 'adjoint'))]
         want.append(('dim', 16, MAX_NDIM))
-        record = [(f, 4 * (A._AM[f].start - 4)) for f in A._APPLY_FIELDS]
-        for spv in APPLY_SPVS:
+        record = [(f, 4 * (A._AM[f].start - 4)) for f in A._WALK_FIELDS]
+        for spv in WALK_SPVS:
             r = reflect(spv)
-            binding, fields = r['meta']
+            fields = r['metas'][5]
             with self.subTest(spv=spv):
-                self.assertEqual(binding, A._APPLY_BINDINGS.index(A._UBO))
+                self.assertEqual(A._PROG_BINDINGS[5], A._UBO)
                 self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
                 self.assertEqual(r['records'], {'dim': (4 * A._AM['order'].step, record)})
-                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.APPLY_META_INTS)
+                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.WALK_META_INTS)
 
     def test_pack_degp1(self):
         """Spec ids 9, 16, 22, 23 hold dim d's degp1 at bits 4*(d%8) of word
@@ -201,16 +188,6 @@ class ShaderAbi(unittest.TestCase):
         self.assertGreaterEqual(8 * len(A.DEGP1_FIELDS), MAX_NDIM)
         self.assertGreaterEqual(6 * len(A.X_COL_FIELDS), MAX_NDIM)
         self.assertLessEqual(MAX_NDIM, 32)
-
-    def test_pipeline_stats_spec(self):
-        """scripts/pipeline_stats.py builds its own spec tuples; it must know
-        every spec field."""
-        path = os.path.join(os.path.dirname(__file__), '..', 'scripts', 'pipeline_stats.py')
-        spec = importlib.util.spec_from_file_location('pipeline_stats', path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        for adjoint, fields in ((False, A.FWD_SPEC_FIELDS), (True, A.ADJ_SPEC_FIELDS)):
-            self.assertEqual(len(mod.default_spec(3, 4, adjoint, None)), len(fields))
 
     def test_pack_x_col(self):
         """Spec ids 18, 19, 24-27 hold x's column of shader dim d at bits
@@ -243,31 +220,17 @@ class ShaderAbi(unittest.TestCase):
                     self.assertEqual(fields[3][0], 'stride')
 
     def test_bindings(self):
-        for spvs, host in ((APPLY_SPVS, A._APPLY_BINDINGS), (ENCODE_SPVS, A._ENCODE_BINDINGS)):
-            want = _kinds(host)
-            for spv in spvs:
-                with self.subTest(spv=spv):
-                    got = reflect(spv)['bindings']
-                    self.assertEqual({b: want.get(b) for b in got}, got)
+        """The encode family (the gather and scatter: tests/test_gather.py Abi)."""
+        want = _kinds(A._ENCODE_BINDINGS)
+        for spv in ENCODE_SPVS:
+            with self.subTest(spv=spv):
+                got = reflect(spv)['bindings']
+                self.assertEqual({b: want.get(b) for b in got}, got)
 
     def test_spec_constants(self):
-        """Each apply module declares exactly the constant ids of its host
-        spec table, under the expected names; the shared ids agree."""
-        for spv in APPLY_SPVS:
-            table = A.FWD_SPEC if spv in FWD_SPVS else A.ADJ_SPEC
-            want = {i: SPEC_GLSL[f] for f, i in table}
-            with self.subTest(spv=spv):
-                r = reflect(spv)
-                # glslang folds the local_size_x_id constant into the
-                # (unnamed) WorkgroupSize composite; identify it by that.
-                wg = dict(table)['wg_size']
-                self.assertEqual(r['local_size'], ('spec', wg))
-                self.assertEqual(sorted(r['spec']), sorted(want))
-                self.assertEqual({i: n for i, n in r['spec'].items() if i != wg},
-                                 {i: n for i, n in want.items() if i != wg})
-        self.assertEqual(len(set(A.FWD_SPEC_IDS)), len(A.FWD_SPEC_IDS))
-        self.assertEqual(len(set(A.ADJ_SPEC_IDS)), len(A.ADJ_SPEC_IDS))
-        self.assertNotIn(11, A.FWD_SPEC_IDS + A.ADJ_SPEC_IDS)   # IS_ADJOINT, retired
+        """The encode family declares the ids the host fills; retired ids stay
+        unused (the gather and scatter: tests/test_gather.py Abi)."""
+        self.assertEqual(set(A.PROG_SPEC_IDS) & {11, 12}, set())   # apply's direction, overwrite
         for spv in ENCODE_SPVS:
             with self.subTest(spv=spv):
                 self.assertEqual(sorted(reflect(spv)['spec']), list(range(ENCODE_SPEC.get(spv, 0))))
@@ -292,9 +255,9 @@ class ShaderAbi(unittest.TestCase):
                 self.assertEqual(reflect(spv)['local_size'], A.LOCAL_SIZE_X)
 
     def test_subgroup_capabilities(self):
-        """Each adjoint build declares the subgroup ops its fallback rung
+        """Each scatter build declares the subgroup ops its fallback rung
         promises (C11): _grp basic|vote|arith|ballot|shuffle, plain
-        basic|vote|arith, _nosg none. The forward declares none, and no
+        basic|vote|arith, _nosg none. The gather declares none, and no
         float atomics, so one build loads on every device."""
         for spv in ADJ_SPVS:
             with self.subTest(spv=spv):
@@ -306,19 +269,6 @@ class ShaderAbi(unittest.TestCase):
             with self.subTest(spv=spv):
                 self.assertEqual(P.required_subgroup_ops(P._load_spv(spv)), 0)
                 self.assertNotIn(_CAP_ATOMIC_FLOAT32_ADD, capabilities(P._load_spv(spv)))
-
-    def test_grouped_builds_reduce_no_integers(self):
-        """The grouped adjoint builds (the NVIDIA default) use no subgroup
-        min / max or other integer reduction: NVIDIA lowers those to REDUX,
-        whose guard 595.91 miscompiles, so this keeps the grouped module clear
-        of that fault without a GPU. Float adds, shuffles, ballots and votes
-        are fine."""
-        for spv in ADJ_SPVS:
-            if not spv.endswith('_grp'):
-                continue
-            with self.subTest(spv=spv):
-                found = opcodes(P._load_spv(spv)) & _OP_GROUP_INT_REDUCTIONS
-                self.assertEqual(found, set())
 
     def test_dim0_cache_max(self):
         text = (SHADERS / 'kernel_apply_common.glsl').read_text()

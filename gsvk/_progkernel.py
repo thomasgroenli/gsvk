@@ -3,10 +3,10 @@ programmable kernels' pipelines (kernel_gather, kernel_scatter) and their
 recording ring, one ProgKernel per device, owned by its Kernel
 (``Kernel.prog``).
 
-The scatter takes the same build as the apply adjoint (_grp, plain or
-_nosg, with _af where float atomics exist): both scatter through
-kernel_apply_scatter*.glsl, so the device's subgroup support decides both
-alike. The pipelines use push descriptors only, like the encode family.
+The scatter's build (_grp, plain or _nosg, with _af where float atomics
+exist) is the one the device's subgroup support allows, chosen by the
+Kernel (``Kernel.scatter_spv_name``). The pipelines use push descriptors
+only, like the encode family.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 
 from . import _spirv
-from ._abi import _PROG_BINDINGS, APPLY_META_INTS, PROG_META_INTS, PROG_SPEC_IDS
+from ._abi import _PROG_BINDINGS, WALK_META_INTS, PROG_META_INTS, PROG_SPEC_IDS
 from ._pipeline import PipelineSlot, _load_spv, pipeline_stats_fns, strip_nan_preserve
 from ._ring import RingSlot, _align_up
 from . import knobs
@@ -31,8 +31,7 @@ class ProgKernel:
             raise UnsupportedError(f'gsvk.Gather / Scatter need VK_KHR_push_descriptor on '
                                    f'{dev.name}')
         self.k, self.dev = k, dev
-        suffix = k.adj_spv_name.split('kernel_apply_adj_tuned', 1)[1]   # '_af_grp', '', ...
-        self.adj_spv_name = 'kernel_scatter' + suffix
+        self.adj_spv_name = k.scatter_spv_name     # the build the device takes (Kernel)
         self.group_reduce = k.group_reduce
         self.cluster_add_ok = k.cluster_add_ok
         self.stats = stats = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
@@ -46,18 +45,20 @@ class ProgKernel:
         self.layout = PipelineSlot(dev, 'kernel_gather', _PROG_BINDINGS, True, k.pipeline_cache,
                                    stats, spv=self.base['fwd'], spec_ids=PROG_SPEC_IDS)
         self.programs: dict[bytes, PipelineSlot] = {}
-        # Recordings (a key-indexed LRU, as apply's). Each slot's meta UBO
-        # holds the apply meta (binding 5) and, from pmeta_off bytes on, the
-        # program meta (binding 8).
+        # Recordings (a key-indexed LRU). Each slot's meta UBO holds the walk
+        # meta (binding 5) and, from pmeta_off bytes on, the program meta
+        # (binding 8).
         align = max(16, int(dev.props.limits.minUniformBufferOffsetAlignment))
-        self.pmeta_off = _align_up(4 * APPLY_META_INTS, align)
+        self.pmeta_off = _align_up(4 * WALK_META_INTS, align)
         self.meta_ints = self.pmeta_off // 4 + PROG_META_INTS
-        # Timestamp query indices after apply's (Kernel.query_pool).
-        self.ring = [RingSlot(dev, k.cmd_pool, self.meta_ints, len(_PROG_BINDINGS),
-                              len(k.apply_ring) + i) for i in range(PROG_RECORDINGS)]
+        # Slot i owns timestamp queries 2i, 2i + 1 of Kernel.query_pool.
+        self.ring = [RingSlot(dev, k.cmd_pool, self.meta_ints, len(_PROG_BINDINGS), i)
+                     for i in range(PROG_RECORDINGS)]
         for s in self.ring:
             s.preset(_PROG_BINDINGS, 5)
         self.index: dict = {}
+        #: The latest call's prep (its variant, grid): benches and tests read it.
+        self.last_prep = None
         #: Prepared calls of Gather / Scatter (validated call identity -> prep).
         self.preps: dict = {}
         #: The calls as passed (gather._call_key) -> [prep, the device's

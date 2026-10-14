@@ -26,13 +26,14 @@ from gsvk.vjp, gsvk.jvp and gsvk.Derivatives (gsvk/ad.py).
 
 Channels are K components (the program's, ``components=K``) by B groups:
 the primal has B * K channels, components innermost, and the program runs
-for each group. The groups go through apply's channel loop: chunks of
-groups over the grid's y, register and shared-memory tiers (TUNING §9.7).
+for each group. The groups go through the channel loop: chunks of groups
+over the grid's y, register and shared-memory tiers (TUNING §9.7). With
+one tpb, K = 1 and the identity program the pair is the plain
+interpolation and its transpose (gsvk/_identity.py).
 
 - **tpbs** share their addressing in every dim (order, coef_period,
   stride, the same table tensor) and may differ in their pieces; one walk
-  over the stencil serves them all. They are passed per call, as for
-  gsvk.apply.
+  over the stencil serves them all. They are passed per call.
 - **Per-sample tensors:** up to 3 inputs and (Gather) 2 outputs, float32
   ``(n, B width)`` with rows in x's order, group b's values at columns
   b width .. (b + 1) width; an input in ``shared`` is ``(n, width)``, read
@@ -48,9 +49,9 @@ groups over the grid's y, register and shared-memory tiers (TUNING §9.7).
   the default included, needs no merging.
 
 Limits: ndim <= MAX_NDIM (32), K <= 16; per program <= 16 tpbs, <= 4 distinct
-pieces per dim, degp1 <= 15, a jet of <= 64 (tpb, component) entries, a G
-of <= 128 values, <= 16 scalars, tapes of <= 512 instructions; the order
-of the highest-order dim <= 16. Needs VK_KHR_push_descriptor.
+pieces per dim, a jet of <= 64 (tpb, component) entries, a G of <= 128
+values, <= 16 scalars, tapes of <= 512 instructions. Pieces of degp1 <= 15
+evaluate unrolled, longer ones in a loop. Needs VK_KHR_push_descriptor.
 """
 
 from __future__ import annotations
@@ -66,15 +67,15 @@ from . import _spirv, knobs
 from ._abi import (
     _AM,
     _PROG_BINDINGS,
-    APPLY_META_INTS,
-    APPLY_QUEUE_ROWS,
+    WALK_META_INTS,
+    QUEUE_ROWS,
     INT32_MAX,
     PROG_MAX_COMP,
     PROG_MAX_JET,
     PROG_MAX_K,
     PROG_MAX_OPS,
-    PROG_MAX_ORDER0,
     PROG_MAX_VAR,
+    PROG_META_DEGP1,
     PROG_META_KMAP,
     PROG_META_TOTAL,
     PROG_QUEUE_BINDING,
@@ -459,8 +460,8 @@ class Scatter:
         self.tape = Tape(g, gouts, 'scatter')
         opmap = {j: i for i, j in enumerate(self.ops)}
         self.tap_tape = Tape(tg, touts, 'tap', {('w', j): (OP_LDA, opmap[j]) for j in self.ops})
-        # The default tap through one tpb scatters as apply's adjoint: per
-        # channel the sum of its G entries times the tap's weight. G's keys
+        # The default tap through one tpb scatters per channel: the sum of
+        # its G entries times the tap's weight (both channel tiers). G's keys
         # (tpb, component) are then the kernel's jet table.
         self.tap_linear = tap is None and len(self.ops) == 1
         self.jet = keys if self.tap_linear else []
@@ -542,8 +543,6 @@ def _check_tpbs(prog, tpbs, ndim: int, dev, op: str) -> list:
                 raise InvalidError(f'{op}: tpbs[{j}][{d}]: stride / table differ from '
                                    f'tpbs[{j0}][{d}]\'s: the tpbs share their addressing '
                                    '(pass the same table tensor)')
-            if b.coefficients.shape[2] > 15:
-                raise InvalidError(f'{op}: tpbs[{j}][{d}]: degp1 {b.coefficients.shape[2]} > 15')
     return tpbs
 
 
@@ -769,7 +768,7 @@ _SEQ = (list, tuple)
 def _fast(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked,
           written) -> bool:
     """Run a call validated before with the same tensors and arguments
-    (ProgKernel.calls), as apply's validated-call cache: directly while
+    (ProgKernel.calls): directly while
     nothing on the device has been freed since, else once its tensors are
     found alive. False when it is not such a call: the caller validates
     (and reports). Not for a nonlinear tap, whose merge reads the tables."""
@@ -833,7 +832,7 @@ def _merge_check(tables, mask, perm):
 
 
 def _perm(tpbs, j0: int, ndim: int) -> list:
-    """Shader dims: descending order, as apply (TUNING §2.6)."""
+    """Shader dims: descending order of basis order (TUNING §2.6)."""
     return sorted(range(ndim), key=lambda d: -tpbs[j0][d].coefficients.shape[1])
 
 
@@ -849,16 +848,16 @@ class _Prep:
 
 
 #: Accumulator floats a lane may hold for the gather's jets (TILE_K x
-#: register groups x jet) or the general scatter's G and tap values: apply's
-#: largest register tier, 16 channels at TILE_K 2.
+#: register groups x jet) or the general scatter's G and tap values: the
+#: largest register tier of one-float channels, 16 at TILE_K 2.
 REG_BUDGET = 32
 
 
 def _tiers(prog, kind, B: int, ndim: int, cpu: bool) -> tuple:
     """(chunk, register tier) in the module's unit: the gather's groups, the
     scatter's channels. With one component and a one-entry jet (or the linear
-    one-tpb tap) apply's channel tiers exactly (knobs.channel_tier); a wider
-    jet takes as many groups as apply's tier has channels' worth of
+    one-tpb tap) the channel tiers exactly (knobs.channel_tier); a wider
+    jet takes as many groups as the tier has channels' worth of
     accumulators, at least one; the general scatter's tap holds each
     register group's G, register tier only."""
     K = prog.K
@@ -881,11 +880,11 @@ def _tiers(prog, kind, B: int, ndim: int, cpu: bool) -> tuple:
 
 def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
              mask_zero) -> _Prep:
-    """Everything a call derives from its validated inputs, apply's prepare
-    with programs: shader dims (descending order, order-1 dims last and
-    folded), variants, the coefficient and table concat, the metas, the
-    channel tiers, combo split, dim-0 cache, staged store, grid, chunk queue
-    and residency, and the specialisation."""
+    """Everything a call derives from its validated inputs: shader dims
+    (descending order, order-1 dims last and folded), variants, the
+    coefficient and table concat, the metas, the channel tiers, combo split,
+    dim-0 cache, staged store, grid, chunk queue and residency, and the
+    specialisation."""
     dev = k.dev
     ndim, C = field.ndim - 1, field.shape[-1]
     K = prog.K
@@ -916,13 +915,11 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
         vdeg.append([c.shape[2] for c in vs])
     b0 = tpbs[ops[0]]
     orders = [b0[d].coefficients.shape[1] for d in perm]
-    if orders[0] > PROG_MAX_ORDER0:
-        raise InvalidError(f'{kind}: order {orders[0]} > {PROG_MAX_ORDER0}')
     combos = math.prod(orders)
     if combos > INT32_MAX:
         raise InvalidError(f'{kind}: Π(order) = {combos} > INT32_MAX')
     # Dims with order > 1 come first after the sort; the order-1 dims after
-    # them fold into a per-op tail as a sample loads (apply's SPEC_NACT).
+    # them fold into a per-op tail as a sample loads (SPEC_NACT).
     nact = max(1, sum(1 for o in orders if o > 1))
 
     # Coefficient / table concat: every variant of every dim, then the tables.
@@ -932,6 +929,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
         d = perm[i]
         for v, c in enumerate(vs):
             pmeta[i * PROG_MAX_VAR + v] = nc
+            pmeta[PROG_META_DEGP1 + i * PROG_MAX_VAR + v] = c.shape[2]
             j = next(ops[oi] for oi in range(len(ops)) if opvar[oi][i] == v)
             parts.append((c, 4 * nc))
             srcs.append((j, d, 'coefficients', 4 * nc))
@@ -952,13 +950,13 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     p.concat_key = ('prog', tuple(t.uid for t, _ in parts))
     p.concat_bytes = table_base + 4 * nt
     p.coefs_bytes, p.table_base, p.table_bytes = 4 * nc, table_base, 4 * nt
-    # One piece and one table (1D, one variant): bound as they are, as
-    # apply's 1D, with no concat. (tpb, dim) of each.
+    # One piece and one table (1D, one variant): bound as they are, with no
+    # concat. (tpb, dim) of each.
     p.direct = (srcs[0][0], srcs[0][1], srcs[1][0], srcs[1][1]) if len(srcs) == 2 else None
     if p.concat_bytes > dev.max_ssbo_bytes:
         raise InvalidError(f'{kind}: coefficients and tables exceed maxStorageBufferRange')
 
-    meta = np.zeros(APPLY_META_INTS, np.int32)
+    meta = np.zeros(WALK_META_INTS, np.int32)
     meta[0], meta[1], meta[2], meta[3] = n, C, combos, int(adjoint)
     for i, d in enumerate(perm):
         b = b0[d]
@@ -983,7 +981,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     if adjoint:
         cluster_add = knobs.cluster_add_env_decision(C)
         if cluster_add is None:
-            # From the samples' measured order, as apply's adjoint (docs/ORDER.md §4.1).
+            # From the samples' measured order (docs/ORDER.md §4.1).
             pairs, changes, _, _ = k._order_stats(b0, x, field, ())
             cluster_add = knobs.cluster_add_default(C, changes / pairs if pairs else 1.0,
                                                     pk.group_reduce, k.subgroup_size)
@@ -1025,7 +1023,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     if cap:
         group_x = min(group_x, cap)
     units = B if kind == 'gather' else C
-    group_y = min(knobs.chunk_split(units, mcc, group_x, cpu), k.max_group_y, APPLY_QUEUE_ROWS)
+    group_y = min(knobs.chunk_split(units, mcc, group_x, cpu), k.max_group_y, QUEUE_ROWS)
     if cap:
         group_x = max(1, min(group_x, cap // group_y))
     queue = int(bool(cap) and group_x < n_chunks)
@@ -1048,7 +1046,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
              prog_nin2=(widths + [1, 1, 1])[2], prog_grouped=grouped,
              prog_merge=merge if adjoint else 0,
              prog_tap_linear=int(adjoint and prog.tap_linear),
-             prog_mask_zero=int(mask_zero), prog_order0=orders[0], prog_npre=npre,
+             prog_mask_zero=int(mask_zero), prog_npre=npre,
              **pack_prog_tables(opvar, vdeg, jet))
     if adjoint:
         v['sg_full'] = knobs.full_subgroups(wg, k.subgroup_size, cluster_add, pk.group_reduce)
@@ -1088,7 +1086,7 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
     op = 'Gather' if kind == 'gather' else 'Scatter'
     capturing = getattr(dev._tls, 'capture', None) is not None
     # GPU timestamps around the recording when the kernel takes them
-    # (Kernel.timestamps: GS_VK_TUNED_DEBUG, or a bench), as apply's.
+    # (Kernel.timestamps: GS_VK_TUNED_DEBUG, or a bench).
     do_ts = k.timestamps and not capturing
     if p.direct is not None:
         j, d, jt, dt = p.direct
@@ -1100,6 +1098,7 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
         c = k._concat_for(p.concat_key, parts, p.concat_bytes, op)
         srcs = [t for t, _ in parts]
         key = (p.uid, c.id, do_ts)
+    pk.last_prep = p
     adjoint = kind == 'scatter'
     fill = adjoint and not accumulate
     uses = ([x, field, *ins, *outs, *srcs] + ([kt] if kt is not None else [])
@@ -1107,7 +1106,7 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
     slot, hit = k._claim(pk.ring, pk.index, key, op, uses)
     if not hit:
         mv = slot.meta_view
-        mv[:APPLY_META_INTS] = p.meta
+        mv[:WALK_META_INTS] = p.meta
         off = pk.pmeta_off // 4
         mv[off:off + len(p.pmeta)] = p.pmeta
         items = slot.dbi_items
@@ -1134,7 +1133,7 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
         items[8].buffer, items[8].offset, items[8].range = \
             slot.meta_ubo, slot.meta_offset + pk.pmeta_off, 4 * len(p.pmeta)
         q = items[PROG_QUEUE_BINDING]
-        q.buffer, q.offset, q.range = k.apply_queue.buf, 0, _WHOLE
+        q.buffer, q.offset, q.range = k.chunk_queue.buf, 0, _WHOLE
         cmd = slot.cmd
         flags = slot.begin(op)
         ts_lo = 2 * slot.index
@@ -1143,7 +1142,7 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
             _vkCmdWriteTimestamp(cmd, _ST_TOP, k.query_pool, ts_lo)
         if p.queue:
             _barrier(cmd, _ST_COMPUTE, _ST_TRANSFER, _MB_C2TC)
-            _vkCmdFillBuffer(cmd, k.apply_queue.buf, 0, 4 * p.groups[1], 0)
+            _vkCmdFillBuffer(cmd, k.chunk_queue.buf, 0, 4 * p.groups[1], 0)
         if fill:
             _vkCmdFillBuffer(cmd, field.buffer, 0, field.nbytes, 0)
         if fill or p.queue:

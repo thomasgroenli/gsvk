@@ -7,13 +7,22 @@ was taken with the **C host** (`kernel_vulkan_tuned.c`); the shaders in
 directly. Host-side numbers (per-call overhead, §1.5 spin budget) do not —
 the Python host adds ~20–25 µs per cache-hit call on top.
 
-Name mapping for the C identifiers used below: `do_apply` →
-`Kernel.apply`, `ensure_device_cache` → `Kernel.__init__`, `tile_k_value`
-/ `wg_size_value` / `smem_floats_for_call` / `cluster_add_default` / … →
-the same names in `gsvk/knobs.py`, `probe_subgroup_caps` →
-`Kernel._subgroup_props` (module choice in `Kernel.__init__`), `alloc_host_visible_ubo` →
-`Device.create_host_visible`, `slot->meta_ubo_mapped` →
-`RingSlot.meta_view`, `do_profile_pass` → `_PerfQuery.maybe_profile`.
+**apply is gone** (docs/CORE.md §7.4, 2026-10-14). Its forward and adjoint
+are now the identity programs: gsvk.Gather and gsvk.Scatter with one tpb
+and K = 1 (gsvk/_identity.py), on kernel_gather and kernel_scatter, which
+took apply's walk, tiers and knobs in phase 2 (§9.7). The measurements
+below that name apply were taken on it; the knob functions they tuned are
+the ones the gather and scatter call.
+
+Name mapping for the C identifiers used below: `do_apply` → the gather /
+scatter call (`gsvk/gather.py` `_call`, `_prepare`, `_run`),
+`ensure_device_cache` → `Kernel.__init__`, `tile_k_value` /
+`wg_size_value` / `smem_floats_for_call` / `cluster_add_default` / … → the
+same names in `gsvk/knobs.py`, `probe_subgroup_caps` →
+`Kernel._subgroup_props` (the scatter's build choice in
+`Kernel.__init__`), `alloc_host_visible_ubo` → `Device.create_host_visible`,
+`slot->meta_ubo_mapped` → `RingSlot.meta_view`. `do_profile_pass` (the
+`GS_VK_TUNED_PERF` counter profile) went with apply.
 
 ## 1. Hardware-tuned defaults
 
@@ -1615,8 +1624,7 @@ code changes.
 | `VK_KHR_timeline_semaphore` (1.2 core) | required | none — fails at device-create | always available on Vulkan 1.2+ |
 | `uniformBufferStandardLayout` (1.2 core) | required for apply meta UBO std430 layout | none — UBO is unconditional now | always available on Vulkan 1.2+ |
 | `VK_EXT_shader_atomic_float` | preferred for adj | CAS retry loop on uint-aliased primal | NVIDIA / AMD desktop: yes |
-| `VK_KHR_push_descriptor` | preferred | allocated descriptor sets + `vkUpdateDescriptorSets` | NVIDIA / AMD desktop: yes (~2017+) |
-| `VK_KHR_performance_query` | opt-in via `GS_VK_TUNED_PERF=1` | no-op | NVIDIA Linux 565+; AMD RADV ~2020+; Intel ANV ~2020+ |
+| `VK_KHR_push_descriptor` | required by the gather, scatter, map and encode family | order statistics only, on allocated descriptor sets; the rest raise `UnsupportedError` (apply had a descriptor-set path until CORE.md §7.4) | NVIDIA / AMD desktop: yes (~2017+); core in Vulkan 1.4 |
 | GLSL `GL_EXT_control_flow_attributes` | used for `[[unroll]]` / `[[loop]]` hints | hints are advisory; drivers may ignore | glslangValidator universal |
 | GLSL `GL_EXT_scalar_block_layout` (shader-side) | paired with `uniformBufferStandardLayout` to allow std430 on the apply meta UBO | none — required at shader compile | glslangValidator universal |
 | GLSL `GL_EXT_shader_atomic_float` (shader-side) | paired with the Vulkan ext above | CAS path compiled instead | matches the Vulkan-side fallback |
@@ -1632,7 +1640,6 @@ code changes.
 | `GS_VK_TUNED_RESIDENCY` | the adjoint's working-set rule where the SM count and L2 size are known; the natural grid otherwise and for the forward | ≥ 0 | *New in gsvk.* Workgroups per SM, grid x × y, both directions; `0` the natural grid. A capped grid takes its chunks from the queue. See §1.4 |
 | `GS_VK_TUNED_L2_BYTES` | `knobs.L2_BYTES_BY_NAME` (6 MiB on GA102), else unknown | bytes | *New in gsvk.* The L2 size the adjoint's residency rule compares the working set with; unknown leaves the natural grid. See §1.4 |
 | `GS_VK_TUNED_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |
-| `GS_VK_TUNED_PERF` | unset | any value enables | Print HW counters for every (ndim, direction) on its first apply call. Requires the driver to support `VK_KHR_performance_query` |
 | `GS_VK_TUNED_CACHE_DIR` | unset | directory path | Persist the per-device `VkPipelineCache` blob across runs. File name `gs_vk_pipeline_cache_v<vendor>_d<device>_dv<driver>.bin` under the given dir. Saves ~5 ms × first-call-per-variant of cold-start SPIR-V → SASS compile after the first run. Driver validates and silently rejects stale blobs on load |
 | `GS_VK_TUNED_ASYNC` | on (gsvk; the C kernel defaults to off) | `0` disables | Kernel calls submit and return; the next reuse of a ring slot waits on its prior signal. Every submission waits on the previous one's timeline value, so outputs are safe to read without `wait_idle` (a read waits for the work before it). `0` waits after every call, as the C kernel does. Wall-clock loops measure throughput under async and per-call latency under `0`; `bench/bench_apply.py --mode sync async` reports both next to GPU time. The C kernel kept sync as the default because of the §3.1 DEVICE_LOST reports, which came from a failing card, not a driver bug |
 | `GS_VK_TUNED_SPIN_US` | 500 (timed wait) / 64 (poll) | ≥ 0 | *New in gsvk.* How long a host wait spins before blocking. Where the driver spins inside a timed `vkWaitSemaphores` (probed per device; NVIDIA does for timeouts up to ~500 µs) the wait is one timed call with the GIL released, and waits expected to run longer than the spin sleep first. Elsewhere gsvk polls from Python, holding the GIL between polls |

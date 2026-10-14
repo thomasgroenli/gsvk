@@ -96,6 +96,12 @@ CASES = {
                                  [0] * 31 + [2]],
                        program=lambda E, p, k: [E[0][0] * E[1][1] - E[2][0] - p[0],
                                                 E[3][1] + E[2][1] * E[0][1] - p[1]]),
+    # Pieces of degp1 17, past the spec table's 15: the Horner loop, its
+    # degree from the meta (variant 0) and the program meta (variant 1).
+    '2d_degp1_17': dict(extents=(9, 5), orders=(3, 2), C=2, n=600, P=2, degp1=17,
+                        variants=[[0, 0], [1, 0], [0, 1]],
+                        program=lambda E, p, k: [E[0][0] * E[1][1] - E[2][0] - p[0],
+                                                 E[1][0] - p[1]]),
     # Eight active dims: deep combo odometer (384 combos a sample).
     '8d': dict(extents=(4, 3, 3, 3, 3, 3, 3, 3), orders=(3,) + (2,) * 7, C=1, n=400,
                variants=[[0] * 8, [0] * 7 + [1]], P=1,

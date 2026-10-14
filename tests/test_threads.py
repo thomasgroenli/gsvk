@@ -15,7 +15,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test, knob_env, run_isolated
+from tests.common import apply, device_under_test, knob_env, run_isolated
 
 THREADS = 10     # more than the 8 cached apply recordings: evictions interleave with waits
 
@@ -33,11 +33,11 @@ def _worker(dev, tpb, coefs, primal, primal_np, seed, iters, errors):
         Dual, G = dev.tensor(d_np), dev.zeros(primal_np.shape)
         for _ in range(iters):
             D.zero()
-            gsvk.apply(tpb, X, primal, D)
-            gsvk.apply(tpb, X, primal, D)
+            apply(tpb, X, primal, D)
+            apply(tpb, X, primal, D)
             f = D.numpy()
             G.zero()
-            gsvk.apply(tpb, X, G, Dual, adjoint=True)
+            apply(tpb, X, G, Dual, adjoint=True)
             a = G.numpy()
             errors.append(max(np.abs(f - 2 * want_f).max() / np.abs(want_f).max(),
                               np.abs(a - want_a).max() / np.abs(want_a).max()))

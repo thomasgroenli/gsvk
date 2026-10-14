@@ -10,7 +10,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test, knob_env, upload_tpb
+from tests.common import apply, device_under_test, knob_env, upload_tpb
 
 
 def encoded(intervals, rng, nan_every=0):
@@ -103,7 +103,7 @@ class OrderStats(unittest.TestCase):
                     dual = np.zeros((n, 2), np.float32)
                     dual[start:start + length] = 1
                     P = self.dev.zeros(pext + (2,))
-                    gsvk.apply(tpb, X, P, self.dev.tensor(dual), adjoint=True)
+                    apply(tpb, X, P, self.dev.tensor(dual), adjoint=True)
                     touched = int((P.numpy() != 0).any(axis=-1).sum())
                     self.assertEqual(got.working_set[0, j], touched)
 
@@ -198,7 +198,7 @@ class OrderStats(unittest.TestCase):
         dual = rng.standard_normal((500, 3)).astype(np.float32)
         tpb = upload_tpb(dev, coefs, [0, 0], tables)
         primal = dev.zeros((2, 2, 3))
-        gsvk.apply(tpb, dev.tensor(x), primal, dev.tensor(dual), adjoint=True)
+        apply(tpb, dev.tensor(x), primal, dev.tensor(dual), adjoint=True)
         want = ref.apply(coefs, [0, 0], tables, x, np.zeros((2, 2, 3), np.float32), dual, True)
         np.testing.assert_allclose(primal.numpy(), want, rtol=1e-5, atol=1e-4)
 

@@ -1,9 +1,8 @@
 /* gsvk scatter, declarations: the adjoint aggregator spec constants, the
  * per-sample layout constants and the scattered-to buffer at binding 1.
- * Shared by the apply adjoint and the scatter (kernel_scatter), which
- * include it right after kernel_apply_common.glsl and declare their own
- * binding 2 next; kernel_apply_scatter.glsl follows. Textual include: the
- * apply adjoint builds to the same SPIR-V as when this text was inline. */
+ * The scatter (kernel_scatter.comp.glsl) includes it right after
+ * kernel_apply_common.glsl and declares its own binding 2 next;
+ * kernel_apply_scatter.glsl follows. */
 
 /* Adjoint atomic-add aggregator. Picker-chosen by the host based on
  * n_channels (and disabled entirely when the device doesn't expose
@@ -54,7 +53,7 @@ layout(constant_id = 28) const int RUNS = 0;
 const uint SPLIT_CS = 1u;
 const uint LANES_WG = WG_SIZE;
 
-/* The sample a lane holds in slot k, for kernel_apply_samples.glsl in
+/* The sample a lane holds in slot k, for kernel_prog_samples.glsl in
  * main() (chunk_base, tid). */
 #ifdef SG_GROUP
 /* With CLUSTER_ADD a lane's TILE_K samples are adjacent, so a subgroup holds

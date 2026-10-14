@@ -30,7 +30,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test, oracle_encode
+from tests.common import apply, device_under_test, oracle_encode
 
 TOL = 2e-4
 F32 = np.float32
@@ -56,7 +56,7 @@ class Stress:
         self.counts: Counter = Counter()
         self.max_err = 0.0
         self.failures: list[str] = []
-        self.has_accumulate = 'accumulate' in inspect.signature(gsvk.apply).parameters
+        self.has_accumulate = 'accumulate' in inspect.signature(apply).parameters
 
     def T(self, a, dtype=None):
         a = np.asarray(a)
@@ -274,11 +274,11 @@ class Problem:
         X, P, D, adjoint, acc = spec
         out = P if adjoint else D
         if s.has_accumulate:
-            gsvk.apply(self.tpb, X, P, D, adjoint=adjoint, accumulate=acc)
+            apply(self.tpb, X, P, D, adjoint=adjoint, accumulate=acc)
         else:
             if not acc:
                 out.zero()
-            gsvk.apply(self.tpb, X, P, D, adjoint=adjoint)
+            apply(self.tpb, X, P, D, adjoint=adjoint)
         p, d = s.M[P.uid].copy(), s.M[D.uid].copy()
         if not acc:
             (p if adjoint else d)[...] = 0
@@ -375,12 +375,12 @@ class Problem:
             d = int(s.rng.integers(self.ndim))
             b = self.tpb[d]
             X, P, D = self.xr, self.P[0], self.D[0]
-            gsvk.apply(self.tpb, X, P, D)   # warm any identity-keyed cache with it
+            apply(self.tpb, X, P, D)   # warm any identity-keyed cache with it
             ref.apply([M[bb.coefficients.uid] for bb in self.tpb], [bb.stride for bb in self.tpb],
                       [M[bb.table.uid] for bb in self.tpb], M[X.uid], M[P.uid], M[D.uid])
             b.coefficients.free()
             try:
-                gsvk.apply(self.tpb, X, P, D)
+                apply(self.tpb, X, P, D)
                 s.fail('MISMATCH: apply with a freed coefficient tensor did not raise')
             except gsvk.InvalidError:
                 s.counts['freed_rejected'] += 1

@@ -141,12 +141,12 @@ class _Scratch:
 
 
 class _Writes:
-    """A recording's descriptor writes (push descriptors, or the
-    non-push-descriptor apply path's set) and its meta UBO binding."""
+    """A recording's descriptor writes (push descriptors) and its meta UBO
+    binding."""
     captured = False                            # a capture slot (gsvk/capture.py)
 
     def _init_writes(self, n_writes: int) -> None:
-        self.ds = vk.VkDescriptorSet()          # non-push-descriptor apply path only
+        self.ds = vk.VkDescriptorSet()          # dstSet: null (ignored when pushed)
         self.meta_binding = None
         # Descriptor arrays reused across recordings.
         self.dbi = (vk.VkDescriptorBufferInfo * n_writes)()

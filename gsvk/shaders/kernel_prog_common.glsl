@@ -60,7 +60,6 @@ layout(constant_id = 210) const int PROG_GROUPED = 0; /* bit n: input n is per g
  * them merged (prog_wm). */
 layout(constant_id = 211) const int PROG_MERGE = 0;
 layout(constant_id = 213) const int PROG_MASK_ZERO = 1; /* gather: a masked sample's rows are zeros */
-layout(constant_id = 214) const int PROG_ORDER0 = 1;  /* order of shader dim 0 */
 /* nvar(d) - 1 in 2 bits per dim, 16 dims a word. */
 layout(constant_id = 215) const int PROG_NVAR_0 = 0;
 layout(constant_id = 216) const int PROG_NVAR_1 = 0;
@@ -136,11 +135,13 @@ layout(constant_id = 280) const int PROG_JETW_15 = 0;
 layout(set = 0, binding = 6, std430) readonly buffer In0Buffer   { float in0[]; };
 layout(set = 0, binding = 7, std430) readonly buffer ConstBuffer { float kc[]; };
 /* var_off: coefficient offset (floats, into the coefs binding) of variant v
- * of shader dim d, entry d * PROG_MAX_VAR + v. total_coef_floats: every
+ * of shader dim d, entry d * PROG_MAX_VAR + v; var_degp1 its degp1, read
+ * where the spec table cannot hold it (> 15). total_coef_floats: every
  * variant's coefficients, the range prog_stage_coefs stages. kmap: kc's
  * element of each scalar the programs read. */
 layout(set = 0, binding = 8, std430) uniform ProgMeta {
     int var_off[MAX_NDIM * PROG_MAX_VAR];
+    int var_degp1[MAX_NDIM * PROG_MAX_VAR];
     int total_coef_floats;
     int kmap[PROG_MAX_K];
 } pmeta;
@@ -200,6 +201,14 @@ int prog_vdeg(int d, int v) {
     return (w >> (4 * (e & 7))) & 15;
 }
 
+/* degp1 of variant v of dim d: the spec table's, or past 15 (where the
+ * table holds 0) the meta's, variant 0's in the walk meta. */
+int prog_degp1(int d, int v) {
+    int g = prog_vdeg(d, v);
+    if (g != 0) return g;
+    return (v == 0) ? meta.dim[d].degp1 : pmeta.var_degp1[d * PROG_MAX_VAR + v];
+}
+
 int prog_jetw(int e) {
     int i = e >> 2;
     int w = (i < 1) ? PROG_JETW_0 : (i < 2) ? PROG_JETW_1 : (i < 3) ? PROG_JETW_2
@@ -215,18 +224,18 @@ int prog_jch(int e) { return prog_jetw(e) >> 4; }
 
 /* Weight of variant v of dim d at slot idx; cr = the sample's coefficient
  * row: x in slots ((ix mod coef_period) * order), y variant 0's offset of
- * it (apply's p_off_base), so the common variant costs one add. Horner
- * unrolled: degp1 is a spec constant per variant. */
+ * it, so the common variant costs one add. Horner unrolled where degp1 is
+ * in the spec table (<= 15), a loop past it. */
 float prog_w(int d, int v, int idx, float frac, ivec2 cr) {
-    int g = prog_vdeg(d, v);
+    int g = prog_degp1(d, v);
     int p = (v == 0) ? cr.y + idx * g : pmeta.var_off[d * PROG_MAX_VAR + v] + (cr.x + idx) * g;
-    return horner(p, g, g - 1, frac);
+    return horner(p, prog_vdeg(d, v), g - 1, frac);
 }
 
 /* The coefficient row of a sample in dim d at interval ix (prog_w's cr). */
 ivec2 prog_row(int d, int ix) {
     int r = positive_modulo(ix, meta.dim[d].coef_period) * meta.dim[d].order;
-    return ivec2(r, meta.dim[d].coef_offset + r * prog_vdeg(d, 0));
+    return ivec2(r, meta.dim[d].coef_offset + r * prog_degp1(d, 0));
 }
 
 /* Primal offset (in channel rows times pstride) of dim d at slot idx:

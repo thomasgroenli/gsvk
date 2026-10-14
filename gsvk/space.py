@@ -4,7 +4,7 @@
 A :class:`Space1D` is the host-side contract: numpy arrays and a
 :class:`~gsvk.KnotVector`, immutable and not tied to a device. A
 :class:`Space` is a tuple of them, one per dim. ``space.on(dev)`` gives the
-``(axes, tpb)`` lists that :func:`gsvk.encode` and :func:`gsvk.apply` take,
+``(axes, tpb)`` lists that :func:`gsvk.encode` and gsvk.Gather / Scatter take,
 uploaded once per device.
 """
 
@@ -439,7 +439,7 @@ class Space:
 
     def on(self, dev: Device) -> tuple[list[Axis], list[Basis1D]]:
         """``(axes, tpb)`` on ``dev``, for :func:`gsvk.encode` and
-        :func:`gsvk.apply`.
+        gsvk.Gather / Scatter (a tpb list is one entry of their ``tpbs``).
 
         Uploads are kept per device, weakly on each :class:`Space1D`, so
         repeated calls give the same tensors and the recording caches stay

@@ -77,7 +77,7 @@ A = gsvk.Space([gsvk.bspline(KV(tx), 4),     # periodic cubic
 M = x_world @ A          # encode, kept
 d = M @ c                # forward, new tensor
 g = M.T @ r              # adjoint, new tensor
-M.apply(c, d)            # forward, accumulating into d (gsvk.apply's convention)
+M.apply(c, d)            # forward, accumulating into d
 M.T.apply(r, g, accumulate=False)
 M.update(x_new)          # re-encode in place
 
@@ -252,10 +252,10 @@ nothing of spaces; docs/CORE.md §2). That gives three things:
   one tensor: the same builder on the same knot vector in 4 dims uploads its
   pieces and knots once.
 - **Identity tables** come from `gsvk.identity_table`. It already shares one
-  per `(device, order)` and lets apply skip the table load (`SPEC_IDENTITY_MASK`).
+  per `(device, order)` and lets the walk skip the table load (`SPEC_IDENTITY_MASK`).
 
 `x @ A` and `A @ c` call `on` themselves. It stays public for callers who mix
-the space layer with raw `gsvk.apply`.
+the space layer with their own gsvk.Gather / gsvk.Scatter programs.
 
 ### 3.4 `SpaceMatrix` and `Spline`
 
@@ -271,9 +271,11 @@ encoded positions in the caller's order, and both directions run unsorted:
 - **Masked samples.** A position that encode masks (NaN, or ±∞ on a periodic
   axis) reads NaN in `M @ c` and `x @ f`, as `Fit.residuals` does, and adds
   nothing to `M.T @ r`. `@` fills its new output with NaN
-  (`Tensor.fill_`, a `vkCmdFillBuffer`) and applies with
-  `accumulate=False`, which writes every unmasked row. `M.apply` keeps
-  `gsvk.apply`'s rule: a masked row keeps what it held.
+  (`Tensor.fill_`, a `vkCmdFillBuffer`) and gathers with
+  `masked='keep'`, which writes every unmasked row. `M.apply` keeps the
+  same rule: a masked row keeps what it held. Both directions run the
+  identity programs, gsvk.Gather and gsvk.Scatter with one tpb and K = 1
+  (gsvk.apply until CORE.md §7.4).
 - **Capture.** `M @ c`, `M.apply` and `M.T.apply` record into a capture and
   replay; the first `on(dev)` of a space uploads, so it must come before
   the block.

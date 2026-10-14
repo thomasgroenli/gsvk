@@ -1,13 +1,16 @@
-"""Steady-state apply cost on sorted input: wall clock, GPU time and host overhead.
+"""Steady-state cost of applying a tpb on sorted input (the identity programs,
+gsvk/_identity.py: gsvk.Gather / gsvk.Scatter with one tpb, K = 1): wall
+clock, GPU time and host overhead.
 
 Encode, histogram and permute run once per config, outside the timed region;
-only `apply fwd sorted` / `apply adj sorted` are timed. Per config and direction:
+only the forward and the transpose on the sorted samples are timed (accumulating).
+Per config and direction:
 
   wall    min / median / p90 over repeats of the mean time per call. Each
           repeat is time-boxed (>= --window s and >= --iters calls) and ends
           with a timeline drain (Device.wait_idle), so queued async work is
           paid for inside the window.
-  gpu     min / median / p90 of GPU timestamps around the apply recording.
+  gpu     min / median / p90 of GPU timestamps around the call's recording.
   over    median wall - median GPU: host work, submission and wake-up.
   floor   median wall at n=64, the dispatch floor (the C bench's N_FLOOR).
   first   the first call of the config, which includes pipeline compiles.
@@ -51,7 +54,9 @@ sys.path.insert(0, str(REPO))  # run from a checkout without installing
 import gsvk  # noqa: E402
 from gsvk import knobs  # noqa: E402
 from gsvk import reference as ref  # noqa: E402
+from gsvk import _identity  # noqa: E402
 from gsvk._kernel import RING_SIZE, kernel_for  # noqa: E402
+from gsvk._progkernel import prog_kernel_for  # noqa: E402
 
 EXTENT = {1: 1000, 2: 64, 3: 16, 4: 8}
 N_FLOOR = 64
@@ -117,7 +122,7 @@ def provenance(dev, args) -> dict:
 # ---- problem setup and gate --------------------------------------------------
 
 class Problem:
-    """One sorted apply problem plus the host copies the gate needs."""
+    """One sorted problem plus the host copies the gate needs."""
 
     def __init__(self, dev, ndim: int, order: int, n: int, n_channels: int, seed: int = 0,
                  spc: float | None = None):
@@ -149,21 +154,23 @@ class Problem:
     def call(self, adjoint: bool, floor: bool = False):
         x, dual = (self.x_floor, self.dual_floor) if floor else (self.x, self.dual)
         tpb, primal = self.tpb, self.primal
-        return lambda: gsvk.apply(tpb, x, primal, dual, adjoint=adjoint)
+        if adjoint:
+            return lambda: _identity.transpose(tpb, x, primal, dual)
+        return lambda: _identity.forward(tpb, x, primal, dual)
 
     def gate(self, dev) -> tuple[float, float]:
         """(forward rel err on GATE_ROWS rows, adjoint dot-test rel err)."""
         tables = [np.arange(self.order, dtype=np.int32)[None]] * self.ndim
         x_host = self.x.numpy()
         y = dev.zeros(self.dual.shape)
-        gsvk.apply(self.tpb, self.x, self.primal, y)
+        _identity.forward(self.tpb, self.x, self.primal, y)
         y = y.numpy()
         rows = np.random.default_rng(1).choice(self.n, min(GATE_ROWS, self.n), replace=False)
         want = ref.apply(self.coefs, [1] * self.ndim, tables, x_host[rows], self.p_host,
                          np.zeros((len(rows), self.n_channels), np.float32))
         fwd = float(np.abs(y[rows] - want).max() / max(np.abs(want).max(), 1e-30))
         g = dev.zeros(self.primal.shape)
-        gsvk.apply(self.tpb, self.x, g, self.dual, adjoint=True)
+        _identity.transpose(self.tpb, self.x, g, self.dual)
         g = g.numpy()
         terms = y.astype(np.float64) * self.d_host
         lhs = terms.sum()
@@ -201,7 +208,7 @@ def timed(dev, fn, args, warm_s: float) -> list[float]:
 
 
 def gpu_times(dev, fn, calls: int) -> list[float]:
-    """GPU µs per call from the apply recording's timestamps."""
+    """GPU µs per call from the recording's timestamps."""
     k = kernel_for(dev)
     if not k.ts_supported:
         return []
@@ -228,7 +235,7 @@ def run_config(dev, prob: Problem, adjoint: bool, args, warm_s: float, gate) -> 
     first_ms = (time.perf_counter() - t0) * 1e3
     before = contention(dev)
     wall = timed(dev, fn, args, warm_s)
-    variant = dict(k.last_apply_variant)
+    variant = dict(prog_kernel_for(k).last_prep.variant)
     floor = timed(dev, prob.call(adjoint, floor=True), args, 0.1)
     gpu = gpu_times(dev, fn, args.ts_calls)
     row = {'ndim': prob.ndim, 'extent': prob.extent, 'samples_per_cell': prob.spc,

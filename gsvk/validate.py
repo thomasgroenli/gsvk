@@ -19,7 +19,7 @@ from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
 #: and the per-dim spec words (TUNING §1.7).
 MAX_NDIM = 32
 
-#: Bound on Π order, apply's combos per sample: an int32 in the apply meta
+#: Bound on Π order, the combos per sample: an int32 in the walk's meta
 #: UBO (num_combos) and the combo loop's trip count.
 _I32_MAX = 2 ** 31 - 1
 
@@ -120,30 +120,6 @@ def validate_tpb(tpb):
     return device
 
 
-def _validate_apply_inputs_detailed(tpb, x_encoded, primal, dual):
-    device = validate_tpb(tpb)
-    for t, what in ((x_encoded, 'x_encoded'), (primal, 'primal'), (dual, 'dual')):
-        _tensor(t, what)
-    if x_encoded.ndim != 2:
-        raise NdimError(f'x_encoded: ndim {x_encoded.ndim} != 2')
-    if primal.ndim != len(tpb) + 1:
-        raise NdimError(f'primal: ndim {primal.ndim} != n_basis + 1 = {len(tpb) + 1}')
-    if dual.ndim != 2:
-        raise NdimError(f'dual: ndim {dual.ndim} != 2')
-    if x_encoded.shape[0] != dual.shape[0]:
-        raise ShapeError(f'x_encoded rows {x_encoded.shape[0]} != dual rows {dual.shape[0]}')
-    if x_encoded.shape[1] != len(tpb):
-        raise ShapeError(f'x_encoded width {x_encoded.shape[1]} != n_basis {len(tpb)}')
-    if primal.shape[len(tpb)] != dual.shape[1]:
-        raise ShapeError(f'primal channels {primal.shape[-1]} != dual channels {dual.shape[1]}')
-    for t, what, dt in ((x_encoded, 'x_encoded', _ENC), (primal, 'primal', _F32),
-                        (dual, 'dual', _F32)):
-        _on(t, device, what)
-        _dtype(t, dt, what)
-        _fits(t, device, what)
-    return device
-
-
 def _validate_encode_inputs_detailed(axes, x_world, x_encoded):
     device = validate_axes(axes)
     _tensor(x_world, 'x_world')
@@ -241,53 +217,6 @@ def validate_permute_inputs(src, dst, sample_indices):
 # ---------------------------------------------------------------------------
 
 _T = Tensor
-
-
-def _apply_fast(tpb, x, p, du):
-    n = len(tpb)
-    if not 0 < n <= MAX_NDIM:
-        return None
-    dev = None
-    coef_bytes = table_bytes = 0
-    combos = 1
-    for b in tpb:
-        c, tb = b.coefficients, b.table
-        if type(c) is not _T or type(tb) is not _T:
-            return None
-        if dev is None:
-            dev = c.device
-        cs, ts = c.shape, tb.shape
-        if not (len(cs) == 3 and len(ts) == 2 and cs[0] >= 1 and ts[0] >= 1
-                and ts[1] == cs[1] and c.dtype is _F32 and tb.dtype is _I32
-                and c.device is dev and tb.device is dev
-                and c._finalizer.alive and tb._finalizer.alive):
-            return None
-        coef_bytes += c.nbytes
-        table_bytes += tb.nbytes
-        combos *= cs[1]
-    if type(x) is not _T or type(p) is not _T or type(du) is not _T:
-        return None
-    xs, ps, ds = x.shape, p.shape, du.shape
-    lim = dev.max_ssbo_bytes
-    if (len(xs) == 2 and len(ds) == 2 and len(ps) == n + 1
-            and xs[0] == ds[0] and xs[1] == n and ps[n] == ds[1]
-            and x.device is dev and p.device is dev and du.device is dev
-            and x.dtype is _ENC and p.dtype is _F32 and du.dtype is _F32
-            and x._finalizer.alive and p._finalizer.alive and du._finalizer.alive
-            and x.nbytes <= lim and p.nbytes <= lim and du.nbytes <= lim
-            and coef_bytes <= lim and table_bytes <= lim and combos <= _I32_MAX):
-        return dev
-    return None
-
-
-def validate_apply_inputs(tpb, x_encoded, primal, dual):
-    try:
-        dev = _apply_fast(tpb, x_encoded, primal, dual)
-    except Exception:
-        dev = None
-    if dev is not None:
-        return dev
-    return _validate_apply_inputs_detailed(tpb, x_encoded, primal, dual)
 
 
 def _axes_fast(axes):

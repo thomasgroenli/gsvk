@@ -29,11 +29,19 @@ import numpy as np
 
 import gsvk
 from gsvk import knobs
-from gsvk._abi import ADJ_SPEC_FIELDS
-from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
-                          reset_knobs, run_isolated, upload_tpb)
+from gsvk import _identity
+from gsvk._abi import PROG_SPEC_FIELDS
+from gsvk.gather import prog_kernel_for
+from tests.common import (apply, device_under_test, expected, knob_env, last_variant,
+                          random_problem, rel_err, reset_knobs, run_isolated, upload_tpb)
 
 TOL = 2e-5
+
+
+def scatter_variants(k):
+    """The spec tuples the identity scatter (tests.common.apply's adjoint)
+    has built on kernel ``k``."""
+    return _identity._T._slot(prog_kernel_for(k)).variants
 
 # (ndim, extent, order, n_channels, layout). 'sort': cell-sorted, so most
 # subgroups hold one cell and the rest two; 'sparse' is sorted at ~7 samples
@@ -106,7 +114,7 @@ def run_cases(dev, cases=CASES) -> list[tuple[tuple, float]]:
             rng, ndim, ext, order, nch, layout=layout)
         tpb = upload_tpb(dev, coefs, strides, tables)
         p = dev.zeros(primal.shape)
-        gsvk.apply(tpb, dev.tensor(x), p, dev.tensor(dual), adjoint=True)
+        apply(tpb, dev.tensor(x), p, dev.tensor(dual), adjoint=True)
         out.append((case, rel_err(p.numpy(), expected(coefs, strides, tables, x, primal,
                                                       dual, True))))
     return out
@@ -120,8 +128,8 @@ class GroupedAdjoint(unittest.TestCase):
         with knob_env(self.dev, {**FORCE_CA, **env}):
             results = run_cases(self.dev, cases)
             k = gsvk.kernel.kernel_for(self.dev)
-            for s in k.adj_slot.variants:   # forced on, unless the module refuses it
-                v = dict(zip(ADJ_SPEC_FIELDS, s))
+            for s in scatter_variants(k):   # forced on, unless the module refuses it
+                v = dict(zip(PROG_SPEC_FIELDS, s))
                 self.assertEqual(v['cluster_add'], int(k.cluster_add_ok), v)
         for case, err in results:
             with self.subTest(env=env, case=case):
@@ -131,7 +139,7 @@ class GroupedAdjoint(unittest.TestCase):
     def test_default_workgroup(self):
         k = self.check({})
         if k.subgroup_caps_ok and k.group_reduce:
-            self.assertTrue(k.adj_slot.name.endswith('_grp'), k.adj_slot.name)
+            self.assertTrue(k.scatter_spv_name.endswith('_grp'), k.scatter_spv_name)
 
     def test_module_default(self):
         """The grouped module is a GPU default; CPU devices keep the plain one."""
@@ -163,12 +171,12 @@ class GroupedAdjoint(unittest.TestCase):
                     for case, err in run_cases(self.dev):
                         with self.subTest(case=case):
                             self.assertLess(err, TOL)
-                    for s in k.adj_slot.variants:
-                        self.assertEqual(dict(zip(ADJ_SPEC_FIELDS, s))['sg_full'], want)
+                    for s in scatter_variants(k):
+                        self.assertEqual(dict(zip(PROG_SPEC_FIELDS, s))['sg_full'], want)
 
     def test_plain_module(self):
         k = self.check({'GS_VK_TUNED_GROUP_REDUCE': '0'})
-        self.assertFalse(k.adj_slot.name.endswith('_grp'), k.adj_slot.name)
+        self.assertFalse(k.scatter_spv_name.endswith('_grp'), k.scatter_spv_name)
 
     def test_boundary_group_across_slots(self):
         """Three cells in one subgroup: the leader's only sample in slot 1, a
@@ -194,7 +202,7 @@ class GroupedAdjoint(unittest.TestCase):
                 primal = np.zeros((ext, nch), np.float32)
                 tpb = upload_tpb(self.dev, coefs, [1], tables)
                 p = self.dev.zeros(primal.shape)
-                gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
+                apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
                 want = expected(coefs, [1], tables, x, primal, dual, True)
                 self.assertLess(rel_err(p.numpy(), want), TOL)
 
@@ -222,12 +230,12 @@ class GroupedAdjoint(unittest.TestCase):
                         with self.subTest(env=env, group=group, case=case):
                             tpb = upload_tpb(self.dev, coefs, strides, tables)
                             p = self.dev.zeros(primal.shape)
-                            gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual),
-                                       adjoint=True)
+                            apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual),
+                                  adjoint=True)
                             k = gsvk.kernel.kernel_for(self.dev)
                             if k.group_reduce and case[4] <= 2 * k.subgroup_size:
                                 # K=1 up to a K=2 subgroup's span: GRP_RUNS applies
-                                self.assertEqual(k.last_apply_variant['tile_k'], 1)
+                                self.assertEqual(last_variant(self.dev)['tile_k'], 1)
                             want = expected(coefs, strides, tables, x, primal, dual, True)
                             self.assertLess(rel_err(p.numpy(), want), TOL)
 
@@ -246,8 +254,8 @@ class GroupedAdjoint(unittest.TestCase):
                     with self.subTest(tile_k=tk, case=case):
                         tpb = upload_tpb(self.dev, coefs, strides, tables)
                         p = self.dev.zeros(primal.shape)
-                        gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
-                        v = gsvk.kernel.kernel_for(self.dev).last_apply_variant
+                        apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
+                        v = last_variant(self.dev)
                         if tk is None and gsvk.kernel.kernel_for(self.dev).group_reduce:
                             self.assertEqual(v['tile_k'], 2)
                         want = expected(coefs, strides, tables, x, primal, dual, True)
@@ -283,8 +291,8 @@ class GroupedAdjoint(unittest.TestCase):
                 with self.subTest(tile_k=tk, group=group), knob_env(self.dev, env):
                     tpb = upload_tpb(self.dev, coefs, strides, tables)
                     p = self.dev.zeros(primal.shape)
-                    gsvk.apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
-                    self.assertEqual(gsvk.kernel.kernel_for(self.dev).last_apply_variant['nact'], 2)
+                    apply(tpb, self.dev.tensor(x), p, self.dev.tensor(dual), adjoint=True)
+                    self.assertEqual(last_variant(self.dev)['nact'], 2)
                     self.assertLess(rel_err(p.numpy(), want), TOL)
 
     def test_knob_grid(self):

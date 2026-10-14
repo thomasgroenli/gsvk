@@ -6,7 +6,7 @@
   one that contains it; :func:`projection`: the L2 projection between any
   two spaces. Given two :class:`~gsvk.Space`, both return a :class:`Kron`.
 - :class:`Kron`: the tensor product of axis matrices, applied to coefficient
-  tensors on the GPU, one apply per axis.
+  tensors on the GPU, one gather per axis.
 """
 
 from __future__ import annotations
@@ -25,8 +25,9 @@ from .basis import Basis1D, identity_table
 from .device import Device, Tensor
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, ShapeError
-from .kernel import apply, wait_idle
+from .kernel import wait_idle
 from .space import Space, Space1D
+from .spline import _forward
 from .validate import MAX_NDIM
 
 __all__ = ['AxisMatrix', 'Kron', 'prolongation', 'projection']
@@ -38,7 +39,7 @@ class AxisMatrix:
 
     Row form: ``cols`` and ``vals``, both ``(n_out, width)``, hold each
     row's entries; unused slots have weight 0 (and column 0). This is the
-    layout apply takes as a table and constant pieces.
+    layout a gather takes as a table and constant pieces.
     """
 
     __slots__ = ('cols', 'vals', 'n_in', '_t', '__weakref__')
@@ -456,7 +457,7 @@ class _Plan:
         for k, (primal, grid, bases, n, buf) in enumerate(passes):
             last = buf is None
             out = dst.view((n, self.n_ch)) if last else buf
-            apply(bases, grid, cur.view(primal), out, accumulate=accumulate and last)
+            _forward(bases, grid, cur.view(primal), out, accumulate and last)
             cur = out
 
     def choose_order(self, src: Tensor) -> None:
@@ -485,7 +486,7 @@ class Kron:
 
     - ``K.apply(src, dst, accumulate=True)``; ``K @ src`` (a new tensor).
     - ``K.T``: the transposes, in their own row form, so restriction gathers.
-    - One gsvk.apply per non-identity axis (``None``, or an identity
+    - One gather per non-identity axis (``None``, or an identity
       matrix, takes none): the axes before it merged into
       one identity dimension, those after it identity dimensions, the
       samples every point of the pass's output grid (positions cached per

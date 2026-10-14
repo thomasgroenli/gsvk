@@ -5,8 +5,8 @@ adjoint needs for its grouped scatter (see docs/TUNING.md §1.11) and which
 also keeps the forward's primal reads local. A sort costs one encode, one
 histogram and one permute; it pays off when many applies reuse it.
 :class:`SortPlan` keeps the sorted positions and the permutation, and does
-the dual permutes around each apply, so callers keep their samples in their
-own order. ``update`` re-sorts new positions into the same tensors, which
+the dual permutes around each apply (the identity programs, gsvk/_identity.py),
+so callers keep their samples in their own order. ``update`` re-sorts new positions into the same tensors, which
 keeps every recording cache hot.
 """
 
@@ -18,7 +18,8 @@ from .basis import bucket_count
 from .device import Tensor
 from .encoded import ENCODED
 from .errors import InvalidError
-from .kernel import apply, encode, histogram, permute
+from . import _identity
+from .kernel import encode, histogram, permute
 
 
 class SortPlan:
@@ -27,7 +28,7 @@ class SortPlan:
     ``x_sorted`` (encoded, in cell order) and ``sample_indices``
     (``sample_indices[k]`` = the caller's sample in sorted slot ``k``) are
     public: a caller that keeps its duals in sorted order can pass
-    ``x_sorted`` to :func:`gsvk.apply` directly and skip the permutes.
+    ``x_sorted`` to its own gsvk.Gather / gsvk.Scatter and skip the permutes.
     """
 
     def __init__(self, axes, x_world: Tensor):
@@ -69,9 +70,9 @@ class SortPlan:
 
     def apply(self, tpb, primal: Tensor, dual: Tensor, adjoint: bool = False,
               accumulate: bool = True) -> None:
-        """:func:`gsvk.apply` on the sorted positions, with ``dual`` in the
-        caller's sample order: forward ``dual (+)= A(x) primal``, adjoint
-        ``primal (+)= Aᵀ(x) dual``."""
+        """The tpb on the sorted positions, with ``dual`` in the caller's
+        sample order: forward ``dual (+)= A(x) primal``, adjoint ``primal
+        (+)= Aᵀ(x) dual``. A masked sample's dual row keeps what it held."""
         if dual.shape[:1] != (self.n_samples,):
             raise InvalidError(f'sort_plan.apply: dual has {dual.shape[0]} rows, '
                                f'plan has {self.n_samples} samples')
@@ -79,12 +80,12 @@ class SortPlan:
         si = self.sample_indices
         if adjoint:
             permute(dual, s, si)                          # to sorted order
-            apply(tpb, self.x_sorted, primal, s, adjoint=True, accumulate=accumulate)
+            _identity.transpose(tpb, self.x_sorted, primal, s, accumulate=accumulate)
             return
         # The existing values, sorted: added to, or (accumulate=False) kept
-        # in the rows of masked samples, which apply leaves alone.
+        # in the rows of masked samples, which the forward leaves alone.
         permute(dual, s, si)
-        apply(tpb, self.x_sorted, primal, s, accumulate=accumulate)
+        _identity.forward(tpb, self.x_sorted, primal, s, accumulate=accumulate)
         permute(s, dual, si, inverse=True)                # back to the caller's order
 
 

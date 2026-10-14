@@ -11,28 +11,22 @@ glslang 16.5 (conda-forge) reproduces the committed bytes exactly; 15.1
 builds kernel_scan_add differently and 14.0 most modules. tests/test_shaders.py
 checks that the committed .spv match their GLSL.
 
-Every shader builds once with no defines. Apply is two modules, forward
-and adjoint, sharing kernel_apply_common.glsl and kernel_apply_samples.glsl
-(#include, resolved next to the including file). The forward needs no
-subgroup or atomic capability, so it has one build. The adjoint builds
-again with -DUSE_ATOMIC_FLOAT (_af: float atomicAdd instead of a CAS loop),
--DNO_SUBGROUP (_nosg: no GroupNonUniform capability, for devices without
-the subgroup operations CLUSTER_ADD needs) and -DSG_GROUP (_grp: the
-grouped scatter, which also needs subgroup shuffle and ballot). The host
-loads the first of _grp, plain, _nosg whose declared subgroup operations
-the device supports.
-
-Gather and Scatter (gsvk/gather.py) are kernel_gather and kernel_scatter,
-apply's forward and adjoint with programs: they share apply's includes
-plus kernel_prog_common.glsl and kernel_prog_samples.glsl. The gather has
-one build; its program stub is replaced at pipeline creation
-(gsvk/_spirv.py). The scatter also includes the apply adjoint's scatter
-(kernel_apply_scatter_head.glsl, kernel_apply_scatter.glsl,
-kernel_apply_classify.glsl) and builds in the same six variants, chosen
-the same way.
+Every shader builds once with no defines. Gather and Scatter
+(gsvk/gather.py) are kernel_gather and kernel_scatter, sharing
+kernel_apply_common.glsl, kernel_prog_common.glsl and
+kernel_prog_samples.glsl (#include, resolved next to the including file);
+their program stubs are replaced at pipeline creation (gsvk/_spirv.py).
+The gather needs no subgroup or atomic capability, so it has one build.
+The scatter (with kernel_apply_scatter_head.glsl, kernel_apply_scatter.glsl
+and kernel_apply_classify.glsl) builds again with -DUSE_ATOMIC_FLOAT (_af:
+float atomicAdd instead of a CAS loop), -DNO_SUBGROUP (_nosg: no
+GroupNonUniform capability, for devices without the subgroup operations
+CLUSTER_ADD needs) and -DSG_GROUP (_grp: the grouped scatter, which also
+needs subgroup shuffle and ballot). The host loads the first of _grp,
+plain, _nosg whose declared subgroup operations the device supports.
 
 kernel_map (gsvk.Map) has one build; its program stub is replaced at
-pipeline creation, as the fit's.
+pipeline creation, as the gather's.
 """
 
 from __future__ import annotations
@@ -48,15 +42,6 @@ SPIRV_DIR = SHADER_DIR / 'spirv'      # build output, committed
 
 # (glsl basename, spv basename, extra defines)
 VARIANTS = [
-    ('kernel_apply_fwd_tuned',   'kernel_apply_fwd_tuned',   []),
-    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned',   []),
-    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_af', ['-DUSE_ATOMIC_FLOAT']),
-    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_nosg', ['-DNO_SUBGROUP']),
-    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_af_nosg', ['-DUSE_ATOMIC_FLOAT',
-                                                                   '-DNO_SUBGROUP']),
-    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_grp', ['-DSG_GROUP']),
-    ('kernel_apply_adj_tuned',   'kernel_apply_adj_tuned_af_grp', ['-DUSE_ATOMIC_FLOAT',
-                                                                  '-DSG_GROUP']),
     ('kernel_gather',            'kernel_gather',            []),
     ('kernel_scatter',           'kernel_scatter',           []),
     ('kernel_scatter',           'kernel_scatter_af',        ['-DUSE_ATOMIC_FLOAT']),

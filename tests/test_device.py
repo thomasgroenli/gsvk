@@ -11,7 +11,7 @@ import volkano as vk
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import device_under_test, run_isolated, tent_coefficients
+from tests.common import apply, device_under_test, run_isolated, tent_coefficients
 
 
 class Tensors(unittest.TestCase):
@@ -78,7 +78,7 @@ class Tensors(unittest.TestCase):
         r = run_isolated('''
             import importlib
             import numpy as np, gsvk
-            from tests.common import device_under_test, random_problem, upload_tpb, expected
+            from tests.common import apply, device_under_test, random_problem, upload_tpb, expected
             D = importlib.import_module('gsvk.device')
             dev = device_under_test()
             print('family', dev.xfer_family)
@@ -88,7 +88,7 @@ class Tensors(unittest.TestCase):
             X, P, Dt = dev.tensor(x), dev.tensor(primal), dev.zeros(dual.shape)
             for i in range(3):
                 Dt.write(dual)                       # copy engine
-                gsvk.apply(tpb, X, P, Dt)            # compute, after the write
+                apply(tpb, X, P, Dt)                 # compute, after the write
                 got = Dt.numpy()                     # copy engine, after the apply
                 want = expected(coefs, strides, tables, x, primal, dual, False) + dual
                 assert np.abs(got - want).max() <= 2e-5 * np.abs(want).max(), i
@@ -219,10 +219,10 @@ class FreedTensors(unittest.TestCase):
         dev.max_ssbo_bytes = 512  # x is 2048 bytes, dual 1024
         try:
             with self.assertRaises(gsvk.InvalidError):
-                gsvk.apply([b], x, p, d)
+                apply([b], x, p, d)
         finally:
             dev.max_ssbo_bytes = limit
-        gsvk.apply([b], x, p, d)
+        apply([b], x, p, d)
 
 
 class Views(unittest.TestCase):
@@ -263,16 +263,16 @@ class Views(unittest.TestCase):
         x = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 4, (16, 1))))
         primal = dev.tensor(rng.standard_normal((4, 1)).astype(np.float32))
         mid = dev.zeros((16, 1))
-        gsvk.apply([tent], x, primal, mid)
+        apply([tent], x, primal, mid)
         x2 = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 16, (5, 1))))
         cells = gsvk.upload_basis(dev, tent_coefficients(16))
         out = dev.zeros((5, 1))
-        gsvk.apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
+        apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
         want = ref.apply([tent_coefficients(16)], [1], [np.arange(2, dtype=np.int32)[None]],
                          x2.numpy(), mid.numpy(), np.zeros((5, 1), np.float32))
         np.testing.assert_allclose(out.numpy(), want, rtol=1e-6)
         mid.view((16,)).fill_(1.0)                      # a write the next apply must see
-        gsvk.apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
+        apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
         np.testing.assert_allclose(out.numpy(), 1.0, rtol=1e-6)
 
     def test_lifetime(self):

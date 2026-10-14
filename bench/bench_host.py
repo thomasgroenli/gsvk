@@ -1,10 +1,11 @@
 """Per-call host (Python/ctypes) cost, GPU excluded.
 
 Stubs the queue submit, so the numbers do not depend on GPU speed or on
-other processes sharing the GPU. Reports µs per call for apply call patterns
-that cycle through `period` distinct signatures (a recording cache with R
-entries hits only when the pattern fits in it), the share spent in
-validation, and the encode / histogram / permute entry points.
+other processes sharing the GPU. Reports µs per call for the identity
+forward (gsvk/_identity.py: a gsvk.Gather with one tpb) in call patterns that
+cycle through `period` distinct signatures (a recording cache with R
+entries hits only when the pattern fits in it), and the encode / histogram /
+permute entry points.
 
     python bench/bench_host.py --device 3
 """
@@ -22,9 +23,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run from a checkout
 
 import gsvk  # noqa: E402
+from gsvk import _identity, gather  # noqa: E402
 from gsvk import _kernel as K  # noqa: E402
 from gsvk import _ring  # noqa: E402
-from gsvk.validate import validate_apply_inputs  # noqa: E402
 
 PERIODS = (1, 2, 3, 5, 9)
 
@@ -63,13 +64,13 @@ def main():
     rng = np.random.default_rng(0)
     n, nch, order = args.n_samples, args.channels, args.order
     records = [0]
-    record_body = K.Kernel._record_apply_body
+    dispatch = gather._vkCmdDispatch      # recorded once per recording
 
-    def counting(self, *a, **kw):
+    def counting(*a):
         records[0] += 1
-        return record_body(self, *a, **kw)
+        return dispatch(*a)
 
-    _ring.RingSlot.submit, K.Kernel._record_apply_body = _stub_submit, counting
+    _ring.RingSlot.submit, gather._vkCmdDispatch = _stub_submit, counting
     print(f'{dev}  host only (submit stubbed)  n_samples={n} channels={nch} order={order}')
     print('  µs per call, min / median of repeats; rec = recordings per call')
     for ndim in args.ndim:
@@ -79,7 +80,7 @@ def main():
         x = dev.tensor(gsvk.pack_encoded(rng.uniform(0, extent, (n, ndim))))
         primal = dev.tensor(rng.standard_normal((extent,) * ndim + (nch,)).astype(np.float32))
         duals = [dev.zeros((n, nch)) for _ in range(max(PERIODS))]
-        calls = [lambda d=d: gsvk.apply(tpb, x, primal, d) for d in duals]
+        calls = [lambda d=d: _identity.forward(tpb, x, primal, d) for d in duals]
         for period in PERIODS:
             i = [0]
 
@@ -89,10 +90,7 @@ def main():
             records[0] = 0
             lo, med = time_us(fn, args.iters, args.repeat)
             rate = records[0] / (i[0] or 1)
-            print(f'  {ndim}D apply period {period}: {lo:7.1f} / {med:7.1f}   rec {rate:4.2f}')
-        lo, med = time_us(lambda: validate_apply_inputs(tpb, x, primal, duals[0]),
-                          args.iters, args.repeat)
-        print(f'  {ndim}D   of which validate_apply_inputs: {lo:5.1f} / {med:5.1f}')
+            print(f'  {ndim}D forward period {period}: {lo:7.1f} / {med:7.1f}   rec {rate:4.2f}')
 
         if K.kernel_for(dev).encode_slots:
             axes = [gsvk.upload_axis(dev, np.linspace(0, 1, 9, dtype=np.float32))

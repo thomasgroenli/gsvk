@@ -14,8 +14,8 @@ the fraction keeps full float32 precision at every index.
 ``frac`` is used as given: [0, 1) from :func:`gsvk.encode`, and 1.0 (the
 end of the interval) evaluates the interval's own piece there, which a
 continuous spline matches with the next piece at 0. A NaN ``frac`` marks
-a sample for apply to skip. ``interval`` may be any int32; apply wraps it
-into each basis's periods.
+a sample for the gather and scatter to skip. ``interval`` may be any int32;
+the walk wraps it into each basis's periods.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ _I32_MIN, _I32_MAX = -2 ** 31, 2 ** 31 - 1
 def pack_encoded(x) -> np.ndarray:
     """Float coordinates in interval units (``interval + frac``) →
     :data:`ENCODED`. The split happens in float64, so pass float64 to keep
-    the fraction exact; NaN stays NaN (interval 0), the apply skip marker.
+    the fraction exact; NaN stays NaN (interval 0), the mask marker.
     A fraction that rounds to 1.0 in float32 stays 1.0 in its interval.
     """
     x = np.asarray(x, np.float64)

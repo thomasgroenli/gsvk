@@ -42,12 +42,6 @@ def debug_enabled() -> bool:
 
 
 @cache
-def perf_enabled() -> bool:
-    """GS_VK_TUNED_PERF: one-shot HW-counter profile per (ndim, direction)."""
-    return 'GS_VK_TUNED_PERF' in os.environ
-
-
-@cache
 def async_dispatch() -> bool:
     """Kernel calls submit and return, waiting only at slot reuse, host reads
     and wait_idle (on by default); GS_VK_TUNED_ASYNC=0 waits after every call
@@ -113,7 +107,7 @@ GROUPED_TILE_K2_FEW_CH_MAX_NDIM = 16
 
 def tile_k_value(ndim: int, grouped_scatter: bool = False, n_channels: int = 0,
                  samples_per_cell: float = 0.0, k2_span: int = 64) -> int:
-    """TILE_K spec const: samples per apply thread. §1.1.
+    """TILE_K spec const: samples per thread of the walk. §1.1.
 
     grouped_scatter: the adjoint's grouped CLUSTER_ADD scatter, which sums a
     lane's TILE_K samples before each combo's shuffle tree, so K=2 halves the
@@ -150,7 +144,7 @@ def _max_wgs_env() -> int | None:
 
 
 def max_workgroups(device_max: int) -> int:
-    """Most apply / gather / scatter workgroups along x: the device's
+    """Most gather / scatter workgroups along x: the device's
     maxComputeWorkGroupCount[0], or GS_VK_TUNED_MAX_WGS below it. Callers
     dispatch the natural count (one chunk per workgroup) up to this, and the
     grid-stride loop covers the rest. Striding hands a workgroup chunks a
@@ -587,7 +581,7 @@ def _group_reduce_env() -> bool | None:
 
 
 def group_reduce(device_type: str) -> bool:
-    """Load the grouped-adjoint apply module (_grp) where the device supports
+    """Load the grouped scatter build (_grp) where the device supports
     it. Default: GPUs only. On llvmpipe its shuffles are slow at widths
     other than the native one (Zen 2, 3D adjoint: -41% at 8 lanes, +28% at
     4, +78% at 16), so CPU devices keep the per-atomic probe.
@@ -612,9 +606,10 @@ def force_cas() -> bool:
 
 @cache
 def force_no_push_descriptor() -> bool:
-    """GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR: take the allocated-descriptor-set
-    apply path even when VK_KHR_push_descriptor is available. New in the
-    Python port — lets the fallback run on hardware that has the extension."""
+    """GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR: behave as a device without
+    VK_KHR_push_descriptor (order statistics on allocated descriptor sets;
+    the gather, scatter and encode family unsupported), on hardware that
+    has the extension."""
     return 'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR' in os.environ
 
 

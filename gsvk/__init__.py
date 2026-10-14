@@ -7,8 +7,13 @@
     x = dev.tensor(gsvk.pack_encoded(x_interval_units))  # (n_samples, ndim) ENCODED
     primal = dev.tensor(grid)                             # (*extents, n_channels)
     dual = dev.zeros((n_samples, n_channels))
-    gsvk.apply([basis], x, primal, dual)                  # dual += A(x) primal
+    interp = gsvk.Gather(lambda E, k: [E[0][0]], components=1)
+    interp([[basis]], x, primal, [dual])                  # dual = A(x) primal
     values = dual.numpy()
+
+The spline layer (gsvk.Space, gsvk.bspline, ``x @ A @ c``) does this for a
+knot vector and its space; gsvk.Gather and gsvk.Scatter (docs/GATHER.md)
+are the kernels.
 """
 
 from .basis import Axis, Basis1D, bucket_count, identity_table, upload_axis, upload_basis
@@ -18,7 +23,7 @@ from .knot_vector import KnotVector
 from . import ops, reference
 from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, ShapeError,
                      UnsupportedError, VulkanError)
-from .kernel import apply, encode, flush, histogram, permute, release, wait_idle
+from .kernel import encode, flush, histogram, permute, release, wait_idle
 from .ad import Derivatives, jvp, vjp
 from .gather import Gather, Scatter
 from .map import Map
@@ -36,7 +41,7 @@ __version__ = '0.1.0'
 __all__ = [
     'Axis', 'Basis1D', 'Capture', 'Derivatives', 'Device', 'ENCODED', 'Gather', 'Map',
     'Scatter', 'Tensor', 'jvp', 'vjp',
-    'apply', 'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
+    'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
     'identity_table', 'KnotVector', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
     'shutdown', 'SortPlan', 'Space', 'Space1D', 'SpaceMatrix', 'Spline', 'bspline',
     'ispline', 'AxisMatrix', 'Kron', 'prolongation', 'projection',

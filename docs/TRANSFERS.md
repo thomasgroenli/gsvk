@@ -176,7 +176,8 @@ n_ch)`:
 - `gsvk.prolongation(A_coarse, A_fine)` and `gsvk.projection` on two `Space`s
   return a `Kron` of the per-dim matrices.
 
-**Implementation: one `gsvk.apply` per non-identity axis.** The axis
+**Implementation: one gather per non-identity axis** (the identity program,
+gsvk.apply until CORE.md §7.4). The axis
 matrix is the basis of its axis: constant pieces (`degp1 = 1`) holding the
 row's weights, an absolute-column table, stride 0.
 - **The axes before the active one** are merged into one sample dimension

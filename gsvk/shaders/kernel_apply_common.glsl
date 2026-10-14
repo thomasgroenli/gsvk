@@ -1,7 +1,7 @@
-/* gsvk apply shaders: declarations and helpers shared by the forward
- * (kernel_apply_fwd_tuned.comp.glsl) and adjoint
- * (kernel_apply_adj_tuned.comp.glsl) modules, which include this file
- * right after #version and their own #extension lines.
+/* gsvk walk through tpbs: declarations and helpers shared by the gather
+ * (kernel_gather.comp.glsl) and the scatter (kernel_scatter.comp.glsl),
+ * which include this file right after #version and their own #extension
+ * lines. (It began as gsvk.apply's, which the identity programs replaced.)
  *
  * Same numerical contract as genspline's kernel_apply.comp.glsl (the
  * naive shader; cpu_naive is the behavioral oracle). Differences from
@@ -21,11 +21,12 @@
  *      adjoint) before calling apply, and `permute(... inverse=true)`
  *      over dual after (forward).
  *   3. One module per direction. Each is compiled for its own register
- *      demand, the forward declares no subgroup or atomic capability (so
+ *      demand, the gather declares no subgroup or atomic capability (so
  *      one build serves every device), and editing one direction leaves
  *      the other's SPIR-V unchanged. Spec constant ids are shared: 0-5,
- *      7-10, 16-20, 22-27 and 30 below; 12-15 in the forward, 6, 21 and 28
- *      in the adjoint; 11 (the former IS_ADJOINT) is retired.
+ *      7-10, 16-20, 22-27 and 30 below; 13-15 in the gather, 6, 21 and 28
+ *      in the scatter; 11 (the former IS_ADJOINT) and 12 (apply's
+ *      OVERWRITE) are retired.
  *   4. NDIM, MAX_CACHED_CH, TILE_K, WG_SIZE, SMEM_FLOATS,
  *      MAX_REGISTER_CH and the rest are specialization constants. The
  *      host caches a VkPipeline per distinct tuple; spec-const folding

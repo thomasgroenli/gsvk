@@ -409,42 +409,39 @@ class Groups(unittest.TestCase):
 
 
 class Identity(unittest.TestCase):
-    """The identity programs at K = 1 are gsvk.apply: the gather of E plus
-    the output row (masked rows kept) its accumulating forward, of E alone
-    its overwriting one; the default-tap scatter of the row its adjoint."""
+    """The identity programs (gsvk/_identity.py), what the spline layer, Kron
+    and SortPlan run: the gather of E plus the output row (masked rows kept)
+    accumulating, of E alone overwriting, the default-tap scatter of the row
+    the transpose; against the float64 oracle of A(x)."""
 
     @classmethod
     def setUpClass(cls):
         cls.dev = device_under_test()
 
-    def test_equals_apply(self):
+    def test_against_oracle(self):
+        from gsvk import _identity
         dev = self.dev
-        acc = gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)
-        put = gsvk.Gather(lambda E, k: [E[0][0]], components=1)
-        adj = gsvk.Scatter(lambda d, k: {(0, 0): d[0]}, components=1)
         for name, C in (('1d_data', 1), ('1d_data', 37), ('2d_nonlinear', 4), ('3d_ns', 32),
                         ('2d_tables_nan', 19), ('2d_unsorted', 3), ('1d_wrap', 5),
                         ('3d_order1', 8), ('32d_order1', 6), ('8d', 2)):
             with self.subTest(name, C=C):
-                c, _, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
-                tpb = c.tpbs[0]
-                P = dev.tensor((0.5 * rng.standard_normal((*c.primal.shape[:-1], C)))
-                               .astype(np.float32))
+                c, tol, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
+                tpb, coefs = c.tpbs[0], c.coefs[0]
+                p0 = (0.5 * rng.standard_normal((*c.primal.shape[:-1], C))).astype(np.float32)
                 d0 = rng.standard_normal((c.n, C)).astype(np.float32)
+                fwd = ref.apply(coefs, c.strides, c.tables, c.x_np, p0, np.zeros_like(d0), False)
+                adj = ref.apply(coefs, c.strides, c.tables, c.x_np, np.zeros_like(p0), d0, True)
+                nan = np.isnan(gsvk.unpack_encoded(c.x_np)).any(axis=1)
+                P = dev.tensor(p0)
                 for accumulate in (True, False):
-                    a, g = dev.tensor(d0), dev.tensor(d0)
-                    gsvk.apply(tpb, c.x, P, a, accumulate=accumulate)
-                    if accumulate:
-                        acc([tpb], c.x, P, [g], ins=[g], masked='keep')
-                    else:
-                        put([tpb], c.x, P, [g], masked='keep')
-                    self.assertLess(rel_err(g.numpy(), a.numpy()), 1e-6, ('fwd', accumulate))
-                    pa = dev.tensor(P.numpy())
-                    pg = dev.tensor(P.numpy())
-                    D = dev.tensor(d0)
-                    gsvk.apply(tpb, c.x, pa, D, adjoint=True, accumulate=accumulate)
-                    adj([tpb], c.x, pg, ins=[D], accumulate=accumulate)
-                    self.assertLess(rel_err(pg.numpy(), pa.numpy()), 1e-6, ('adj', accumulate))
+                    d = dev.tensor(d0)
+                    _identity.forward(tpb, c.x, P, d, accumulate=accumulate)
+                    want = d0 + fwd if accumulate else np.where(nan[:, None], d0, fwd)
+                    self.assertLess(rel_err(d.numpy(), want), tol, ('fwd', accumulate))
+                    p = dev.tensor(p0)
+                    _identity.transpose(tpb, c.x, p, dev.tensor(d0), accumulate=accumulate)
+                    want = p0 + adj if accumulate else adj
+                    self.assertLess(rel_err(p.numpy(), want), tol, ('adj', accumulate))
 
 
 class Validation(unittest.TestCase):
@@ -548,7 +545,7 @@ class Validation(unittest.TestCase):
 class Knobs(unittest.TestCase):
     """Every build and path under forced knobs, in fresh processes: the
     oracle cases with and without groups, masked rows kept, and the
-    identity programs against gsvk.apply under the same knobs. Each forced
+    identity programs. Each forced
     path must show in the calls' variants (FEATURES)."""
 
     CODE = '''
@@ -606,22 +603,19 @@ class Knobs(unittest.TestCase):
                                                              ins=ins_np)))
             note()
             worst = max([worst] + errs)
-        acc = gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)
-        adj = gsvk.Scatter(lambda d, k: {{(0, 0): d[0]}}, components=1)
+        from gsvk import _identity
         for name, C in (('2d_tables_nan', 57), ('3d_ns', 8), ('32d_order1', 5)):
             c, _, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
-            tpb = c.tpbs[0]
-            P = dev.tensor((0.5 * rng.standard_normal((*c.primal.shape[:-1], C)))
-                           .astype(np.float32))
+            tpb, coefs = c.tpbs[0], c.coefs[0]
+            p0 = (0.5 * rng.standard_normal((*c.primal.shape[:-1], C))).astype(np.float32)
             d0 = rng.standard_normal((c.n, C)).astype(np.float32)
-            a, gd = dev.tensor(d0), dev.tensor(d0)
-            gsvk.apply(tpb, c.x, P, a)
-            acc([tpb], c.x, P, [gd], ins=[gd], masked='keep')
-            pa, pg, D = dev.zeros(P.shape), dev.zeros(P.shape), dev.tensor(d0)
-            gsvk.apply(tpb, c.x, pa, D, adjoint=True)
-            adj([tpb], c.x, pg, ins=[D])
+            gd, pg = dev.tensor(d0), dev.zeros(p0.shape)
+            _identity.forward(tpb, c.x, dev.tensor(p0), gd)
+            _identity.transpose(tpb, c.x, pg, dev.tensor(d0))
             note()
-            worst = max(worst, rel_err(gd.numpy(), a.numpy()), rel_err(pg.numpy(), pa.numpy()))
+            fwd = ref.apply(coefs, c.strides, c.tables, c.x_np, p0, np.zeros_like(d0), False)
+            adj = ref.apply(coefs, c.strides, c.tables, c.x_np, np.zeros_like(p0), d0, True)
+            worst = max(worst, rel_err(gd.numpy(), d0 + fwd), rel_err(pg.numpy(), adj))
         print('WORST', worst)
         print('FEATURES', dev.sm_count, *sorted(feats))
     '''
@@ -791,7 +785,7 @@ class Abi(unittest.TestCase):
         from gsvk import _abi as A
         rng = np.random.default_rng(0)
         ndim, n_ops = A.MAX_NDIM, A.PROG_MAX_OPS
-        vdeg = [list(rng.integers(1, 16, rng.integers(1, 5))) for _ in range(ndim)]
+        vdeg = [list(rng.integers(1, 20, rng.integers(1, 5))) for _ in range(ndim)]
         opvar = [[int(rng.integers(0, len(vdeg[d]))) for d in range(ndim)] for _ in range(n_ops)]
         jet = [(int(rng.integers(0, 16)), int(rng.integers(0, 16))) for _ in range(A.PROG_MAX_JET)]
         w = A.pack_prog_tables(opvar, vdeg, jet)
@@ -805,7 +799,8 @@ class Abi(unittest.TestCase):
             self.assertEqual(((w[f'prog_nvar_{d // 16}'] >> (2 * (d & 15))) & 3) + 1, len(vdeg[d]))
             for v, g in enumerate(vdeg[d]):
                 e = d * 4 + v
-                self.assertEqual((w[f'prog_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15, g)
+                self.assertEqual((w[f'prog_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15,
+                                 g if g <= 15 else 0)     # past 15: the program meta's
         for e, (op, ch) in enumerate(jet):
             b = (w[f'prog_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
             self.assertEqual((b & 15, b >> 4), (op, ch))
