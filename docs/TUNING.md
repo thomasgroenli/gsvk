@@ -9,7 +9,7 @@ the Python host adds ~20–25 µs per cache-hit call on top.
 
 **apply is gone** (docs/CORE.md §7.4, 2026-10-14). Its forward and adjoint
 are now the identity programs: gsvk.Gather and gsvk.Scatter with one tpb
-and K = 1 (gsvk/_identity.py), on kernel_gather and kernel_scatter, which
+and K = 1 (gsvk/_identity.py), on gather and scatter, which
 took apply's walk, tiers and knobs in phase 2 (§9.7). The measurements
 below that name apply were taken on it; the knob functions they tuned are
 the ones the gather and scatter call.
@@ -1195,7 +1195,7 @@ pipeline:
 | Adjoint | 3D | 978–990 µs | 945–960 µs |
 
 **gsvk, 2026-09: one SPIR-V module per direction.**
-- **What changed.** `IS_ADJOINT` (id 11) is gone. The forward (`kernel_apply_fwd_tuned`) and the adjoint (`kernel_apply_adj_tuned`, six builds) share `kernel_apply_common.glsl` (spec constants 0–5, 7–10, 16, 17; bindings; factor helpers) and `kernel_apply_samples.glsl` (the per-sample decode, included as text so both directions compile the same lines). Constant ids kept their numbers.
+- **What changed.** `IS_ADJOINT` (id 11) is gone. The forward (`kernel_apply_fwd_tuned`) and the adjoint (`kernel_apply_adj_tuned`, six builds) share `kernel_apply_common.glsl` (now `walk_common.glsl`; spec constants 0–5, 7–10, 16, 17; bindings; factor helpers) and `kernel_apply_samples.glsl` (the per-sample decode, included as text so both directions compile the same lines). Constant ids kept their numbers.
 - **Adjoint codegen is unchanged.** On the 3090, 59 of 60 adjoint pipelines compile to the same registers, local memory and binary size across five knob shapes, including the §1.11 tile. The one difference is the plain (non-grouped) 4D 32-channel build: +128 bytes, same registers.
 - **The forward can declare primal `readonly`.** The combined module could not, because the adjoint writes primal. On NVIDIA that is worth, forward GPU min new / old:
   - 1e6 sorted samples, 4 ch: 2D 0.92, 3D 0.80–0.86, 4D 0.80.
@@ -1802,7 +1802,7 @@ The final tree passed the following gates:
 
 ## 9. The programmable kernels (`gsvk.Gather`, `gsvk.Scatter`)
 
-`kernel_gather` and `kernel_scatter` (docs/GATHER.md) began as the fit
+`gather` and `scatter` (docs/GATHER.md) began as the fit
 kernels; the least-squares Fit moved to rowsolve (its docs/FIT.md). §9.1–9.6
 keep the measurements from the fit's time, §9.7 phase 2's (docs/CORE.md
 §7.3), when the pair took apply's channel loop and dims. §9.1–9.6: RTX 3090 (595.91), 1e6 samples sorted by cell, a periodic uniform

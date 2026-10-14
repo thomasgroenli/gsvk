@@ -664,9 +664,9 @@ class Knobs(unittest.TestCase):
 class Abi(unittest.TestCase):
     """Host constants vs the committed gather / scatter SPIR-V (no GPU)."""
 
-    FWD = ('kernel_gather',)
-    ADJ = ('kernel_scatter', 'kernel_scatter_af', 'kernel_scatter_nosg', 'kernel_scatter_af_nosg',
-           'kernel_scatter_grp', 'kernel_scatter_af_grp')
+    FWD = ('gather',)
+    ADJ = ('scatter', 'scatter_af', 'scatter_nosg', 'scatter_af_nosg',
+           'scatter_grp', 'scatter_af_grp')
 
     @staticmethod
     def glsl_name(field: str) -> str:
@@ -721,8 +721,8 @@ class Abi(unittest.TestCase):
                     found.append(op)
                 i += n
             return found
-        for name in ('kernel_gather', 'kernel_scatter', 'kernel_scatter_af_grp',
-                     'kernel_scatter_nosg'):
+        for name in ('gather', 'scatter', 'scatter_af_grp',
+                     'scatter_nosg'):
             spv = _load_spv(name)
             self.assertEqual(sorted(marks(spv)), [16, 17], name)
             out = strip_nan_preserve(spv)
@@ -761,10 +761,10 @@ class Abi(unittest.TestCase):
         used = {i[0] for t in (g.tape, s.tape, s.tap_tape, sq.tap_tape) for i in t.instrs}
         arith = {v for v in _trace._ARITH.values()}
         self.assertEqual(arith - used, set())                      # every op is exercised
-        mods = {'gather': _spirv.splice(_load_spv('kernel_gather'),
+        mods = {'gather': _spirv.splice(_load_spv('gather'),
                                         fwd=(g.tape.instrs, g.tape.literals))}
         for name, prog in (('scatter', s), ('square', sq)):
-            mods[name] = _spirv.splice(_load_spv('kernel_scatter_af_grp'),
+            mods[name] = _spirv.splice(_load_spv('scatter_af_grp'),
                                        adj=(prog.tape.instrs, prog.tape.literals),
                                        tap_tape=(prog.tap_tape.instrs, prog.tap_tape.literals))
         val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
@@ -813,7 +813,7 @@ class Abi(unittest.TestCase):
         REDUX fault (TUNING §1.11)."""
         from importlib.resources import files
         integer_reductions = {349, 351, 353, 354, 356, 357, 359, 360, 361}
-        for spv in ('kernel_scatter_grp', 'kernel_scatter_af_grp'):
+        for spv in ('scatter_grp', 'scatter_af_grp'):
             data = (files('gsvk') / 'shaders' / 'spirv' / f'{spv}.spv').read_bytes()
             words = memoryview(data).cast('I')
             found, i = set(), 5

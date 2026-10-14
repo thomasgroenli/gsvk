@@ -1,21 +1,21 @@
 /* gsvk scatter (gsvk.Scatter): per sample and group, the program turns the
  * sample's input rows and the scalars into G; at each tap the values
  * scattered per channel come from G and the tap's weight per op:
- *   PROG_TAP_LINEAR (the default tap, one op): sum_e G[e] w per component,
- *     as apply's adjoint: dv[c] = sum of G over the component's entries,
- *     scattered as dv * w through the same tiers (shared-memory included);
+ *   PROG_TAP_LINEAR (the default tap, one op): sum_e G[e] w per component:
+ *     dv[c] = sum of G over the component's entries, scattered as dv * w
+ *     through both channel tiers (shared memory included);
  *   otherwise the tap program, per combo and group (register tier only).
  * Taps that share a coefficient merge first where PROG_MERGE says (a tap
  * program not linear in the weights).
  *
- * apply's adjoint with programs: the same sample loop, grid, chunk queue,
- * combo odometer, dim-0 cache, group classification and scatters (the
- * grouped trees, runs, per-lane atomics). MAX_CACHED_CH / MAX_REGISTER_CH
- * count channels (groups x PROG_K). With one tpb, one component and the
- * identity program it is apply's adjoint.
+ * The walk: sample loop, grid, chunk queue, combo odometer, dim-0 cache,
+ * group classification and scatters (the grouped trees, runs, per-lane
+ * atomics; scatter_head.glsl, scatter_ops.glsl, scatter_classify.glsl).
+ * MAX_CACHED_CH / MAX_REGISTER_CH count channels (groups x PROG_K). With one
+ * tpb, one component and the identity program it is the transpose of
+ * interpolation (what gsvk.apply's adjoint was).
  *
- * Builds as the apply adjoint's: -DUSE_ATOMIC_FLOAT (_af), -DNO_SUBGROUP
- * (_nosg), -DSG_GROUP (_grp). */
+ * Builds: -DUSE_ATOMIC_FLOAT (_af), -DNO_SUBGROUP (_nosg), -DSG_GROUP (_grp). */
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
@@ -35,9 +35,9 @@
 layout(constant_id = 200) const int PROG_K   = 1;   /* components a group */
 layout(constant_id = 202) const int PROG_JET = 1;   /* with PROG_TAP_LINEAR: G's (op, component) keys */
 #define QUEUE_BINDING 12   /* binding 6 is in0 */
-#include "kernel_apply_common.glsl"
-#include "kernel_prog_common.glsl"
-#include "kernel_apply_scatter_head.glsl"
+#include "walk_common.glsl"
+#include "prog_common.glsl"
+#include "scatter_head.glsl"
 layout(set = 0, binding = 2, std430) readonly buffer In2Buffer { float in2[]; };
 
 layout(constant_id = 212) const int PROG_TAP_LINEAR = 0;
@@ -64,7 +64,7 @@ void scatter_g(uint s, uint g, uint B, float Kv[PROG_MAX_K], out float G[PROG_NG
     prog_scatter(Kv, prog_in_row(0, s, g, B), prog_in_row(1, s, g, B), prog_in_row(2, s, g, B), G);
 }
 
-#include "kernel_apply_scatter.glsl"
+#include "scatter_ops.glsl"
 
 void main() {
     const uint chunk_size  = LANES_WG * uint(TILE_K);
@@ -83,7 +83,7 @@ void main() {
        chunk_base < uint(meta.n_samples);
        chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : chunk_base + grid_stride) {
 
-#include "kernel_prog_samples.glsl"
+#include "prog_samples.glsl"
 
     /* DIM0_CACHE: dim-0 factors per variant (merged where PROG_MERGE), i0 = j. */
     float w0c[TILE_K][PROG_MAX_VAR][DIM0_CACHE_MAX];
@@ -100,7 +100,7 @@ void main() {
         }
     }
 
-#include "kernel_apply_classify.glsl"
+#include "scatter_classify.glsl"
 
     /* Group chunks of MAX_CACHED_CH / PROG_K groups, round-robin over
      * gl_WorkGroupID.y; the tail chunk to the y it would come next to. */
@@ -114,14 +114,14 @@ void main() {
         int g_base = chunk * CG;
         int ng = CG;
 #define CHUNK_TAIL 0
-#include "kernel_scatter_chunk.glsl"
+#include "scatter_chunk.glsl"
 #undef CHUNK_TAIL
     }
     if (tail > 0 && int(gl_WorkGroupID.y) == n_full_chunks % int(gl_NumWorkGroups.y)) {
         int g_base = tail_start;
         int ng = tail;
 #define CHUNK_TAIL 1
-#include "kernel_scatter_chunk.glsl"
+#include "scatter_chunk.glsl"
 #undef CHUNK_TAIL
     }
   } /* end grid-stride for */

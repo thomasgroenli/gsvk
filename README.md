@@ -390,5 +390,5 @@ atomic capability and has one build; the scatter also builds with
 `-DUSE_ATOMIC_FLOAT` (`_af`), `-DNO_SUBGROUP` (`_nosg`) and `-DSG_GROUP`
 (`_grp`), and in their combinations; `scripts/build_shaders.py` lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
 committed SPIR-V byte for byte, which `tests/test_shaders.py` checks; 15.1
-builds `kernel_scan_add` differently. CI (`.github/workflows/ci.yml`) runs
+builds `scan_add` differently. CI (`.github/workflows/ci.yml`) runs
 ruff and the suite on lavapipe with Python 3.10 and 3.14.

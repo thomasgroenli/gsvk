@@ -1,4 +1,4 @@
-/* gsvk order statistics: the change rate's counts (kernel_order_common.glsl).
+/* gsvk order statistics: the change rate's counts (order_common.glsl).
  * Pair i = (sample i-1, sample i), both valid (no NaN fraction): result[0]
  * counts the pairs, result[1] those whose interval tuples differ.
  *
@@ -8,7 +8,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-#include "kernel_order_common.glsl"
+#include "order_common.glsl"
 
 layout(local_size_x = 256) in;
 

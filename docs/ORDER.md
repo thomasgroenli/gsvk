@@ -218,7 +218,7 @@ REDUX fault).
 **Implemented** as `gsvk.order_stats(tpb, x_encoded, primal_shape, windows,
 starts=4)`:
 - `gsvk/order.py`;
-- shaders `kernel_order_{changes,mark,dilate,hist}_tuned`;
+- shaders `order_{changes,mark,dilate,hist}.comp.glsl`;
 - `gsvk.reference.order_stats`, the host version.
 
 The maps take 4 bytes per key, three of them: 12 MB for 1M cells. The key

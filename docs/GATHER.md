@@ -182,7 +182,7 @@ tests/test_gather.py `LeastSquares`):
 
 ## 4. How a call runs
 
-- **The gather** (`kernel_gather`): one walk over the combos accumulates
+- **The gather** (`gather.comp.glsl`): one walk over the combos accumulates
   each group's jet. Every tpb shares that walk: one primal load per channel
   per combo, a stacked partial product per tpb, each distinct piece
   (variant) of a dim evaluated once per index change. Then the program per
@@ -191,11 +191,12 @@ tests/test_gather.py `LeastSquares`):
   rows at a time ahead of the programs that read them (TUNING §9.7). An
   output can be an input, with its shape and read per group (not
   shared): each row is read before it is written.
-- **The scatter** (`kernel_scatter`): the program turns each group's input
-  rows into G. One walk scatters through the apply adjoint's grouped
-  scatter (`kernel_apply_scatter*.glsl`): with the default tap through one
-  tpb, each channel's sum of its G entries times the tap's weight, as
-  apply's adjoint; otherwise the tap program's values per tap and group.
+- **The scatter** (`scatter.comp.glsl`): the program turns each group's
+  input rows into G. One walk scatters through the grouped scatter
+  (`scatter_head.glsl`, `scatter_ops.glsl`, `scatter_classify.glsl`): with
+  the default tap through one tpb, each channel's sum of its G entries
+  times the tap's weight; otherwise the tap program's values per tap and
+  group.
 - **Groups are apply's channels.** The walk covers a chunk of groups at a
   time, chunks over grid y, a register tier and a shared-memory tier, as
   apply's channel loop (TUNING §1.9); the gather's tiers count groups (a
@@ -263,9 +264,9 @@ were the fit kernels).
 | `gsvk/_spirv.py` | programs written into the modules as straight-line SPIR-V |
 | `gsvk/_progkernel.py` | per-device pipelines and the recording ring |
 | `gsvk/ops.py` | the program language's functions |
-| `gsvk/shaders/kernel_prog_common.glsl` | spec constants, tables, the per-tpb stack |
-| `gsvk/shaders/kernel_prog_samples.glsl` | a chunk's samples: positions, offsets, the order-1 tails |
-| `gsvk/shaders/kernel_gather.comp.glsl`, `kernel_gather_chunk.glsl` | the gather; one chunk of groups |
-| `gsvk/shaders/kernel_scatter.comp.glsl`, `kernel_scatter_chunk.glsl` | the scatter, six builds as apply's adjoint; one chunk |
+| `gsvk/shaders/prog_common.glsl` | spec constants, tables, the per-tpb stack |
+| `gsvk/shaders/prog_samples.glsl` | a chunk's samples: positions, offsets, the order-1 tails |
+| `gsvk/shaders/gather.comp.glsl`, `gather_chunk.glsl` | the gather; one chunk of groups |
+| `gsvk/shaders/scatter.comp.glsl`, `scatter_chunk.glsl` | the scatter, six builds as apply's adjoint; one chunk |
 | `tests/test_gather.py` | the oracles, a least-squares composition, semantics, validation, knob grid, ABI |
 | `tests/test_ad.py`, `tests/test_program.py` | differentiation; the program language |

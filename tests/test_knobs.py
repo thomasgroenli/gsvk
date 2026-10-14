@@ -195,7 +195,7 @@ class Knobs(unittest.TestCase):
             self.probe()
             k = gsvk.kernel.kernel_for(self.dev)
             self.assertTrue(k.scatter_spv_name.endswith('_nosg'), k.scatter_spv_name)
-            for name in (k.scatter_spv_name, 'kernel_gather'):
+            for name in (k.scatter_spv_name, 'gather'):
                 self.assertEqual(gsvk._pipeline.required_subgroup_ops(
                     gsvk._pipeline._load_spv(name)), 0)
             pk = gsvk.gather.prog_kernel_for(k)

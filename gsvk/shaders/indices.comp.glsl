@@ -54,7 +54,7 @@ layout(set = 0, binding = 3, std430)          buffer SampleIndices { int sample_
 
 /* Non-negative remainder for signed `a`, positive `b`. `%` on a negative
  * operand is undefined in SPIR-V; see positive_modulo in
- * kernel_apply_tuned.comp.glsl. */
+ * walk_common.glsl. */
 int positive_modulo(int a, int b) {
     uint t = uint(a ^ (a >> 31));
     uint r = t % uint(b);
@@ -62,7 +62,7 @@ int positive_modulo(int a, int b) {
 }
 
 /* Flattened multi-dim interval id — MUST be bit-identical to
- * composite_bucket() in kernel_count_tuned.comp.glsl (pass 1). If the two
+ * composite_bucket() in count.comp.glsl (pass 1). If the two
  * keys disagree, samples are scattered into bucket regions that pass 1
  * didn't size, corrupting the permutation. See that file for the rationale. */
 int composite_bucket(uint sn) {

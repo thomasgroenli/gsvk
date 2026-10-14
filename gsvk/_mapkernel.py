@@ -1,8 +1,8 @@
-"""Device side of gsvk.Map: kernel_map's pipelines, the reduction's
+"""Device side of gsvk.Map: map.comp.glsl's pipelines, the reduction's
 partials, and the recording ring, one MapKernel per device, owned by its
 Kernel (``Kernel.map``).
 
-A program's pipeline is kernel_map with map_prog replaced by the tape for
+A program's pipeline is map with map_prog replaced by the tape for
 one assignment of the call's tensors to bindings (gsvk/_spirv.py
 splice_map); identical modules share one PipelineSlot. Map pipelines use
 push descriptors only, like the fit's.
@@ -37,10 +37,10 @@ class MapKernel:
                                    f'{dev.name} has {have}')
         self.k, self.dev = k, dev
         self.stats = stats = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
-        spv = _load_spv('kernel_map')
+        spv = _load_spv('map')
         self.base = spv if dev.nan_preserve32 else strip_nan_preserve(spv)
         # Owns the layouts every program's slot shares.
-        self.layout = PipelineSlot(dev, 'kernel_map', _MAP_BINDINGS, True, k.pipeline_cache,
+        self.layout = PipelineSlot(dev, 'map', _MAP_BINDINGS, True, k.pipeline_cache,
                                    stats, spv=self.base, spec_ids=MAP_SPEC_IDS)
         self.programs: dict[bytes, PipelineSlot] = {}
         # (map uid, binding assignment) -> pipeline handle per reduction kind.
@@ -72,7 +72,7 @@ class MapKernel:
             slot = self.programs.get(h)
             if slot is None:
                 slot = self.programs[h] = PipelineSlot(
-                    self.dev, 'kernel_map', _MAP_BINDINGS, True, self.k.pipeline_cache,
+                    self.dev, 'map', _MAP_BINDINGS, True, self.k.pipeline_cache,
                     self.stats, spv=spv, spec_ids=MAP_SPEC_IDS, layout_of=self.layout)
             pipe = self.pipes[key] = slot.get((red,))
         return pipe

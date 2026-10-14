@@ -1,5 +1,5 @@
 /* gsvk walk through tpbs: declarations and helpers shared by the gather
- * (kernel_gather.comp.glsl) and the scatter (kernel_scatter.comp.glsl),
+ * (gather.comp.glsl) and the scatter (scatter.comp.glsl),
  * which include this file right after #version and their own #extension
  * lines. (It began as gsvk.apply's, which the identity programs replaced.)
  *
@@ -7,7 +7,7 @@
  * naive shader; cpu_naive is the behavioral oracle). Differences from
  * naive, all paired with host-side support:
  *
- *   1. As of ABI v5 apply consumes pre-encoded x: the interval index and
+ *   1. As of ABI v5 the walk consumes pre-encoded x: the interval index and
  *      the fraction across it. The host runs a separate encode kernel
  *      ahead of time; no kv binding, no in-shader encode. gsvk stores
  *      the two apart (gsvk.ENCODED: frac float bits, then the int32
@@ -18,7 +18,7 @@
  *      caller has populated x_enc / dual with is what gets walked.
  *      For the sort-order fast path the caller runs histogram and
  *      `permute(... inverse=false)` over x_enc (and dual, for
- *      adjoint) before calling apply, and `permute(... inverse=true)`
+ *      adjoint) before the walk, and `permute(... inverse=true)`
  *      over dual after (forward).
  *   3. One module per direction. Each is compiled for its own register
  *      demand, the gather declares no subgroup or atomic capability (so
@@ -175,7 +175,7 @@ const bool USE_SMEM = (SMEM_FLOATS > 1);
 const int MAX_SMEM_CH = MAX_CACHED_CH - MAX_REGISTER_CH;
 #ifdef ACC_SM_WIDTH
 /* An includer with ACC_SM_WIDTH floats per shared-memory-tier slot (the
- * gather: a group's jet) sizes the tier by it; apply's build is unchanged. */
+ * gather: a group's jet) sizes the tier by it; the scatter's slots are one. */
 const int ACC_SMEM_SIZE = (MAX_SMEM_CH > 0)
     ? TILE_K * MAX_SMEM_CH * ACC_SM_WIDTH * int(WG_SIZE)
     : 1;

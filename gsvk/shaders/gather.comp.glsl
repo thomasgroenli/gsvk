@@ -6,12 +6,12 @@
  * reads (PROG_NPRE of them, P) load in batches ahead of the programs that
  * read them, so a lane's loads overlap instead of each waiting on the last.
  *
- * apply's forward with programs: the same sample loop, grid, chunk queue,
- * combo odometer, dim-0 cache, combo split, staged store and channel tiers,
- * with groups for channels. MAX_CACHED_CH / MAX_REGISTER_CH count groups;
- * a group's jet is PROG_JET accumulators. With one tpb, one component and
- * the identity program it is apply's forward.
- * Declarations shared with the scatter are in kernel_prog_common.glsl.
+ * The walk: sample loop, grid, chunk queue, combo odometer, dim-0 cache,
+ * combo split, staged store and channel tiers, with groups for channels.
+ * MAX_CACHED_CH / MAX_REGISTER_CH count groups; a group's jet is PROG_JET
+ * accumulators. With one tpb, one component and the identity program it is
+ * interpolation (what gsvk.apply's forward was).
+ * Declarations shared with the scatter are in prog_common.glsl.
  * No subgroup or atomic capability: one build for every device. */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -20,8 +20,8 @@ layout(constant_id = 200) const int PROG_K   = 1;   /* components a group */
 layout(constant_id = 202) const int PROG_JET = 1;   /* jet entries a group */
 #define ACC_SM_WIDTH PROG_JET
 #define QUEUE_BINDING 12   /* binding 6 is in0 */
-#include "kernel_apply_common.glsl"
-#include "kernel_prog_common.glsl"
+#include "walk_common.glsl"
+#include "prog_common.glsl"
 
 /* COALESCE_DUAL: stage each chunk's jets in a padded shared tile and run
  * the programs over it cooperatively, consecutive invocations taking
@@ -201,7 +201,7 @@ void main() {
        chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : chunk_base + grid_stride) {
 
 #define SAMPLE_OF(k) (chunk_base + uint(k) * LANES_WG + tid / SPLIT_CS)
-#include "kernel_prog_samples.glsl"
+#include "prog_samples.glsl"
 
     /* DIM0_CACHE: this lane's dim-0 factors per variant, i0 = st0 + j *
      * COMBO_SPLIT0, and offsets, once per sample. */
@@ -230,14 +230,14 @@ void main() {
         int g_base = chunk * MAX_CACHED_CH;
         int ng = MAX_CACHED_CH;
 #define CHUNK_TAIL 0
-#include "kernel_gather_chunk.glsl"
+#include "gather_chunk.glsl"
 #undef CHUNK_TAIL
     }
     if (tail > 0 && int(gl_WorkGroupID.y) == n_full_chunks % int(gl_NumWorkGroups.y)) {
         int g_base = tail_start;
         int ng = tail;
 #define CHUNK_TAIL 1
-#include "kernel_gather_chunk.glsl"
+#include "gather_chunk.glsl"
 #undef CHUNK_TAIL
     }
   } /* end grid-stride for */

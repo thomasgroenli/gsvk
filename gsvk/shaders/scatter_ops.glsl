@@ -1,6 +1,6 @@
 /* gsvk scatter, functions: the atomic add, the plain aggregator and the
  * grouped scatter (scatter_group), and lane_add. Included after
- * kernel_apply_scatter_head.glsl and the includer's binding 2. */
+ * scatter_head.glsl and the includer's binding 2. */
 
 #ifndef USE_ATOMIC_FLOAT
 void atomic_add_primal(uint idx, float val) {

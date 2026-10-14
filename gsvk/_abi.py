@@ -10,7 +10,7 @@ import volkano as vk
 from .validate import MAX_NDIM
 
 LOCAL_SIZE_X = 256   # encode-family shaders' local_size_x
-SCAN_TILE = 4096     # MUST equal SCAN_TILE in kernel_scan*_tuned.comp.glsl
+SCAN_TILE = 4096     # MUST equal SCAN_TILE in scan*.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
@@ -23,7 +23,7 @@ DEGP1_FIELDS = tuple(f for f, _ in _DEGP1_SPEC)
 X_COL_FIELDS = tuple(f for f, _ in _X_COL_SPEC)
 
 # The walk's spec constants as (field, constant_id), shared by the gather
-# and the scatter (kernel_apply_common.glsl declares 0-5, 7-10, 16-20,
+# and the scatter (walk_common.glsl declares 0-5, 7-10, 16-20,
 # 22-27, 30); PROG_SPEC below adds each module's own. 11 and 12 are
 # retired (gsvk.apply's direction and overwrite flags).
 _WALK_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
@@ -79,7 +79,7 @@ ENCODE_META_INTS = 4 + 2 * MAX_NDIM
 _EM_N_KNOTS = slice(4, 4 + MAX_NDIM)
 _EM_KV_OFFSET = slice(4 + MAX_NDIM, 4 + 2 * MAX_NDIM)
 
-# Order statistics (kernel_order_*, docs/ORDER.md §5): meta = 8 header ints
+# Order statistics (order_*, docs/ORDER.md §5): meta = 8 header ints
 # (n_samples, ndim, start, n_levels, key_total, cells, 2 pad), the window
 # lengths, then per-dim records. Result = pairs, changes, then level counts
 # of the marked keys (D) and of their stencil image (WS).
@@ -100,7 +100,7 @@ QUEUE_ROWS = 16384
 # Encode-family DSL: 4 SSBO, meta UBO at 4, SSBO at 5 (unused slots dummy-bound).
 _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
 
-# ---- gather / scatter (gsvk.Gather, gsvk.Scatter): kernel_gather / kernel_scatter
+# ---- gather / scatter (gsvk.Gather, gsvk.Scatter): gather / scatter
 # (programs spliced in by gsvk/_spirv.py) -------------------------------------------------------
 
 PROG_MAX_OPS, PROG_MAX_VAR, PROG_MAX_JET, PROG_MAX_COMP = 16, 4, 64, 16
@@ -119,7 +119,7 @@ PROG_META_DEGP1 = MAX_NDIM * PROG_MAX_VAR
 PROG_META_TOTAL = 2 * MAX_NDIM * PROG_MAX_VAR
 PROG_META_KMAP = PROG_META_TOTAL + 1
 PROG_META_INTS = PROG_META_KMAP + PROG_MAX_K
-# ---- map (gsvk.Map): kernel_map.comp.glsl (programs spliced in by gsvk/_spirv.py) ------
+# ---- map (gsvk.Map): map.comp.glsl (programs spliced in by gsvk/_spirv.py) ------
 
 MAP_MAX_T, MAP_MAX_K = 16, 16      # distinct tensors a call binds; scalars a program reads
 # Map DSL: the call's tensors (SSBO 0..15), the scalar tensor S (16), the
@@ -128,14 +128,14 @@ MAP_MAX_T, MAP_MAX_K = 16, 16      # distinct tensors a call binds; scalars a pr
 _MAP_BINDINGS = (_SSBO,) * MAP_MAX_T + (_SSBO, _SSBO, _UBO)
 MAP_META_INTS = 4 + MAP_MAX_K
 MAP_SPEC_IDS = (0,)                # MAP_RED: 0 none, 1 sum, 2 max, 3 min, 4 sum as (hi, lo)
-MAP_WG = 256                       # kernel_map's local_size_x
+MAP_WG = 256                       # map.comp.glsl's local_size_x
 # The reduction's grid cap, the same on every device: with the elements per
-# lane it fixes the order of the sum's additions (kernel_map.comp.glsl).
+# lane it fixes the order of the sum's additions (map.comp.glsl).
 MAP_RED_GROUPS = 1024
 
 # Gather / scatter spec constants: the walk's, the gather's staging
 # (coalesce, combo split) and the scatter's ids, then the programmable
-# kernels' own (kernel_prog_common.glsl, 200 on). A module ignores the ids it
+# kernels' own (prog_common.glsl, 200 on). A module ignores the ids it
 # does not declare.
 _PROG_OWN_SPEC = (
     ('prog_k', 200), ('prog_nops', 201), ('prog_jet', 202), ('prog_ng', 203), ('prog_nk', 204),

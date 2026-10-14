@@ -16,7 +16,7 @@
  * is bank-conflict free for both the coalesced (j * WG_SIZE + tid) and the
  * per-invocation contiguous (tid * PER_THREAD + k) patterns on 32 banks.
  *
- * SCAN_TILE MUST match kernel_scan_reduce / kernel_scan_tuned / the host.
+ * SCAN_TILE MUST match scan_reduce / scan / the host.
  *
  * In-place safe (counts and bucket_offsets alias the same buffer): the
  * whole tile is read into shared memory and barriered before any offset is

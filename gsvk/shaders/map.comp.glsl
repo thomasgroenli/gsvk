@@ -34,10 +34,10 @@
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_control_flow_attributes : enable
 /* std430 on the meta UBO: the GLSL extension only (no scalar-layout
- * capability is emitted; kernel_apply_common.glsl). */
+ * capability is emitted; walk_common.glsl). */
 #extension GL_EXT_scalar_block_layout : enable
 
-/* IEEE-exact floats, as the gather and scatter (kernel_prog_common.glsl); stripped
+/* IEEE-exact floats, as the gather and scatter (prog_common.glsl); stripped
  * at load where the device lacks shaderSignedZeroInfNanPreserveFloat32. */
 spirv_execution_mode(capabilities = [4466], 4461, 32);
 

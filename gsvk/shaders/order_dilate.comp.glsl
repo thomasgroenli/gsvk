@@ -1,5 +1,5 @@
 /* gsvk order statistics: apply dim AXIS's stencil relation along one axis
- * (kernel_order_common.glsl). The input has primal extents on axes below
+ * (order_common.glsl). The input has primal extents on axes below
  * AXIS and key extents from AXIS on; the output has primal extents through
  * AXIS. Key (row, b) of dim AXIS touches primal indices
  * (b + table[row][o]) mod pext, o < order; each output element takes the
@@ -12,7 +12,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-#include "kernel_order_common.glsl"
+#include "order_common.glsl"
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const int AXIS = 0;

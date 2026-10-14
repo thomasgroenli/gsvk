@@ -20,7 +20,7 @@
  *   0  one global atomic per sample (the original pass);
  *   1  the same, and the atomic's return value, the sample's rank within
  *      its bucket, goes to rank[sn] so the indices pass needs no second
- *      round of atomics (kernel_indices_tuned USE_RANK);
+ *      round of atomics (indices USE_RANK);
  *   2  a workgroup-shared histogram of SMEM_B (>= B) ints over a
  *      grid-stride loop, flushed with one atomic per nonzero bucket: for
  *      small, dense B, where global atomics serialize on few addresses.
@@ -65,7 +65,7 @@ shared int s_hist[COUNT_MODE == 2 ? SMEM_B : 1];
 
 /* Non-negative remainder for signed `a`, positive `b`. `%` on a negative
  * operand is undefined in SPIR-V; see positive_modulo in
- * kernel_apply_tuned.comp.glsl. */
+ * walk_common.glsl. */
 int positive_modulo(int a, int b) {
     uint t = uint(a ^ (a >> 31));
     uint r = t % uint(b);
@@ -80,7 +80,7 @@ int positive_modulo(int a, int b) {
  * map to bucket 0 — such samples are dropped by apply regardless of where the
  * permutation places them, so their bucket only affects ordering, not results.
  *
- * MUST stay identical to composite_bucket() in kernel_indices_tuned: count and
+ * MUST stay identical to composite_bucket() in indices: count and
  * indices have to agree on the key or the permutation is corrupt. */
 int composite_bucket(uint sn) {
     int b = 0;

@@ -1,5 +1,5 @@
 /* gsvk order statistics: histogram of a map's levels
- * (kernel_order_common.glsl). SPACE 0 reads meta.key_total keys (the
+ * (order_common.glsl). SPACE 0 reads meta.key_total keys (the
  * marked map: D), 1 meta.cells primal cells (the stencil image: WS); the
  * counts go to result[2 + SLOT * MAX_LEVELS + level].
  *
@@ -9,7 +9,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-#include "kernel_order_common.glsl"
+#include "order_common.glsl"
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const int SPACE = 0;

@@ -106,13 +106,13 @@ def _kinds(types) -> dict:
     return {i: 'UBO' if t == A._UBO else 'SSBO' for i, t in enumerate(types)}
 
 
-FWD_SPVS = ('kernel_gather',)
-ADJ_SPVS = ('kernel_scatter', 'kernel_scatter_af', 'kernel_scatter_nosg', 'kernel_scatter_af_nosg',
-            'kernel_scatter_grp', 'kernel_scatter_af_grp')
+FWD_SPVS = ('gather',)
+ADJ_SPVS = ('scatter', 'scatter_af', 'scatter_nosg', 'scatter_af_nosg',
+            'scatter_grp', 'scatter_af_grp')
 WALK_SPVS = FWD_SPVS + ADJ_SPVS
-ENCODE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_scan_tuned',
-               'kernel_scan_reduce_tuned', 'kernel_scan_add_tuned', 'kernel_indices_tuned',
-               'kernel_permute_tuned', 'kernel_unpermute_tuned')
+ENCODE_SPVS = ('encode', 'count', 'scan',
+               'scan_reduce', 'scan_add', 'indices',
+               'permute', 'unpermute')
 # GLSL name of each host spec field (gsvk._abi.PROG_SPEC gives the ids).
 SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K',
              'wg_size': 'WG_SIZE', 'smem_floats': 'SMEM_FLOATS',
@@ -139,11 +139,11 @@ def capabilities(spv: bytes) -> set:
 
 
 # Encode family: spec tuples are (ndim,) or ().
-ENCODE_SPEC = {'kernel_encode_tuned': 1, 'kernel_count_tuned': 3, 'kernel_indices_tuned': 2}
+ENCODE_SPEC = {'encode': 1, 'count': 3, 'indices': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
-LOCAL_SIZE_SPVS = ('kernel_encode_tuned', 'kernel_count_tuned', 'kernel_indices_tuned',
-                   'kernel_permute_tuned', 'kernel_unpermute_tuned')
-SCAN_GLSL = ('kernel_scan_tuned', 'kernel_scan_reduce_tuned', 'kernel_scan_add_tuned')
+LOCAL_SIZE_SPVS = ('encode', 'count', 'indices',
+                   'permute', 'unpermute')
+SCAN_GLSL = ('scan', 'scan_reduce', 'scan_add')
 
 
 class ShaderAbi(unittest.TestCase):
@@ -200,7 +200,7 @@ class ShaderAbi(unittest.TestCase):
         for d, col in enumerate(perm):
             self.assertEqual((w[d // 6] >> (5 * (d % 6))) & 31, col)
         self.assertEqual(A.pack_x_col(range(6))['x_col_0'], 0x0A418820)
-        text = (SHADERS / 'kernel_apply_common.glsl').read_text()
+        text = (SHADERS / 'walk_common.glsl').read_text()
         defaults = {f'x_col_{m[1]}': int(m[2], 16)
                     for m in re.finditer(r'const int SPEC_X_COL_(\d) = 0x([0-9A-F]+);', text)}
         self.assertEqual(defaults, A.pack_x_col(range(32)))
@@ -236,9 +236,9 @@ class ShaderAbi(unittest.TestCase):
                 self.assertEqual(sorted(reflect(spv)['spec']), list(range(ENCODE_SPEC.get(spv, 0))))
 
     def test_map_abi(self):
-        """kernel_map: bindings, the meta UBO, MAP_RED's id and the workgroup
+        """map: bindings, the meta UBO, MAP_RED's id and the workgroup
         size the host dispatches by (gsvk/_abi.py MAP_*)."""
-        r = reflect('kernel_map')
+        r = reflect('map')
         self.assertEqual(r['bindings'], _kinds(A._MAP_BINDINGS))
         binding, fields = r['meta']
         self.assertEqual(binding, A._MAP_BINDINGS.index(A._UBO))
@@ -262,7 +262,7 @@ class ShaderAbi(unittest.TestCase):
         for spv in ADJ_SPVS:
             with self.subTest(spv=spv):
                 need = P.required_subgroup_ops(P._load_spv(spv))
-                self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[1], 0x7))
+                self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[-1], 0x7))
                 self.assertEqual(_CAP_ATOMIC_FLOAT32_ADD in capabilities(P._load_spv(spv)),
                                  '_af' in spv)
         for spv in FWD_SPVS:
@@ -271,7 +271,7 @@ class ShaderAbi(unittest.TestCase):
                 self.assertNotIn(_CAP_ATOMIC_FLOAT32_ADD, capabilities(P._load_spv(spv)))
 
     def test_dim0_cache_max(self):
-        text = (SHADERS / 'kernel_apply_common.glsl').read_text()
+        text = (SHADERS / 'walk_common.glsl').read_text()
         self.assertEqual(int(re.search(r'const int DIM0_CACHE_MAX = (\d+);', text)[1]),
                          knobs.DIM0_CACHE_MAX)
 

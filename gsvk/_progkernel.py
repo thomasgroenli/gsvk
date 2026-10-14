@@ -1,5 +1,5 @@
 """Device side of gsvk.Gather and gsvk.Scatter (gsvk/gather.py): the
-programmable kernels' pipelines (kernel_gather, kernel_scatter) and their
+programmable kernels' pipelines (gather, scatter) and their
 recording ring, one ProgKernel per device, owned by its Kernel
 (``Kernel.prog``).
 
@@ -36,13 +36,13 @@ class ProgKernel:
         self.cluster_add_ok = k.cluster_add_ok
         self.stats = stats = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
         # The modules run IEEE-exact where the device allows it
-        # (kernel_prog_common.glsl); elsewhere the mode is stripped. A
+        # (prog_common.glsl); elsewhere the mode is stripped. A
         # module's program stubs are spliced per program (program()); this
         # slot only owns the layouts every program's slot shares.
         spv = lambda name: (_load_spv(name) if dev.nan_preserve32
                             else strip_nan_preserve(_load_spv(name)))
-        self.base = {'fwd': spv('kernel_gather'), 'adj': spv(self.adj_spv_name)}
-        self.layout = PipelineSlot(dev, 'kernel_gather', _PROG_BINDINGS, True, k.pipeline_cache,
+        self.base = {'fwd': spv('gather'), 'adj': spv(self.adj_spv_name)}
+        self.layout = PipelineSlot(dev, 'gather', _PROG_BINDINGS, True, k.pipeline_cache,
                                    stats, spv=self.base['fwd'], spec_ids=PROG_SPEC_IDS)
         self.programs: dict[bytes, PipelineSlot] = {}
         # Recordings (a key-indexed LRU). Each slot's meta UBO holds the walk
@@ -74,7 +74,7 @@ class ProgKernel:
         key = hashlib.sha1(spv).digest()
         slot = self.programs.get(key)
         if slot is None:
-            name = 'kernel_gather' if kind == 'fwd' else self.adj_spv_name
+            name = 'gather' if kind == 'fwd' else self.adj_spv_name
             slot = self.programs[key] = PipelineSlot(
                 self.dev, name, _PROG_BINDINGS, True, self.k.pipeline_cache, self.stats,
                 spv=spv, spec_ids=PROG_SPEC_IDS, layout_of=self.layout)

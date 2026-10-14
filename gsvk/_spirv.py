@@ -1,8 +1,8 @@
 """Programs as straight-line SPIR-V, spliced into the prebuilt modules.
 
 The programmable shaders call stub functions where a program runs
-(kernel_gather's ``prog_gather`` and ``prog_inputs``, kernel_scatter's
-``prog_scatter`` and ``prog_tap``, kernel_map's ``map_prog``). At pipeline creation this module
+(gather's ``prog_gather`` and ``prog_inputs``, scatter's
+``prog_scatter`` and ``prog_tap``, map.comp.glsl's ``map_prog``). At pipeline creation this module
 replaces each stub's body with the tape's instructions, one SPIR-V
 instruction (or a short sequence) per tape instruction, in SSA form: the
 tape's registers become SPIR-V ids. The driver then sees straight-line
@@ -13,7 +13,7 @@ threshold; see docs/TUNING.md §9).
 
 The tapes come from gsvk/_trace.py (Tape.instrs, Tape.literals); the
 semantics are _trace._EVAL's, with the modules IEEE-exact
-(SignedZeroInfNanPreserve, kernel_prog_common.glsl).
+(SignedZeroInfNanPreserve, prog_common.glsl).
 """
 
 from __future__ import annotations
@@ -353,7 +353,7 @@ def _tap_tape_body(m: _Module, instrs, literals, params) -> list:
 
 
 def _map_body(m: _Module, instrs, literals, slots_in, slots_out, params) -> list:
-    """A map program (kernel_map's map_prog: i, K, red): LDP j loads input j
+    """A map program (map.comp.glsl's map_prog: i, K, red): LDP j loads input j
     at element i from its tensor's binding (slots_in[j]), LDK j the scalar
     K[j]; STS m stores output m (binding slots_out[m]), STG the value the
     call reduces."""
@@ -383,7 +383,7 @@ def _map_body(m: _Module, instrs, literals, slots_in, slots_out, params) -> list
 
 
 def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
-    """kernel_map with map_prog replaced by a map program's tape (gsvk/map.py):
+    """map with map_prog replaced by a map program's tape (gsvk/map.py):
     input j and output m read and write the bindings slots_in[j] and
     slots_out[m]."""
     m = _Module(spv)

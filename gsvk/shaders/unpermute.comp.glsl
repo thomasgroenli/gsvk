@@ -2,7 +2,7 @@
  *
  *   out[indices[i] * stride + c] = in[i * stride + c]
  *
- * Inverse of `kernel_permute_tuned`: scatter-by-indices. Used by
+ * Inverse of `permute`: scatter-by-indices. Used by
  * `post(fwd)` to write apply's output (in scratch, sample-order
  * matching pre's permutation) back into caller's dual in original
  * sample order.

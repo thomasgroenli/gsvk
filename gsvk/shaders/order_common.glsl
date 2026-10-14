@@ -1,4 +1,4 @@
-/* gsvk order statistics: declarations shared by the kernel_order_* shaders
+/* gsvk order statistics: declarations shared by the order_* shaders
  * (docs/ORDER.md §3, §5). They measure, for samples in memory order:
  *   - the change rate p: consecutive valid samples in different cells;
  *   - for windows of consecutive samples, the distinct cells D(L) and the
@@ -43,7 +43,7 @@ layout(set = 0, binding = 4, std430) uniform Meta {
     int  toff[MAX_NDIM];       /* dim's table offset in `tables`, ints */
 } meta;
 
-/* Non-negative remainder; as kernel_apply_common.glsl's (GLSL `%` on a
+/* Non-negative remainder; as walk_common.glsl's (GLSL `%` on a
  * negative operand is undefined). */
 int positive_modulo(int a, int b) {
     uint t = uint(a ^ (a >> 31));

@@ -1,4 +1,4 @@
-/* gsvk order statistics: mark a window's cells (kernel_order_common.glsl).
+/* gsvk order statistics: mark a window's cells (order_common.glsl).
  * Sample start + q, q < bounds[n_levels - 1], valid: its key gets the first
  * level j with q < bounds[j] (min over the samples on that key).
  *
@@ -8,7 +8,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-#include "kernel_order_common.glsl"
+#include "order_common.glsl"
 
 layout(local_size_x = 256) in;
 

@@ -1,5 +1,5 @@
 /* Group classification for the grouped scatter: a textual fragment for
- * main(), after kernel_prog_samples.glsl. From valid, ix_int and (under
+ * main(), after prog_samples.glsl. From valid, ix_int and (under
  * SG_FULL) sg_full it declares grp, lead_a, lead_b, inA and inB, and for
  * GRP_RUNS run_start and run_tail. */
 #ifdef SG_GROUP

@@ -17,7 +17,7 @@ jobs:
       # (LP_NATIVE_VECTOR_WIDTH 128/256/512) in fresh processes.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       # glslang 16.5 (conda-forge) reproduces the committed .spv byte for byte
-      # (tests/test_shaders.py); Ubuntu's 15.1 builds kernel_scan_add differently.
+      # (tests/test_shaders.py); Ubuntu's 15.1 builds scan_add differently.
       - uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: glslang

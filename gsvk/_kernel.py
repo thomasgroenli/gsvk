@@ -130,7 +130,7 @@ class Kernel:
         # (grouped scatter, adds shuffle + ballot), plain, or _nosg (none);
         # _af where float atomics exist.
         self.use_atomic_float = dev.has_atomic_float and not knobs.force_cas()
-        base = 'kernel_scatter_af' if self.use_atomic_float else 'kernel_scatter'
+        base = 'scatter_af' if self.use_atomic_float else 'scatter'
         self.subgroup_size, supported = self._subgroup_props()
         if knobs.force_no_subgroup():
             supported = 0
@@ -194,7 +194,7 @@ class Kernel:
             for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',
                          'indices', 'permute', 'unpermute'):
                 self.encode_slots[name] = PipelineSlot(
-                    dev, f'kernel_{name}_tuned', _ENCODE_BINDINGS, True, self.pipeline_cache,
+                    dev, f'{name}', _ENCODE_BINDINGS, True, self.pipeline_cache,
                     stats_fns)
         # Order statistics (the scatter's prepare, gsvk.order_stats) run on
         # every device: push descriptors where available, else descriptor
@@ -203,7 +203,7 @@ class Kernel:
         self.order_slots: dict[str, PipelineSlot] = {}
         for name in ('changes', 'mark', 'dilate', 'hist'):
             self.order_slots[name] = first = PipelineSlot(
-                dev, f'kernel_order_{name}_tuned', _ENCODE_BINDINGS, use_push,
+                dev, f'order_{name}', _ENCODE_BINDINGS, use_push,
                 self.pipeline_cache, stats_fns, layout_of=first)
 
         self._tick = 0

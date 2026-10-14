@@ -1,5 +1,5 @@
 /* One chunk of the scatter's groups: a textual fragment
- * kernel_scatter.comp.glsl includes twice, for the full chunks
+ * scatter.comp.glsl includes twice, for the full chunks
  * (CHUNK_TAIL 0) and the tail chunk (CHUNK_TAIL 1: `ng` groups). From
  * main(): the sample state, the dim-0 cache, the group classification,
  * Kv, B, g_base and ng. Channels: ch_base = g_base * PROG_K, nch = ng *

@@ -4,12 +4,12 @@
  * so it fans across the whole GPU instead of running one workgroup on one
  * SM. This pass is the bottom reduce: one workgroup per SCAN_TILE-wide
  * tile of `counts`, each reducing its tile to a single int written to
- * `partials[tileid]`. Pass B (kernel_scan_tuned) exclusive-scans the
- * partials; pass C (kernel_scan_add_tuned) scans each tile and adds its
+ * `partials[tileid]`. Pass B (scan) exclusive-scans the
+ * partials; pass C (scan_add) scans each tile and adds its
  * partial as the global base offset.
  *
- * SCAN_TILE MUST stay identical to the value in kernel_scan_tuned,
- * kernel_scan_add_tuned, and the host's SCAN_TILE (do_histogram sizes the
+ * SCAN_TILE MUST stay identical to the value in scan,
+ * scan_add, and the host's SCAN_TILE (do_histogram sizes the
  * partials buffer and the pass-A/C dispatch as ceil(B / SCAN_TILE) from
  * it). A mismatch corrupts the offsets.
  *

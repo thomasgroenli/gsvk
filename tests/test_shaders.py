@@ -2,7 +2,7 @@
 
 Skipped when glslangValidator is not found ($GLSLANG, PATH, or next to the
 interpreter). glslang 16.5 reproduces the committed bytes exactly (15.1
-differs in kernel_scan_add).
+differs in scan_add).
 """
 
 from __future__ import annotations

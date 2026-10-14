@@ -108,7 +108,7 @@ class MapKernel(unittest.TestCase):
     def test_nan_semantics(self):
         """min / max / sign propagate NaN, comparisons with NaN are false,
         isnan is true for NaN only (not ±inf), elementwise as on the host
-        (kernel_map runs IEEE-exact)."""
+        (map runs IEEE-exact)."""
         rng = np.random.default_rng(2)
         n = 1000
         x = rng.standard_normal(n).astype(np.float32)
@@ -311,7 +311,7 @@ class MapKernel(unittest.TestCase):
         self.assertEqual(S.numpy()[0], 10.0)
 
     def test_no_transfer_under_device_lock(self):
-        """Map's calls, from the device's first (kernel_map's partials are
+        """Map's calls, from the device's first (map.comp.glsl's partials are
         zeroed there): no Device transfer starts under the device lock
         (tests/common.py transfer_lock_order)."""
         gsvk.release(self.dev)                   # the next call builds the map kernel again
@@ -374,7 +374,7 @@ class MapKernel(unittest.TestCase):
         if not os.path.exists(val):
             self.skipTest('spirv-val not found')
         m = gsvk.Map(lambda a, b, k: ([*every_op(a, b, k), a], a * b), k=('w', 'v', 's'), sum='s')
-        base = _load_spv('kernel_map')
+        base = _load_spv('map')
         for slots_in, slots_out in (((0, 1), (2, 3, 4)), ((0, 1), (1, 0, 2)), ((0, 0), (0, 1, 2))):
             spv = _spirv.splice_map(base, m.tape.instrs, m.tape.literals, slots_in, slots_out)
             with tempfile.NamedTemporaryFile(suffix='.spv') as f:

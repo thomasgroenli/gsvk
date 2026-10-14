@@ -4,7 +4,7 @@
  * Single-WG blocked exclusive scan of `partials[0..G)` IN PLACE, where
  * G = ceil(meta.B / SCAN_TILE) is the number of tiles pass A reduced.
  * After this pass `partials[g]` holds the global base offset of tile g —
- * the exclusive prefix that pass C (kernel_scan_add) adds to every element
+ * the exclusive prefix that pass C (scan_add) adds to every element
  * of tile g to form the final bucket_offsets.
  *
  * Why a 3-pass scan: the old single-WG scan walked all B counts on one

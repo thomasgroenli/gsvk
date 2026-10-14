@@ -1,6 +1,6 @@
 /* gsvk programmable kernels (gsvk.Gather, gsvk.Scatter): declarations and
- * helpers shared by kernel_gather.comp.glsl and kernel_scatter.comp.glsl,
- * included right after kernel_apply_common.glsl.
+ * helpers shared by gather.comp.glsl and scatter.comp.glsl,
+ * included right after walk_common.glsl.
  *
  * A call evaluates PROG_NOPS tpbs ("ops") over one primal. The tpbs share
  * their addressing in every dim (order, stride, table, coef_period); per dim
@@ -12,7 +12,7 @@
  *
  * Channels are PROG_K components (the program's) by B groups (meta
  * n_channels / PROG_K, run time). The program runs per group; groups go in
- * chunks, as apply's channels (kernel_apply_common.glsl's MAX_CACHED_CH /
+ * chunks, as apply's channels (walk_common.glsl's MAX_CACHED_CH /
  * MAX_REGISTER_CH, whose unit each module states). The jet is the (op,
  * component) pairs the gather's program reads: E[e] = (A_op(e) c_comp(e))(x)
  * for e < PROG_JET, one jet per group.
@@ -44,7 +44,7 @@ const int PROG_MAX_JET = 64;
 const int PROG_MAX_K   = 16;   /* scalars a program reads */
 
 /* PROG_K and PROG_JET are declared by the module before the includes (the
- * gather sizes kernel_apply_common.glsl's shared tier by its jet). */
+ * gather sizes walk_common.glsl's shared tier by its jet). */
 layout(constant_id = 201) const int PROG_NOPS  = 1;
 layout(constant_id = 203) const int PROG_NG    = 1;   /* scatter: G values a sample and group */
 layout(constant_id = 204) const int PROG_NK    = 0;   /* scalars the programs read */

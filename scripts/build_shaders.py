@@ -8,24 +8,24 @@ wheel needs no shader compiler. Re-run this after editing any GLSL:
     GLSLANG=/path/to/glslangValidator python scripts/build_shaders.py
 
 glslang 16.5 (conda-forge) reproduces the committed bytes exactly; 15.1
-builds kernel_scan_add differently and 14.0 most modules. tests/test_shaders.py
+builds scan_add differently and 14.0 most modules. tests/test_shaders.py
 checks that the committed .spv match their GLSL.
 
 Every shader builds once with no defines. Gather and Scatter
-(gsvk/gather.py) are kernel_gather and kernel_scatter, sharing
-kernel_apply_common.glsl, kernel_prog_common.glsl and
-kernel_prog_samples.glsl (#include, resolved next to the including file);
+(gsvk/gather.py) are gather and scatter, sharing
+walk_common.glsl, prog_common.glsl and
+prog_samples.glsl (#include, resolved next to the including file);
 their program stubs are replaced at pipeline creation (gsvk/_spirv.py).
 The gather needs no subgroup or atomic capability, so it has one build.
-The scatter (with kernel_apply_scatter_head.glsl, kernel_apply_scatter.glsl
-and kernel_apply_classify.glsl) builds again with -DUSE_ATOMIC_FLOAT (_af:
+The scatter (with scatter_head.glsl, scatter_ops.glsl
+and scatter_classify.glsl) builds again with -DUSE_ATOMIC_FLOAT (_af:
 float atomicAdd instead of a CAS loop), -DNO_SUBGROUP (_nosg: no
 GroupNonUniform capability, for devices without the subgroup operations
 CLUSTER_ADD needs) and -DSG_GROUP (_grp: the grouped scatter, which also
 needs subgroup shuffle and ballot). The host loads the first of _grp,
 plain, _nosg whose declared subgroup operations the device supports.
 
-kernel_map (gsvk.Map) has one build; its program stub is replaced at
+map (gsvk.Map) has one build; its program stub is replaced at
 pipeline creation, as the gather's.
 """
 
@@ -42,26 +42,26 @@ SPIRV_DIR = SHADER_DIR / 'spirv'      # build output, committed
 
 # (glsl basename, spv basename, extra defines)
 VARIANTS = [
-    ('kernel_gather',            'kernel_gather',            []),
-    ('kernel_scatter',           'kernel_scatter',           []),
-    ('kernel_scatter',           'kernel_scatter_af',        ['-DUSE_ATOMIC_FLOAT']),
-    ('kernel_scatter',           'kernel_scatter_nosg',      ['-DNO_SUBGROUP']),
-    ('kernel_scatter',           'kernel_scatter_af_nosg',   ['-DUSE_ATOMIC_FLOAT', '-DNO_SUBGROUP']),
-    ('kernel_scatter',           'kernel_scatter_grp',       ['-DSG_GROUP']),
-    ('kernel_scatter',           'kernel_scatter_af_grp',    ['-DUSE_ATOMIC_FLOAT', '-DSG_GROUP']),
-    ('kernel_map',               'kernel_map',               []),
-    ('kernel_encode_tuned',      'kernel_encode_tuned',      []),
-    ('kernel_count_tuned',       'kernel_count_tuned',       []),
-    ('kernel_scan_tuned',        'kernel_scan_tuned',        []),
-    ('kernel_scan_reduce_tuned', 'kernel_scan_reduce_tuned', []),
-    ('kernel_scan_add_tuned',    'kernel_scan_add_tuned',    []),
-    ('kernel_indices_tuned',     'kernel_indices_tuned',     []),
-    ('kernel_permute_tuned',     'kernel_permute_tuned',     []),
-    ('kernel_unpermute_tuned',   'kernel_unpermute_tuned',   []),
-    ('kernel_order_changes_tuned', 'kernel_order_changes_tuned', []),
-    ('kernel_order_mark_tuned',  'kernel_order_mark_tuned',  []),
-    ('kernel_order_dilate_tuned', 'kernel_order_dilate_tuned', []),
-    ('kernel_order_hist_tuned',  'kernel_order_hist_tuned',  []),
+    ('gather',            'gather',            []),
+    ('scatter',           'scatter',           []),
+    ('scatter',           'scatter_af',        ['-DUSE_ATOMIC_FLOAT']),
+    ('scatter',           'scatter_nosg',      ['-DNO_SUBGROUP']),
+    ('scatter',           'scatter_af_nosg',   ['-DUSE_ATOMIC_FLOAT', '-DNO_SUBGROUP']),
+    ('scatter',           'scatter_grp',       ['-DSG_GROUP']),
+    ('scatter',           'scatter_af_grp',    ['-DUSE_ATOMIC_FLOAT', '-DSG_GROUP']),
+    ('map',               'map',               []),
+    ('encode',      'encode',      []),
+    ('count',       'count',       []),
+    ('scan',        'scan',        []),
+    ('scan_reduce', 'scan_reduce', []),
+    ('scan_add',    'scan_add',    []),
+    ('indices',     'indices',     []),
+    ('permute',     'permute',     []),
+    ('unpermute',   'unpermute',   []),
+    ('order_changes', 'order_changes', []),
+    ('order_mark',  'order_mark',  []),
+    ('order_dilate', 'order_dilate', []),
+    ('order_hist',  'order_hist',  []),
 ]
 
 

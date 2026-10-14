@@ -568,6 +568,11 @@ gsvk branch `prune-apply`, on `phase2`.
   apply's internals moved to the gather's (`last_prep`, the scatter's
   build, its variants); those of apply's validator went with it.
   `scripts/pipeline_stats.py` reports the identity programs' variants.
+- **Shader files renamed** (owner, 2026-10-14): no `kernel_` prefix or
+  `_tuned` suffix (`gather.comp.glsl`, `scatter_af_grp.spv`,
+  `encode.spv`, …), and apply's shared includes named for what they hold:
+  `walk_common.glsl`, `scatter_head.glsl`, `scatter_ops.glsl`,
+  `scatter_classify.glsl`. The SPIR-V is byte for byte what it was.
 
 **Phase 3 (optional).** `Map` as a gather with no tpbs: one per-sample
 program kernel with optional stencil and reductions. It only pays if it

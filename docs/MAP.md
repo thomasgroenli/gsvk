@@ -92,7 +92,7 @@ serves every value and every slot assignment.
 
 ## 3. How a call runs
 
-`kernel_map.comp.glsl` is one module with a stub, `map_prog(i, K, red)`.
+`map.comp.glsl` is one module with a stub, `map_prog(i, K, red)`.
 gsvk/_spirv.py replaces the stub's body with the program's tape as
 straight-line SPIR-V, as for a gather (TUNING §9.2), for one assignment of
 the call's tensors to bindings (T0–T15). Modules are cached by content, so
@@ -179,7 +179,7 @@ each tensor read or written once.
 |---|---|
 | `gsvk/map.py` | `Map`: tracing, validation, recordings |
 | `gsvk/_mapkernel.py` | per-device pipelines, partials, the recording ring |
-| `gsvk/shaders/kernel_map.comp.glsl` | the kernel and its stub |
+| `gsvk/shaders/map.comp.glsl` | the kernel and its stub |
 | `gsvk/_spirv.py` | `splice_map`: the tape as straight-line SPIR-V |
 | `gsvk/_abi.py` | bindings, meta layout, the reduction's grid cap |
 | `tests/test_map.py` | tracer, every op, NaN, aliasing, slots, reductions, validation |
