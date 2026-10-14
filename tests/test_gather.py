@@ -691,7 +691,7 @@ class Abi(unittest.TestCase):
         """Every spec id a module declares is the host's field at that id;
         the gather declares all but the scatter's (cluster add, full
         subgroups, runs, the linear tap), the scatter all but the gather's
-        staging (coalesce, combo split, the inputs loaded before the walk)."""
+        staging (coalesce, combo split, the inputs' count)."""
         from gsvk import _abi as A
         from tests.test_abi import reflect
         self.assertEqual(len(set(A.PROG_SPEC_IDS)), len(A.PROG_SPEC_IDS))
@@ -704,7 +704,8 @@ class Abi(unittest.TestCase):
                 spec = r['spec']
                 self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
                 missing = set(want) - set(spec)
-                self.assertEqual(missing, {13, 14, 15, 281} if spv in self.ADJ else {6, 21, 28, 212})
+                self.assertEqual(missing, {13, 14, 15, 281} if spv in self.ADJ
+                                 else {6, 21, 28, 212})
 
     def test_nan_preserve_strip(self):
         """The gather and scatter modules declare the IEEE-exact mode, and strip_nan_preserve

@@ -20,17 +20,18 @@
             [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) ACC_SM(k, si) = 0.0;
         }
         if (!valid[k]) continue;
-        uint s = sn_k[k];
+        uvec3 rows = prog_in_rows(sn_k[k], uint(g_base), B);
         if (MAX_REGISTER_CH > 0) {
             [[unroll]] for (int g = 0; g < RGG; g++) {
 #if CHUNK_TAIL
                 if (g >= ng) break;
 #endif
                 float G[PROG_NG];
-                scatter_g(s, uint(g_base + g), B, Kv, G);
+                scatter_g(rows + uint(g) * prog_in_step(), Kv, G);
                 if (PROG_TAP_LINEAR != 0) {
                     [[unroll]] for (int i = 0; i < PROG_NG; i++)
-                        dv[k][g * PROG_K + prog_jch(i)] += G[i];
+                        if (prog_first_of_component(i)) dv[k][g * PROG_K + prog_jch(i)] = G[i];
+                        else dv[k][g * PROG_K + prog_jch(i)] += G[i];
                 } else {
                     [[unroll]] for (int i = 0; i < PROG_NG; i++) Gr[k][g][i] = G[i];
                 }
@@ -42,9 +43,10 @@
                 if (RGG_TIER + sg >= ng) break;
 #endif
                 float G[PROG_NG];
-                scatter_g(s, uint(g_base + RGG_TIER + sg), B, Kv, G);
+                scatter_g(rows + uint(RGG_TIER + sg) * prog_in_step(), Kv, G);
                 [[unroll]] for (int i = 0; i < PROG_NG; i++)
-                    ACC_SM(k, sg * PROG_K + prog_jch(i)) += G[i];
+                    if (prog_first_of_component(i)) ACC_SM(k, sg * PROG_K + prog_jch(i)) = G[i];
+                    else ACC_SM(k, sg * PROG_K + prog_jch(i)) += G[i];
             }
         }
     }

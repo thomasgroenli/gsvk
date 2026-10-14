@@ -58,10 +58,11 @@ void prog_tap(float G[PROG_NG], float W[PROG_NOPS], float Kv[PROG_MAX_K], inout 
     D[0] += G[0] * W[0] + Kv[0];
 }
 
-/* Group g of sample s: its G. */
-void scatter_g(uint s, uint g, uint B, float Kv[PROG_MAX_K], out float G[PROG_NG]) {
+/* The G of the group at input rows `rows` (prog_in_rows plus the group's
+ * steps). */
+void scatter_g(uvec3 rows, float Kv[PROG_MAX_K], out float G[PROG_NG]) {
     [[unroll]] for (int i = 0; i < PROG_NG; i++) G[i] = 0.0;
-    prog_scatter(Kv, prog_in_row(0, s, g, B), prog_in_row(1, s, g, B), prog_in_row(2, s, g, B), G);
+    prog_scatter(Kv, rows.x, rows.y, rows.z, G);
 }
 
 #include "scatter_ops.glsl"

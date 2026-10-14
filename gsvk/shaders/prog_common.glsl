@@ -222,6 +222,16 @@ int prog_jetw(int e) {
 int prog_jop(int e) { return prog_jetw(e) & 15; }
 int prog_jch(int e) { return prog_jetw(e) >> 4; }
 
+/* Whether entry e is the first of its component in the table (the
+ * scatter's linear tap assigns it, adding the rest: 0 + x does not fold
+ * under the IEEE-exact mode). Folds to a constant once e is. */
+bool prog_first_of_component(int e) {
+    bool first = true;
+    [[unroll]] for (int i = 0; i < PROG_NG; i++)
+        if (i < e && prog_jch(i) == prog_jch(e)) first = false;
+    return first;
+}
+
 /* Weight of variant v of dim d at slot idx; cr = the sample's coefficient
  * row: x in slots ((ix mod coef_period) * order), y variant 0's offset of
  * it, so the common variant costs one add. Horner unrolled where degp1 is
@@ -305,4 +315,19 @@ void prog_stack(int d, int idx, inout float wp[PROG_NOPS][NACT][TILE_K],
 uint prog_in_row(int n, uint s, uint g, uint B) {
     int w = (n == 0) ? PROG_NIN0 : (n == 1) ? PROG_NIN1 : PROG_NIN2;
     return (((PROG_GROUPED >> n) & 1) != 0) ? (s * B + g) * uint(w) : s * uint(w);
+}
+
+/* The inputs' rows of a chunk's groups: prog_in_rows(s, g_base, B) is
+ * group g_base's, and group g_base + gl's is gl * prog_in_step() further,
+ * a constant once gl is (one base a sample and chunk, then immediate
+ * offsets in the loads). */
+uvec3 prog_in_rows(uint s, uint g_base, uint B) {
+    return uvec3(prog_in_row(0, s, g_base, B), prog_in_row(1, s, g_base, B),
+                 prog_in_row(2, s, g_base, B));
+}
+
+uvec3 prog_in_step() {
+    return uvec3(((PROG_GROUPED >> 0) & 1) != 0 ? uint(PROG_NIN0) : 0u,
+                 ((PROG_GROUPED >> 1) & 1) != 0 ? uint(PROG_NIN1) : 0u,
+                 ((PROG_GROUPED >> 2) & 1) != 0 ? uint(PROG_NIN2) : 0u);
 }

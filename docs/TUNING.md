@@ -2070,12 +2070,80 @@ timestamps, in-process and interleaved, clocks held up by load
   the arguments as passed and the device's free epoch, brings a repeated
   call to 0.5–0.9 µs over apply's host time (2.5–4.6 µs, submission
   stubbed out); the rest is the list arguments and the wider key.
-- **Left:** 4D 4 ch forward +7% (more predicated moves and address
-  arithmetic across the walk in the SASS, no single cause), 1D adjoint at
-  high density +14% (4 ch, 256 per cell, a 40 µs kernel: per-group
-  address arithmetic, an IEEE-exact `0 + G` add per group, a few more
-  per-thread shared-memory spills). On llvmpipe the identity runs
+- **Left at phase 2's end:** 4D 4 ch forward +7%, 1D adjoint at high
+  density +10–14%; both closed in §9.8. On llvmpipe the identity runs
   1.2–1.37× apply in both directions with the same variants, with or
   without the IEEE-exact mode: Mesa / LLVM's code for the programmable
   modules, not the tiers.
+- **Local memory in the scatter** (pipeline statistics, RTX 3090, 595.99):
+  the 4D adjoint at 32 and 256 ch compiles to 80 registers and 48 B of
+  local memory, where apply's took 96 and none (the 3D adjoint at 32 / 256
+  ch spills 32 B in both; apply's 4D 4 ch spilled 16 B, the scatter's none).
+  In the SASS none of the 35 local loads and stores sits in the two inner
+  loops, which hold all 104 atomics: they keep values live through the
+  whole kernel (the subgroup's lane mask for `sg_full`, thread ids, a
+  predicate), read before the tail chunk, and two the chunk loop carries.
+  80 registers fit 8 workgroups of 96 a SM by registers, 96 fit 7. The
+  spilled build runs at 0.95–1.00× apply's on those rows; left as it is.
+
+### 9.8 Closing the gaps, and what carries over (2026-10-14)
+
+After apply's prune, each slower row of §9.7 was traced to its cause and
+fixed in the gather or scatter. Method: package copies of the tree in one
+process (the old tree for apply), interleaved bursts on a warm GPU, GPU
+timestamps, an A/A copy for noise (within 1% on most rows, ±5% on 4D
+before 12 rounds); the SASS of the hot loop (from the driver's shader
+cache) where timing alone was ambiguous. RTX 3090, 595.99, 1e6 sorted
+samples, order 4. Ratios are new / before.
+
+- **`0 + x` under the IEEE-exact mode.** The modules run with
+  SignedZeroInfNanPreserve for the programs' NaN semantics (§9.6), and
+  under it `0 + x` does not fold (`0 + (-0)` is `+0`). The scatter zeroed
+  each channel's `dv` and added the group's G: 16 extra FADDs in the 1D
+  4 ch adjoint. Stripping the mode recovered 12%; nothing else moved (the
+  4D forward stayed within 0.6%), so the mode stays and the code changes:
+  a component's first G entry assigns (`prog_first_of_component`), 1D 4 ch
+  adjoint 0.90 (apply 0.89). The same holds for every tap program, which
+  ran `D[c] = 0; D[c] += value` per component, combo and group: the
+  emitter now assigns a component's first write (gsvk/_spirv.py), two-tpb
+  default-tap scatters 0.975–0.99, a squaring tap unchanged.
+- **One base, constant offsets.** Addresses formed per group as
+  `(s · B + g) · w` cost an IMAD and a shift each; one base per sample and
+  chunk plus `g · w` lets the loads take immediate offsets, as the primal's
+  did (§9.7). The scatter's input rows (`prog_in_rows`, `prog_in_step`)
+  and the gather's per-lane inputs and outputs (`gather_load_rows`,
+  `gather_out_at`): 1D 256 ch adjoint 0.90 (apply 0.90).
+- **No default values across a guard.** The gather computed every
+  sample's weights and address in one loop (defaults `1.0` / `0` for a
+  masked sample), then guarded the loads in a second. The compiler
+  hoisted the weights out of the guard and predicated them: the 4D 4 ch
+  inner loop was 105 instructions (23 predicated) against apply's 95 (5).
+  One guarded block per sample: 91 (5), 4D 4 ch forward 0.94–0.96 (apply
+  0.93–0.95). At TILE_K 2 it is also 0.92–0.99, except 1D 32 ch (+2.5%).
+  The scatter keeps its two loops: its grouped scatter needs every lane's
+  values, masked ones included.
+- **Where the accumulating forward loads its inputs.** Late and batched
+  (the store phase) against early (each sample's first slot at the chunk's
+  start, into the tile, behind the walk):
+
+  | ch | 1D | 2D | 3D | 4D |
+  |---|---|---|---|---|
+  | 16 | 1.13–1.18 | 1.22–1.27 | 1.04–1.09 | 0.99–1.01 |
+  | 32 | 0.79–0.87 | 1.22–1.25 | 1.12–1.13 | 1.03–1.04 |
+  | 256 | 1.01–1.04 | 0.94–1.00 | 1.12–1.15 | 1.03–1.04 |
+
+  early / late, 16 and 256 per cell. In 1D early wins from 24 to 128
+  channels (0.79–0.98) and loses at 16 (1.155); no measured property of
+  the call separated those, so the option was not kept: late, batched.
+  Against apply's accumulating forward, late is ahead in 2D at 16–32 ch
+  and 3D (2–15%), level in 4D and 1D at 16 and 256 ch, and behind at 1D
+  24–48 ch (6–11%), 2D 256 ch (2–3%) and 4D 16 ch at 16 per cell (1.6%).
+- **Carries over:** in a shared walk, form addresses from one base and
+  constant offsets; never let a module-wide float mode meet `0 + x` or
+  `x · 1` on a hot path (assign the first term); keep a value that a
+  masked lane does not need inside the lane's guard, with no default; and
+  read the hot loop's SASS before believing a few-percent timing.
+- **Left:** the accumulating forward at 1D 24–48 ch (6–11% behind apply's)
+  and 2D 256 ch (2–3%), 1D 32 ch overwriting +2.5% from the fused block,
+  4D 4 ch forward ~1.5%.
 

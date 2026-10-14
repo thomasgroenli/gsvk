@@ -326,17 +326,25 @@ def _tape_body(m: _Module, instrs, literals, phase: str, params, pre=()) -> list
 
 def _tap_tape_body(m: _Module, instrs, literals, params) -> list:
     """A traced tap program (prog_tap: G, W, Kv, D): LDE a loads G[a], LDA
-    a the tap's weight in op a (W[a]), LDK a the scalar Kv[a]; STS c adds
-    the value to D[c], the tap's scatter value for component c."""
+    a the tap's weight in op a (W[a]), LDK a the scalar Kv[a]; STS c writes
+    the value to D[c], the tap's scatter value for component c. The kernel
+    zeroes D; a component's first STS assigns, as 0 + x does not fold under
+    the IEEE-exact mode (one add a component, combo and group), and a later
+    one adds."""
     b = _Body(m)
     G, W, K, D = params
     reg = {}
     zero = m.fconst(0.0)
+    written = set()
     for op, dst, a, bb in instrs:
         if op == T.OP_STS:
             idx = m.const('int', a)
-            old = b.load('fn_float', D, idx)
-            b.store('fn_float', D, idx, value=b.fop(_OpFAdd, old, reg[bb]))
+            if a in written:
+                old = b.load('fn_float', D, idx)
+                b.store('fn_float', D, idx, value=b.fop(_OpFAdd, old, reg[bb]))
+            else:
+                b.store('fn_float', D, idx, value=reg[bb])
+                written.add(a)
         elif op == T.OP_LDE:
             reg[dst] = b.load('fn_float', G, m.const('int', a))
         elif op == T.OP_LDA:

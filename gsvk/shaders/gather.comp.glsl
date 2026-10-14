@@ -86,20 +86,33 @@ void prog_gather(float E[PROG_JET], float P[PRE_N], float Kv[PROG_MAX_K],
     O1[0] = E[0];
 }
 
+/* The input columns the program reads, from the group's input rows. */
+void gather_load_rows(uvec3 rows, out float P[PRE_N]) {
+    [[unroll]] for (int i = 0; i < PRE_N; i++) P[i] = 0.0;
+    if (PROG_NPRE > 0) prog_inputs(rows.x, rows.y, rows.z, P);
+}
+
 /* Sample s, group g: the input columns the program reads. */
 void gather_load(uint s, uint g, uint B, out float P[PRE_N]) {
-    [[unroll]] for (int i = 0; i < PRE_N; i++) P[i] = 0.0;
-    if (PROG_NPRE > 0)
-        prog_inputs(prog_in_row(0, s, g, B), prog_in_row(1, s, g, B), prog_in_row(2, s, g, B), P);
+    gather_load_rows(prog_in_rows(s, g, B), P);
+}
+
+/* The output values of a group whose rows start at out0[b.x], out1[b.y]. */
+void gather_store_at(uvec2 b, float O0[OUT0_N], float O1[OUT1_N]) {
+    [[unroll]] for (int i = 0; i < PROG_NOUT0; i++) out0[b.x + uint(i)] = O0[i];
+    if (PROG_NOUT1 > 0) {
+        [[unroll]] for (int i = 0; i < PROG_NOUT1; i++) out1[b.y + uint(i)] = O1[i];
+    }
+}
+
+/* Where group g of sample s writes (gather_store_at); a chunk's later group
+ * gl is gl * uvec2(PROG_NOUT0, PROG_NOUT1) further. */
+uvec2 gather_out_at(uint s, uint g, uint B) {
+    return (s * B + g) * uvec2(PROG_NOUT0, PROG_NOUT1);
 }
 
 void gather_store(uint s, uint g, uint B, float O0[OUT0_N], float O1[OUT1_N]) {
-    uint b0 = (s * B + g) * uint(PROG_NOUT0);
-    [[unroll]] for (int i = 0; i < PROG_NOUT0; i++) out0[b0 + uint(i)] = O0[i];
-    if (PROG_NOUT1 > 0) {
-        uint b1 = (s * B + g) * uint(PROG_NOUT1);
-        [[unroll]] for (int i = 0; i < PROG_NOUT1; i++) out1[b1 + uint(i)] = O1[i];
-    }
+    gather_store_at(gather_out_at(s, g, B), O0, O1);
 }
 
 void gather_zero(uint s, uint g, uint B) {
@@ -112,13 +125,17 @@ void gather_zero(uint s, uint g, uint B) {
 }
 
 /* Sample s, group g: the program on the jet E and inputs P, its rows stored. */
-void gather_run(float E[PROG_JET], float P[PRE_N], float Kv[PROG_MAX_K], uint s, uint g,
-                uint B) {
+void gather_run_at(float E[PROG_JET], float P[PRE_N], float Kv[PROG_MAX_K], uvec2 out_at) {
     float O0[OUT0_N], O1[OUT1_N];
     [[unroll]] for (int i = 0; i < OUT0_N; i++) O0[i] = 0.0;
     [[unroll]] for (int i = 0; i < OUT1_N; i++) O1[i] = 0.0;
     prog_gather(E, P, Kv, O0, O1);
-    gather_store(s, g, B, O0, O1);
+    gather_store_at(out_at, O0, O1);
+}
+
+void gather_run(float E[PROG_JET], float P[PRE_N], float Kv[PROG_MAX_K], uint s, uint g,
+                uint B) {
+    gather_run_at(E, P, Kv, gather_out_at(s, g, B));
 }
 
 /* The staged path's entries: (row, group) pairs of the chunk, consecutive

@@ -50,11 +50,11 @@
         [[loop]] for (int i0b = st0; i0b < meta.dim[0].order; i0b += COMBO_SPLIT0 * I0_UNROLL)
         [[unroll]] for (int j0 = 0; j0 < I0_UNROLL; j0++) {
             int i0 = i0b + j0 * COMBO_SPLIT0;
-            float wop [TILE_K][PROG_NOPS];
-            int   prim[TILE_K];
+            /* One guarded block a sample: its weights and address, then its
+             * loads and accumulations (no defaults for a masked sample to
+             * carry; split in two loops, the compiler hoisted the weights
+             * out of the guard and predicated them, 4D 4 ch +5%). */
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                prim[k] = 0;
-                [[unroll]] for (int j = 0; j < PROG_NOPS; j++) wop[k][j] = 1.0;
                 if (!valid[k]) continue;
                 float f0[PROG_MAX_VAR];
                 int   p0;
@@ -68,17 +68,13 @@
                     }
                     p0 = prog_addr(0, i0, ix_int[k][0]);
                 }
+                float wop[PROG_NOPS];
                 [[unroll]] for (int j = 0; j < PROG_NOPS; j++)
-                    wop[k][j] = f0[prog_opvar(j, 0)] * wrest[j][k];
-                prim[k] = p0 + prest[k];
-            }
-
-            [[unroll]] for (int k = 0; k < TILE_K; k++) {
-                if (!valid[k]) continue;
+                    wop[j] = f0[prog_opvar(j, 0)] * wrest[j][k];
                 /* The chunk's first channel at this combo; groups and
-                 * components are constant offsets from it (as apply's
-                 * primal_base + ci: immediate offsets in the loads). */
-                uint primal_base = uint(prim[k]) + uint(g_base * PROG_K);
+                 * components are constant offsets from it (immediate
+                 * offsets in the loads). */
+                uint primal_base = uint(p0 + prest[k]) + uint(g_base * PROG_K);
                 if (MAX_REGISTER_CH > 0) {
                     [[unroll]] for (int g = 0; g < RGN; g++) {
 #if CHUNK_TAIL
@@ -88,7 +84,7 @@
                         [[unroll]] for (int c = 0; c < PROG_K; c++)
                             pv[c] = comp_used(c) ? read_primal(primal_base + uint(g * PROG_K + c)) : 0.0;
                         [[unroll]] for (int e = 0; e < PROG_JET; e++)
-                            acc[k][g][e] += pv[prog_jch(e)] * wop[k][prog_jop(e)];
+                            acc[k][g][e] += pv[prog_jch(e)] * wop[prog_jop(e)];
                     }
                 }
                 if (MAX_SMEM_CH > 0) {
@@ -101,7 +97,7 @@
                         [[unroll]] for (int c = 0; c < PROG_K; c++)
                             pv[c] = comp_used(c) ? read_primal(base + uint(c)) : 0.0;
                         [[unroll]] for (int e = 0; e < PROG_JET; e++)
-                            ACC_SMJ(k, si, e) += pv[prog_jch(e)] * wop[k][prog_jop(e)];
+                            ACC_SMJ(k, si, e) += pv[prog_jch(e)] * wop[prog_jop(e)];
                     }
                 }
             }
@@ -132,6 +128,11 @@
             }
             continue;
         }
+        /* The chunk's first group's input and output rows; a later group's
+         * are constant steps on (immediate offsets). */
+        uvec3 rows = prog_in_rows(s, uint(g_base), B);
+        uvec2 out_at = gather_out_at(s, uint(g_base), B);
+        const uvec2 out_step = uvec2(PROG_NOUT0, PROG_NOUT1);
         if (MAX_REGISTER_CH > 0) {
             /* The register groups' inputs load together, then the programs
              * run (one group at a time past 32 values). */
@@ -141,14 +142,14 @@
 #if CHUNK_TAIL
                 if (g >= ng) break;
 #endif
-                if (RGN * PRE_N <= 32) gather_load(s, uint(g_base + g), B, Pg[g]);
+                if (RGN * PRE_N <= 32) gather_load_rows(rows + uint(g) * prog_in_step(), Pg[g]);
             }
             [[unroll]] for (int g = 0; g < RGN; g++) {
 #if CHUNK_TAIL
                 if (g >= ng) break;
 #endif
-                if (RGN * PRE_N > 32) gather_load(s, uint(g_base + g), B, Pg[g]);
-                gather_run(acc[k][g], Pg[g], Kv, s, uint(g_base + g), B);
+                if (RGN * PRE_N > 32) gather_load_rows(rows + uint(g) * prog_in_step(), Pg[g]);
+                gather_run_at(acc[k][g], Pg[g], Kv, out_at + uint(g) * out_step);
             }
         }
         if (MAX_SMEM_CH > 0) {
@@ -159,8 +160,8 @@
                 float E[PROG_JET];
                 [[unroll]] for (int e = 0; e < PROG_JET; e++) E[e] = ACC_SMJ(k, si, e);
                 float P[PRE_N];
-                gather_load(s, uint(g_base + MAX_REGISTER_CH + si), B, P);
-                gather_run(E, P, Kv, s, uint(g_base + MAX_REGISTER_CH + si), B);
+                gather_load_rows(rows + uint(MAX_REGISTER_CH + si) * prog_in_step(), P);
+                gather_run_at(E, P, Kv, out_at + uint(MAX_REGISTER_CH + si) * out_step);
             }
         }
     }
