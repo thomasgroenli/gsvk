@@ -7,14 +7,11 @@ import math
 
 import numpy as np
 
+from ._abi import MAX_NDIM
 from .basis import bucket_count
 from .device import Tensor, _writable
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, ShapeError
-
-#: Per-call ndim cap; sizes the per-dim arrays in the shader meta UBOs
-#: and the per-dim spec words (TUNING §1.7).
-MAX_NDIM = 32
 
 #: Bound on Π order, the combos per sample: an int32 in the walk's meta
 #: UBO (num_combos) and the combo loop's trip count.

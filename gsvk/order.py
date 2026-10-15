@@ -110,11 +110,13 @@ def order_stats(tpb, x_encoded: Tensor, primal_shape, windows, starts: int = 4) 
     each length to measure, spread over the samples. See
     :class:`OrderStats` and docs/ORDER.md."""
     from .device import _no_capture
+    from ._orderkernel import order_kernel_for
     from .kernel import _lock_of, kernel_for
     with _lock_of(x_encoded, 'x_encoded'):
         dev, shape, w = _check(tpb, x_encoded, primal_shape, windows, starts)
         _no_capture(dev, 'order_stats')         # its counts are read back
         n = x_encoded.shape[0]
         st = window_starts(n, w[-1], int(starts))
-        pairs, changes, distinct, ws = kernel_for(dev).order_stats(tpb, x_encoded, shape, w, st)
+        pairs, changes, distinct, ws = order_kernel_for(kernel_for(dev)).order_stats(
+            tpb, x_encoded, shape, w, st)
     return OrderStats(n, pairs, changes, w, st, distinct, ws)

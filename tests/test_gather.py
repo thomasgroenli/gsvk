@@ -12,7 +12,6 @@ import zlib
 import numpy as np
 
 import gsvk
-from gsvk import ops
 from gsvk import reference as ref
 from gsvk.errors import InvalidError, ShapeError
 from tests.cases import CASES, grouped, make_case, scalars
@@ -239,7 +238,7 @@ class Semantics(unittest.TestCase):
         S = dev.tensor(np.array([2.0, -1.0, 0.5, 3.0], np.float32))
         out = dev.zeros((c.n, 1))
         P = dev.tensor(c.primal)
-        pk = gsvk.gather.prog_kernel_for(gsvk._kernel.kernel_for(dev))
+        pk = gsvk._progkernel.prog_kernel_for(gsvk._kernel.kernel_for(dev))
         for at in ({'a': 0, 'b': 1}, {'a': 3, 'b': 2}, {'a': 1, 'b': 1}):
             g(c.tpbs, c.x, P, [out], ins=[c.payload], k=S, at=at)
             vals = S.numpy()
@@ -450,6 +449,18 @@ class Validation(unittest.TestCase):
     def setUpClass(cls):
         cls.dev = device_under_test()
 
+    def test_tap_takes_g_as_returned(self):
+        """With a tap, G reaches it as the scatter program returned it: a
+        dict (any keys) compiles to the same tapes as the list in its
+        order."""
+        as_dict = gsvk.Scatter(lambda p, k: {'r': p[0], 's': p[1] * p[0]}, components=1,
+                               tap=lambda G, w, k: [(G['r'] * w[0]) ** 2 + G['s'] * w[0]])
+        as_list = gsvk.Scatter(lambda p, k: [p[0], p[1] * p[0]], components=1,
+                               tap=lambda G, w, k: [(G[0] * w[0]) ** 2 + G[1] * w[0]])
+        for a, b in ((as_dict._tape, as_list._tape), (as_dict._tap_tape, as_list._tap_tape)):
+            self.assertEqual((a.instrs, a.literals), (b.instrs, b.literals))
+        self.assertEqual(as_dict.linear, as_list.linear)
+
     def test_programs(self):
         with self.assertRaisesRegex(InvalidError, 'components'):
             gsvk.Gather(lambda E, k: [E[0][0]], components=17)
@@ -467,8 +478,10 @@ class Validation(unittest.TestCase):
             gsvk.Scatter(lambda p, k: [p[0]], components=1)
         with self.assertRaisesRegex(InvalidError, 'components'):
             gsvk.Scatter(lambda p, k: {(0, 3): p[0]}, components=2)
-        with self.assertRaisesRegex(InvalidError, 'list of values'):
+        with self.assertRaisesRegex(InvalidError, 'not a key'):
             gsvk.Scatter(lambda p, k: {(0, 0): p[0]}, components=1, tap=lambda G, w, k: [G[0]])
+        with self.assertRaisesRegex(InvalidError, 'a list or a dict'):
+            gsvk.Scatter(lambda p, k: p[0], components=1, tap=lambda G, w, k: [G[0] * w[0]])
         with self.assertRaisesRegex(InvalidError, 'no w'):
             gsvk.Scatter(lambda p, k: [p[0]], components=1, tap=lambda G, w, k: [G[0]])
         with self.assertRaisesRegex(InvalidError, '2 values for 1'):
@@ -556,7 +569,7 @@ class Knobs(unittest.TestCase):
         from tests.common import device_under_test, rel_err
         from gsvk import reference as ref
         from gsvk._kernel import kernel_for
-        from gsvk.gather import prog_kernel_for
+        from gsvk._progkernel import prog_kernel_for
         dev = device_under_test()
         worst, worst_s, feats = (0.0, ''), (0.0, ''), set()
 
@@ -668,172 +681,6 @@ class Knobs(unittest.TestCase):
                 sm, got = int(feats.split()[1]), set(feats.split()[2:])
                 want = {'fold', *paths} - ({'queue'} if sm == 0 else set())
                 self.assertEqual(want - got, set(), feats)
-
-
-class Abi(unittest.TestCase):
-    """Host constants vs the committed gather / scatter SPIR-V (no GPU)."""
-
-    FWD = ('gather',)
-    ADJ = ('scatter', 'scatter_af', 'scatter_nosg', 'scatter_af_nosg',
-           'scatter_grp', 'scatter_af_grp')
-
-    @staticmethod
-    def glsl_name(field: str) -> str:
-        from tests.test_abi import SPEC_GLSL
-        return SPEC_GLSL.get(field) or field.upper()
-
-    def test_bindings(self):
-        from gsvk import _abi as A
-        from tests.test_abi import _kinds, reflect
-        kinds = _kinds(A._PROG_BINDINGS)
-        self.assertEqual(len(kinds), A.PROG_QUEUE_BINDING + 1)
-        for spv in self.FWD + self.ADJ:
-            with self.subTest(spv):
-                # The gather declares every binding; the scatter not the
-                # gather's out1 (10) nor its in2 (11): the scatter's in2 is
-                # binding 2.
-                want = (kinds if spv in self.FWD
-                        else {i: t for i, t in kinds.items() if i not in (10, 11)})
-                self.assertEqual(reflect(spv)['bindings'], want)
-
-    def test_spec_ids(self):
-        """Every spec id a module declares is the host's field at that id;
-        the gather declares all but the scatter's (cluster add, full
-        subgroups, runs, the linear tap), the scatter all but the gather's
-        staging (coalesce, combo split, the inputs' count)."""
-        from gsvk import _abi as A
-        from tests.test_abi import reflect
-        self.assertEqual(len(set(A.PROG_SPEC_IDS)), len(A.PROG_SPEC_IDS))
-        want = {i: self.glsl_name(f) for f, i in A.PROG_SPEC}
-        want[3] = '?'                       # WG_SIZE: the WorkgroupSize builtin, unnamed
-        for spv in self.FWD + self.ADJ:
-            with self.subTest(spv):
-                r = reflect(spv)
-                self.assertEqual(r['local_size'], ('spec', 3))
-                spec = r['spec']
-                self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
-                missing = set(want) - set(spec)
-                self.assertEqual(missing, {13, 14, 15, 281} if spv in self.ADJ
-                                 else {6, 21, 28, 212})
-
-    def test_nan_preserve_strip(self):
-        """The gather and scatter modules declare the IEEE-exact mode, and strip_nan_preserve
-        removes exactly its capability and execution-mode instructions."""
-        import struct
-        from gsvk._pipeline import _load_spv, strip_nan_preserve
-
-        def marks(spv):
-            w = struct.unpack(f'<{len(spv) // 4}I', spv)
-            i, found = 5, []
-            while i < len(w):
-                n, op = w[i] >> 16, w[i] & 0xFFFF
-                if (op == 17 and w[i + 1] == 4466) or (op == 16 and w[i + 2] == 4461):
-                    found.append(op)
-                i += n
-            return found
-        for name in ('gather', 'scatter', 'scatter_af_grp',
-                     'scatter_nosg'):
-            spv = _load_spv(name)
-            self.assertEqual(sorted(marks(spv)), [16, 17], name)
-            out = strip_nan_preserve(spv)
-            self.assertEqual(marks(out), [], name)
-            self.assertEqual(len(spv) - len(out), 24, name)        # 2 + 4 words
-
-    def test_spirv_emission(self):
-        """Every arithmetic opcode has its SPIR-V (gsvk/_spirv.py), and the
-        spliced modules validate (spirv-val, when on PATH or next to the
-        interpreter): a gather of every op, a scatter of its vjp through the
-        default tap and through a squaring tap with a scalar."""
-        import os
-        import shutil
-        import subprocess
-        import sys
-        import tempfile
-        from gsvk import _spirv, _trace
-        from gsvk._pipeline import _load_spv
-
-        def every_op(E, p, k):
-            a, b = E[0][0], E[1][0]
-            return [ops.exp(a) + ops.log(b * b + 1.0) + ops.sin(a) * ops.cos(b) + ops.tanh(a)
-                    + ops.log1p(b * b) + ops.expm1(a) + ops.pow(b * b + 0.5, a) + ops.atan2(a, b)
-                    + ops.min(a, b) + ops.max(a, b) + ops.sign(a) * abs(b) + round(a)
-                    + ops.wrap(a, 0.7) + ops.where(a > b, ops.sqrt(a * a + 1.0), 1.0 / (b * b + 1))
-                    + ops.rsqrt(a * a + 2.0) + a / (b * b + 1.0) - p[0] * k.w
-                    + ops.where(a <= b, a, b)]
-        D = gsvk.Derivatives(every_op)
-        g = gsvk.Gather(lambda E, p, k: [*every_op(E, p, k), *[E[j][c] for j, c in D.saved]],
-                        components=1, k=('w',))
-        ns = len(D.saved)
-        s = gsvk.Scatter(lambda sv, p, k: D.vjp([sv[1 + i] for i in range(ns)], [sv[0]], p, k=k),
-                         components=1, k=('w',))
-        sq = gsvk.Scatter(lambda sv, p, k: [sv[0], sv[1]], components=1, k=('w',),
-                          tap=lambda G, w, k: [k.w * (G[0] * w[0] + G[1] * w[1]) ** 2])
-        used = {i[0] for t in (g._tape, s._tape, s._tap_tape, sq._tap_tape) for i in t.instrs}
-        arith = {v for v in _trace._ARITH.values()}
-        self.assertEqual(arith - used, set())                      # every op is exercised
-        mods = {'gather': _spirv.splice(_load_spv('gather'),
-                                        gather=(g._tape.instrs, g._tape.literals))}
-        for name, prog in (('scatter', s), ('square', sq)):
-            mods[name] = _spirv.splice(_load_spv('scatter_af_grp'),
-                                       scatter=(prog._tape.instrs, prog._tape.literals),
-                                       tap=(prog._tap_tape.instrs, prog._tap_tape.literals))
-        val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
-        if not os.path.exists(val):
-            self.skipTest('spirv-val not found')
-        for name, spv in mods.items():
-            with tempfile.NamedTemporaryFile(suffix='.spv') as f:
-                f.write(spv)
-                f.flush()
-                r = subprocess.run([val, '--target-env', 'vulkan1.2',
-                                    '--uniform-buffer-standard-layout', f.name],
-                                   capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, f'{name}: {r.stdout}{r.stderr}')
-
-    def test_pack_prog_tables(self):
-        """The decode below is the shader's prog_opvar / prog_vdeg / prog_nvar /
-        prog_jop / prog_jch, over every dim (MAX_NDIM) and op."""
-        from gsvk import _abi as A
-        rng = np.random.default_rng(0)
-        ndim, n_ops = A.MAX_NDIM, A.PROG_MAX_OPS
-        vdeg = [list(rng.integers(1, 20, rng.integers(1, 5))) for _ in range(ndim)]
-        opvar = [[int(rng.integers(0, len(vdeg[d]))) for d in range(ndim)] for _ in range(n_ops)]
-        jet = [(int(rng.integers(0, 16)), int(rng.integers(0, 16))) for _ in range(A.PROG_MAX_JET)]
-        w = A.pack_prog_tables(opvar, vdeg, jet)
-        self.assertEqual(set(w), {f for f, _ in A.PROG_SPEC if f.startswith(
-            ('prog_nvar_', 'prog_opvar_', 'prog_vdeg_', 'prog_jetw_'))})
-        for j in range(n_ops):
-            for d in range(ndim):
-                e = j * 32 + d
-                self.assertEqual((w[f'prog_opvar_{e // 16}'] >> (2 * (e & 15))) & 3, opvar[j][d])
-        for d in range(ndim):
-            self.assertEqual(((w[f'prog_nvar_{d // 16}'] >> (2 * (d & 15))) & 3) + 1, len(vdeg[d]))
-            for v, g in enumerate(vdeg[d]):
-                e = d * 4 + v
-                self.assertEqual((w[f'prog_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15,
-                                 g if g <= 15 else 0)     # past 15: the program meta's
-        for e, (op, ch) in enumerate(jet):
-            b = (w[f'prog_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
-            self.assertEqual((b & 15, b >> 4), (op, ch))
-        for v in w.values():
-            self.assertTrue(-2 ** 31 <= v < 2 ** 31)
-
-    def test_grouped_builds_have_no_integer_reductions(self):
-        """The grouped scatter classifies with ballots, shuffles and votes
-        only: no integer subgroup reductions, the source of the NVIDIA 595
-        REDUX fault (TUNING §1.11)."""
-        from importlib.resources import files
-        integer_reductions = {349, 351, 353, 354, 356, 357, 359, 360, 361}
-        for spv in ('scatter_grp', 'scatter_af_grp'):
-            data = (files('gsvk') / 'shaders' / 'spirv' / f'{spv}.spv').read_bytes()
-            words = memoryview(data).cast('I')
-            found, i = set(), 5
-            while i < len(words):
-                n, op = words[i] >> 16, words[i] & 0xFFFF
-                if op in integer_reductions:
-                    found.add(op)
-                i += max(n, 1)
-            with self.subTest(spv):
-                self.assertEqual(found, set())
 
 
 class NoPushDescriptor(unittest.TestCase):

@@ -19,6 +19,7 @@ docs/TUNING.md; comments point at its section numbers.
 
 from __future__ import annotations
 
+from ._encode import encode_kernel_for
 from ._kernel import kernel_for
 from .device import Device, Tensor, _devices
 from .errors import InvalidError
@@ -51,7 +52,7 @@ def encode(axes, x_world: Tensor, x_encoded: Tensor) -> None:
     coefficients that x approaching it does."""
     with _lock_of(x_world, 'x_world'):
         dev = validate_encode_inputs(axes, x_world, x_encoded)
-        kernel_for(dev).encode(axes, x_world, x_encoded)
+        encode_kernel_for(kernel_for(dev)).encode(axes, x_world, x_encoded)
 
 
 
@@ -64,7 +65,8 @@ def histogram(axes, x_encoded: Tensor, sample_indices: Tensor, bucket_offsets: T
     """
     with _lock_of(x_encoded, 'x_encoded'):
         dev = validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets)
-        kernel_for(dev).histogram(axes, x_encoded, sample_indices, bucket_offsets)
+        encode_kernel_for(kernel_for(dev)).histogram(axes, x_encoded, sample_indices,
+                                                     bucket_offsets)
 
 
 
@@ -73,7 +75,7 @@ def permute(src: Tensor, dst: Tensor, sample_indices: Tensor, inverse: bool = Fa
     (``dst[si[i]] = src[i]``) whole rows. ``src`` and ``dst`` must not alias."""
     with _lock_of(src, 'permute: src'):
         dev, lanes = validate_permute_inputs(src, dst, sample_indices)
-        kernel_for(dev).permute(src, dst, sample_indices, lanes, inverse)
+        encode_kernel_for(kernel_for(dev)).permute(src, dst, sample_indices, lanes, inverse)
 
 
 
@@ -95,8 +97,8 @@ def wait_idle(dev: Device | None = None) -> None:
             continue
         d.wait_idle()  # outside the device lock
         with d._lock:
-            if not d.closed and d._kernel is not None:
-                d._kernel.collect_timestamps()
+            if not d.closed and d._kernel is not None and d._kernel.prog is not None:
+                d._kernel.prog.collect_timestamps()
 
 
 def release(dev: Device | None = None) -> None:

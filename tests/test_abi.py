@@ -1,22 +1,32 @@
 """Host constants vs the shipped shaders' interface (no GPU needed).
 
 The host fills the meta UBOs by offset, binds by binding number and
-passes spec constants by position. This reflects the committed SPIR-V
-(what actually runs) and fails with a precise message if a shader edit
-moved anything.
+passes spec constants by id. This reflects the committed SPIR-V (what
+actually runs) and fails with a precise message if a shader edit moved
+anything: the walk modules (gsvk.Gather, gsvk.Scatter), the encode and
+order families and gsvk.Map.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
 from importlib.resources import files
 
+import numpy as np
+
+import gsvk
 from gsvk import _abi as A
 from gsvk import _pipeline as P
-from gsvk import knobs
-from gsvk.validate import MAX_NDIM
+from gsvk import _spirv, _trace
+from gsvk import knobs, ops
+from gsvk._abi import MAX_NDIM
 
 SHADERS = files('gsvk') / 'shaders'
 SPIRV = SHADERS / 'spirv'
@@ -28,6 +38,14 @@ _OP_SPEC_CONSTANT_COMPOSITE, _OP_DECORATE, _OP_MEMBER_DECORATE = 51, 71, 72
 _DEC_SPEC_ID, _DEC_ARRAY_STRIDE, _DEC_BUILTIN, _DEC_BINDING, _DEC_SET, _DEC_OFFSET = 1, 6, 11, 33, 34, 35
 _SC_UNIFORM, _SC_STORAGE_BUFFER = 2, 12
 _MODE_LOCAL_SIZE, _BUILTIN_WORKGROUP_SIZE = 17, 25
+# Reads: the operand words that are ids. Instructions that read none
+# (debug, annotations, constants, literal-only declarations) ...
+_NO_READS = {2, 3, 5, 6, 7, 8, 10, 11, 14, 15, 16, 17, 21, 22, 43, 48, 49, 50, 71, 72, 330}
+# ... and those whose operands past the first n are literals (load / store
+# memory operands, composite indices, shuffle components, switch cases,
+# merge controls, vector and matrix sizes).
+_ID_HEAD = {23: 2, 24: 2, 61: 3, 62: 2, 79: 4, 81: 3, 82: 4, 246: 2, 247: 1, 251: 2}
+_OP_EXT_INST = 12
 
 
 def _string(words) -> str:
@@ -36,15 +54,20 @@ def _string(words) -> str:
 
 def reflect(spv_name: str) -> dict:
     """Bindings, meta-block layout (and the fields of a record array in it),
-    spec ids and local size of one .spv."""
+    spec ids (and those some instruction reads) and local size of one .spv."""
     data = (SPIRV / f'{spv_name}.spv').read_bytes()
     w = struct.unpack(f'<{len(data) // 4}I', data)
     names, member_names, consts, arrays, structs, ptrs, vars_ = {}, {}, {}, {}, {}, {}, {}
     elems = {}
     deco, member_off, stride, composites, local_size = {}, {}, {}, {}, None
+    read = set()
     i = 5
     while i < len(w):
         n, op, a = w[i] >> 16, w[i] & 0xFFFF, w[i + 1:i + (w[i] >> 16)]
+        if op == _OP_EXT_INST:
+            read.update(a[:3] + a[4:])
+        elif op not in _NO_READS:
+            read.update(a[:_ID_HEAD.get(op, len(a))])
         if op == _OP_NAME:
             names[a[0]] = _string(a[1:])
         elif op == _OP_MEMBER_NAME:
@@ -95,11 +118,12 @@ def reflect(spv_name: str) -> dict:
             metas[d[_DEC_BINDING]] = fields
 
     spec = {deco[t][_DEC_SPEC_ID]: names.get(t, '?') for t in deco if _DEC_SPEC_ID in deco[t]}
+    reads = {deco[t][_DEC_SPEC_ID] for t in deco if _DEC_SPEC_ID in deco[t] and t in read}
     for cid, parts in composites.items():  # local_size_x_id: WorkgroupSize builtin
         if deco.get(cid, {}).get(_DEC_BUILTIN) == _BUILTIN_WORKGROUP_SIZE:
             local_size = ('spec', deco[parts[0]][_DEC_SPEC_ID])
     return dict(bindings=bindings, meta=meta, metas=metas, records=records, spec=spec,
-                local_size=local_size)
+                reads=reads, local_size=local_size)
 
 
 def _kinds(types) -> dict:
@@ -113,6 +137,8 @@ WALK_SPVS = GATHER_SPVS + SCATTER_SPVS
 ENCODE_SPVS = ('encode', 'count', 'scan',
                'scan_reduce', 'scan_add', 'indices',
                'permute', 'unpermute')
+ORDER_SPVS = ('order_changes', 'order_mark', 'order_dilate', 'order_hist')
+ORDER_SPEC = {'order_dilate': {0: 'AXIS'}, 'order_hist': {0: 'SPACE', 1: 'SLOT'}}
 # GLSL name of each host spec field (gsvk._abi.PROG_SPEC gives the ids).
 SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K',
              'wg_size': 'WG_SIZE', 'smem_floats': 'SMEM_FLOATS',
@@ -142,7 +168,7 @@ def capabilities(spv: bytes) -> set:
 ENCODE_SPEC = {'encode': 1, 'count': 3, 'indices': 2}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
 LOCAL_SIZE_SPVS = ('encode', 'count', 'indices',
-                   'permute', 'unpermute')
+                   'permute', 'unpermute') + ORDER_SPVS
 SCAN_GLSL = ('scan', 'scan_reduce', 'scan_add')
 
 
@@ -206,7 +232,7 @@ class ShaderAbi(unittest.TestCase):
                     self.assertEqual(fields[3][0], 'stride')
 
     def test_bindings(self):
-        """The encode family (the gather and scatter: tests/test_gather.py Abi)."""
+        """The encode family (the gather and scatter: ProgAbi)."""
         want = _kinds(A._ENCODE_BINDINGS)
         for spv in ENCODE_SPVS:
             with self.subTest(spv=spv):
@@ -216,7 +242,7 @@ class ShaderAbi(unittest.TestCase):
     def test_spec_constants(self):
         """The encode family declares the ids the host fills; retired ids stay
         unused, by the host and by every walk module (the gather and scatter's
-        own: tests/test_gather.py Abi)."""
+        own: ProgAbi)."""
         self.assertEqual(set(A.PROG_SPEC_IDS) & A.RETIRED_SPEC_IDS, set())
         for spv in WALK_SPVS:
             with self.subTest(spv=spv):
@@ -224,6 +250,37 @@ class ShaderAbi(unittest.TestCase):
         for spv in ENCODE_SPVS:
             with self.subTest(spv=spv):
                 self.assertEqual(sorted(reflect(spv)['spec']), list(range(ENCODE_SPEC.get(spv, 0))))
+
+    def test_spec_ids_read(self):
+        """Every id the encode, order and map modules declare is read; the
+        walk modules may declare ids they ignore (prog_common.glsl declares
+        the gather's and the scatter's), but every id the host fills is read
+        by some build."""
+        for spv in ENCODE_SPVS + ORDER_SPVS + ('map',):
+            r = reflect(spv)
+            with self.subTest(spv=spv):
+                self.assertEqual(set(r['spec']) - r['reads'], set())
+        read = set().union(*(reflect(spv)['reads'] for spv in WALK_SPVS))
+        self.assertEqual(set(A.PROG_SPEC_IDS) - read, set())
+
+    def test_order_abi(self):
+        """The order family (gsvk/_orderkernel.py): the encode family's
+        bindings, the meta UBO (binding 4) as gsvk/_abi.py _OM_BOUNDS / _OM,
+        and each module's spec ids."""
+        header = ('n_samples', 'ndim', 'start', 'n_levels', 'key_total', 'cells', 'pad0', 'pad1')
+        want = [(f, 4 * i, 1) for i, f in enumerate(header)]
+        want.append(('bounds', 4 * A._OM_BOUNDS.start, A.ORDER_MAX_LEVELS))
+        want += [(f, 4 * s.start, s.stop - s.start) for f, s in A._OM.items()]
+        kinds = _kinds(A._ENCODE_BINDINGS)
+        for spv in ORDER_SPVS:
+            r = reflect(spv)
+            binding, fields = r['meta']
+            with self.subTest(spv=spv):
+                self.assertEqual({b: kinds.get(b) for b in r['bindings']}, r['bindings'])
+                self.assertEqual(binding, A._ENCODE_BINDINGS.index(A._UBO))
+                self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
+                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.ORDER_META_INTS)
+                self.assertEqual(r['spec'], ORDER_SPEC.get(spv, {}))
 
     def test_map_abi(self):
         """map: bindings, the meta UBO, MAP_RED's id and the workgroup
@@ -272,6 +329,161 @@ class ShaderAbi(unittest.TestCase):
             with self.subTest(glsl=name):
                 self.assertEqual(int(re.search(r'#define\s+SCAN_TILE\s+(\d+)', text)[1]),
                                  A.SCAN_TILE)
+
+
+class ProgAbi(unittest.TestCase):
+    """The gather and scatter builds (the walk modules with the programs
+    spliced in: gsvk/_spirv.py)."""
+
+    def test_bindings(self):
+        kinds = _kinds(A._PROG_BINDINGS)
+        self.assertEqual(len(kinds), A.PROG_QUEUE_BINDING + 1)
+        for spv in WALK_SPVS:
+            with self.subTest(spv):
+                # The gather declares every binding; the scatter not the
+                # gather's out1 (10) nor its in2 (11): the scatter's in2 is
+                # binding 2.
+                want = (kinds if spv in GATHER_SPVS
+                        else {i: t for i, t in kinds.items() if i not in (10, 11)})
+                self.assertEqual(reflect(spv)['bindings'], want)
+
+    def test_spec_ids(self):
+        """Every spec id a module declares is the host's field at that id;
+        the gather declares all but the scatter's (cluster add, full
+        subgroups, runs, the linear tap), the scatter all but the gather's
+        staging (coalesce, combo split, the inputs' count)."""
+        self.assertEqual(len(set(A.PROG_SPEC_IDS)), len(A.PROG_SPEC_IDS))
+        want = {i: SPEC_GLSL.get(f) or f.upper() for f, i in A.PROG_SPEC}
+        want[3] = '?'                       # WG_SIZE: the WorkgroupSize builtin, unnamed
+        for spv in WALK_SPVS:
+            with self.subTest(spv):
+                r = reflect(spv)
+                self.assertEqual(r['local_size'], ('spec', 3))
+                spec = r['spec']
+                self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
+                missing = set(want) - set(spec)
+                self.assertEqual(missing, {13, 14, 15, 281} if spv in SCATTER_SPVS
+                                 else {6, 21, 28, 212})
+
+    def test_prog_meta_layout(self):
+        """The program meta UBO (binding 8) as gsvk/_abi.py PROG_META_*: its
+        arrays sized by the GLSL's PROG_MAX_VAR and PROG_MAX_K."""
+        nv = MAX_NDIM * A.PROG_MAX_VAR
+        want = [('var_off', 0, nv), ('var_degp1', 4 * A.PROG_META_DEGP1, nv),
+                ('total_coef_floats', 4 * A.PROG_META_TOTAL, 1),
+                ('kmap', 4 * A.PROG_META_KMAP, A.PROG_MAX_K)]
+        self.assertEqual(A._PROG_BINDINGS[8], A._UBO)
+        for spv in WALK_SPVS:
+            fields = reflect(spv)['metas'][8]
+            with self.subTest(spv):
+                self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
+                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.PROG_META_INTS)
+
+    def test_nan_preserve_strip(self):
+        """The gather and scatter modules declare the IEEE-exact mode, and strip_nan_preserve
+        removes exactly its capability and execution-mode instructions."""
+        def marks(spv):
+            w = struct.unpack(f'<{len(spv) // 4}I', spv)
+            i, found = 5, []
+            while i < len(w):
+                n, op = w[i] >> 16, w[i] & 0xFFFF
+                if (op == 17 and w[i + 1] == 4466) or (op == 16 and w[i + 2] == 4461):
+                    found.append(op)
+                i += n
+            return found
+        for name in ('gather', 'scatter', 'scatter_af_grp',
+                     'scatter_nosg'):
+            spv = P._load_spv(name)
+            self.assertEqual(sorted(marks(spv)), [16, 17], name)
+            out = P.strip_nan_preserve(spv)
+            self.assertEqual(marks(out), [], name)
+            self.assertEqual(len(spv) - len(out), 24, name)        # 2 + 4 words
+
+    def test_spirv_emission(self):
+        """Every arithmetic opcode has its SPIR-V (gsvk/_spirv.py), and the
+        spliced modules validate (spirv-val, when on PATH or next to the
+        interpreter): a gather of every op, a scatter of its vjp through the
+        default tap and through a squaring tap with a scalar."""
+        def every_op(E, p, k):
+            a, b = E[0][0], E[1][0]
+            return [ops.exp(a) + ops.log(b * b + 1.0) + ops.sin(a) * ops.cos(b) + ops.tanh(a)
+                    + ops.log1p(b * b) + ops.expm1(a) + ops.pow(b * b + 0.5, a) + ops.atan2(a, b)
+                    + ops.min(a, b) + ops.max(a, b) + ops.sign(a) * abs(b) + round(a)
+                    + ops.wrap(a, 0.7) + ops.where(a > b, ops.sqrt(a * a + 1.0), 1.0 / (b * b + 1))
+                    + ops.rsqrt(a * a + 2.0) + a / (b * b + 1.0) - p[0] * k.w
+                    + ops.where(a <= b, a, b)]
+        D = gsvk.Derivatives(every_op)
+        g = gsvk.Gather(lambda E, p, k: [*every_op(E, p, k), *[E[j][c] for j, c in D.saved]],
+                        components=1, k=('w',))
+        ns = len(D.saved)
+        s = gsvk.Scatter(lambda sv, p, k: D.vjp([sv[1 + i] for i in range(ns)], [sv[0]], p, k=k),
+                         components=1, k=('w',))
+        sq = gsvk.Scatter(lambda sv, p, k: [sv[0], sv[1]], components=1, k=('w',),
+                          tap=lambda G, w, k: [k.w * (G[0] * w[0] + G[1] * w[1]) ** 2])
+        used = {i[0] for t in (g._tape, s._tape, s._tap_tape, sq._tap_tape) for i in t.instrs}
+        arith = {v for v in _trace._ARITH.values()}
+        self.assertEqual(arith - used, set())                      # every op is exercised
+        mods = {'gather': _spirv.splice(P._load_spv('gather'),
+                                        gather=(g._tape.instrs, g._tape.literals))}
+        for name, prog in (('scatter', s), ('square', sq)):
+            mods[name] = _spirv.splice(P._load_spv('scatter_af_grp'),
+                                       scatter=(prog._tape.instrs, prog._tape.literals),
+                                       tap=(prog._tap_tape.instrs, prog._tap_tape.literals))
+        val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
+        if not os.path.exists(val):
+            self.skipTest('spirv-val not found')
+        for name, spv in mods.items():
+            with tempfile.NamedTemporaryFile(suffix='.spv') as f:
+                f.write(spv)
+                f.flush()
+                r = subprocess.run([val, '--target-env', 'vulkan1.2',
+                                    '--uniform-buffer-standard-layout', f.name],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f'{name}: {r.stdout}{r.stderr}')
+
+    def test_pack_prog_tables(self):
+        """The decode below is the shader's prog_opvar / prog_vdeg / prog_nvar /
+        prog_jop / prog_jch, over every dim (MAX_NDIM) and op."""
+        rng = np.random.default_rng(0)
+        ndim, n_ops = A.MAX_NDIM, A.PROG_MAX_OPS
+        vdeg = [list(rng.integers(1, 20, rng.integers(1, 5))) for _ in range(ndim)]
+        opvar = [[int(rng.integers(0, len(vdeg[d]))) for d in range(ndim)] for _ in range(n_ops)]
+        jet = [(int(rng.integers(0, 16)), int(rng.integers(0, 16))) for _ in range(A.PROG_MAX_JET)]
+        w = A.pack_prog_tables(opvar, vdeg, jet)
+        self.assertEqual(set(w), {f for f, _ in A.PROG_SPEC if f.startswith(
+            ('prog_nvar_', 'prog_opvar_', 'prog_vdeg_', 'prog_jetw_'))})
+        for j in range(n_ops):
+            for d in range(ndim):
+                e = j * 32 + d
+                self.assertEqual((w[f'prog_opvar_{e // 16}'] >> (2 * (e & 15))) & 3, opvar[j][d])
+        for d in range(ndim):
+            self.assertEqual(((w[f'prog_nvar_{d // 16}'] >> (2 * (d & 15))) & 3) + 1, len(vdeg[d]))
+            for v, g in enumerate(vdeg[d]):
+                e = d * 4 + v
+                self.assertEqual((w[f'prog_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15,
+                                 g if g <= 15 else 0)     # past 15: the program meta's
+        for e, (op, ch) in enumerate(jet):
+            b = (w[f'prog_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
+            self.assertEqual((b & 15, b >> 4), (op, ch))
+        for v in w.values():
+            self.assertTrue(-2 ** 31 <= v < 2 ** 31)
+
+    def test_grouped_builds_have_no_integer_reductions(self):
+        """The grouped scatter classifies with ballots, shuffles and votes
+        only: no integer subgroup reductions, the source of the NVIDIA 595
+        REDUX fault (TUNING §1.11)."""
+        integer_reductions = {349, 351, 353, 354, 356, 357, 359, 360, 361}
+        for spv in ('scatter_grp', 'scatter_af_grp'):
+            data = (SPIRV / f'{spv}.spv').read_bytes()
+            words = memoryview(data).cast('I')
+            found, i = set(), 5
+            while i < len(words):
+                n, op = words[i] >> 16, words[i] & 0xFFFF
+                if op in integer_reductions:
+                    found.add(op)
+                i += max(n, 1)
+            with self.subTest(spv):
+                self.assertEqual(found, set())
 
 
 if __name__ == '__main__':

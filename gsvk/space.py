@@ -22,13 +22,18 @@ import numpy as np
 from .basis import Axis, Basis1D
 from .device import Device, Tensor
 from .errors import InvalidError, ShapeError
-from ._reference_builders import _derivative_order, unreached
-from .knot_vector import KnotVector
+from .knot_vector import KnotVector, unreached
 from .validate import MAX_NDIM
 
 __all__ = ['Space', 'Space1D']
 
 _I32 = np.iinfo(np.int32)
+
+
+def _derivative_order(k) -> int:
+    if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or k < 0:
+        raise InvalidError(f'dx: the derivative order must be an integer >= 0, got {k!r}')
+    return int(k)
 
 
 def _int32(v, what: str) -> int:

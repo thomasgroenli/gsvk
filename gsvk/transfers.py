@@ -20,13 +20,13 @@ import weakref
 
 import numpy as np
 
-from ._reference_builders import unreached
 from .basis import Basis1D
 from .device import Device, Tensor
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, ShapeError
 from .kernel import wait_idle
 from .identity import interpolate
+from .knot_vector import unreached
 from .space import Space, Space1D
 from .validate import MAX_NDIM
 

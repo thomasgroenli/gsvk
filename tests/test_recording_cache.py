@@ -131,7 +131,7 @@ class RecordingCacheHits(unittest.TestCase):
         """encode -> histogram -> permute -> apply -> unpermute, repeated with
         the same tensors, records nothing after the first iteration."""
         dev = self.dev
-        if not K.kernel_for(dev).encode_slots:
+        if K.kernel_for(dev).push_descriptor is None:
             self.skipTest('encode family needs VK_KHR_push_descriptor')
         axes = [gsvk.upload_axis(dev, np.linspace(0, 1, n + 1, dtype=np.float32)) for n in (6, 5)]
         xw = dev.tensor(self.rng.uniform(0, 1, (500, 2)).astype(np.float32))
@@ -159,8 +159,9 @@ class VariantCount(unittest.TestCase):
         rng = np.random.default_rng(3)
         coefs, strides, tables, *_ = random_problem(rng, [6, 5], 4, 10, 1)
         tpb = upload_tpb(dev, coefs, strides, tables)
-        from gsvk import gather, identity
-        variants = identity._ADD._slot(gather.prog_kernel_for(K.kernel_for(dev))).variants
+        from gsvk import identity
+        from gsvk._progkernel import prog_kernel_for
+        variants = identity._ADD._slot(prog_kernel_for(K.kernel_for(dev))).variants
         before = None
         for n_samples in (100, 257, 1001):
             for nch in (1, 2, 3, 4):   # one MAX_CACHED_CH tier

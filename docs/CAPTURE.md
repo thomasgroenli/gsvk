@@ -89,9 +89,9 @@ Captures do not nest, and a replay inside a block raises.
 | Piece | Where |
 |---|---|
 | The thread's capture: `dev._tls.capture`, set by the block | `gsvk/capture.py` |
-| Ops ask for a recording slot (`Kernel._claim`). Inside a capture they get a stand-in with the ring's descriptor layout: its meta lives in the capture's arena (host-visible, never rewritten), and its `begin` records a barrier into the capture instead of starting a command buffer. | `_kernel.py`, `capture.py`, `gather.py` |
+| Ops ask for a recording slot (`Kernel._claim`, through `Kernel.run`). Inside a capture they get a stand-in with the ring's descriptor layout: its meta lives in the capture's arena (host-visible, never rewritten), and its `begin` records a barrier into the capture instead of starting a command buffer. | `_kernel.py`, `capture.py` |
 | Writes go through `device._bump`, which logs them in the capture. | `device.py` |
-| A client's hooks: `before_replay`, `after_replay`; a scatter's merge check through `Capture.check`. | `capture.py`, `gather.py` |
+| A client's hooks: `before_replay`, `after_replay`; a scatter's merge check through `Capture._check`. | `capture.py`, `_launch.py` |
 | Resources the commands bind are kept alive. Concat entries are pinned against LRU eviction. Kernel scratch outgrown while pinned is parked, not retired. Command buffers go back to the kernel when the capture is dropped. | `_kernel.py`, `_ring.py`, `capture.py` |
 | A concat refill made necessary by the block's own writes is recorded in place, so it follows that write on every replay. | `_kernel.py` `_concat_for` |
 | Push descriptors are required: their contents are copied when recorded, so stand-in slots can be thrown away. | `capture.py` |
@@ -130,6 +130,6 @@ calls, each validated in Python, issuing costs about 25 µs a call against
 | `gsvk/capture.py` | `Capture`, the stand-in slot, the meta arena, the replay hooks |
 | `gsvk/device.py` | `Device.capture`, `_bump`, captured fill / copy, refused transfers |
 | `gsvk/_kernel.py` | capture-aware `_claim`, concat pinning and in-place refill, scratch pins |
-| `gsvk/gather.py` | a nonlinear tap's replay check |
+| `gsvk/_launch.py` | a nonlinear tap's replay check |
 | `tests/test_capture.py` | replay against re-issue, hooks, concats, pins, merge check, refusals, threads, lock order |
 | `bench/bench_capture.py` | the §4 table |

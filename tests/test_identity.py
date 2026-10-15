@@ -16,7 +16,7 @@ import volkano as vk
 import gsvk
 import gsvk._kernel
 import gsvk._progkernel
-import gsvk.gather
+import gsvk._launch
 from tests.common import (device_under_test, expected, knob_env, last_prep, last_variant,
                           overwritten, random_problem, rel_err, tent_coefficients, upload_tpb)
 
@@ -547,8 +547,8 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        record = mock.patch.object(gsvk.gather, '_vkCmdDispatch',
-                                   side_effect=gsvk.gather._vkCmdDispatch)
+        record = mock.patch.object(gsvk._launch, '_vkCmdDispatch',
+                                   side_effect=gsvk._launch._vkCmdDispatch)
         with record as rec:
             for _ in range(3 * 4 + 1):  # replays as often as the ring could cycle
                 gsvk.interpolate(tpb, X, P, D, accumulate=True)
@@ -567,7 +567,7 @@ class RecordingCache(unittest.TestCase):
         for _ in range(n):   # the call on A, recorded once and replayed
             gsvk.interpolate(tpb, X, P, A, accumulate=True)
         B = self.dev.zeros(dual.shape)
-        with mock.patch.object(gsvk.gather, '_vkCmdDispatch',
+        with mock.patch.object(gsvk._launch, '_vkCmdDispatch',
                                side_effect=RuntimeError('interrupted')):
             with self.assertRaises(RuntimeError):
                 gsvk.interpolate(tpb, X, P, B, accumulate=True)

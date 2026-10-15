@@ -14,14 +14,13 @@ program's scalars (``k.name``) are not. Python control flow runs at trace
 time, so loops and helper functions unroll; a data-dependent branch on a
 traced value raises.
 
-The kernels' programs (gsvk/gather.py, gsvk/map.py) name their leaves:
-``E`` (a gather's jet entry), ``ldp`` / ``lda`` / ``lds`` (input 0 / 1 / 2,
-a column of the sample's row; Map's ``ldp`` is input j), ``ldk`` (scalar
-j), ``lit``; their outputs ``sts`` / ``st1`` (output 0 / 1, a column),
-``stg`` (a scatter's G entry, or the value a Map reduces). Derivatives of
-programs are gsvk/ad.py's, on the same graph. ``evaluate`` is the float64
-reference of a graph; the shaders match it (IEEE NaN: the kernels run
-SignedZeroInfNanPreserve).
+A program's leaves are named for what they are (gsvk/_program.py: ``in``,
+``k``, ``E``, ``w``, ``G``), besides the literals ``lit``; a kernel maps them
+to its tape's opcodes (Tape's ``leaf``). The outputs are ``sts`` / ``st1``
+(output 0 / 1, a column) and ``stg`` (a scatter's G entry, or the value a
+Map reduces). Derivatives of programs are gsvk/ad.py's, on the same graph.
+``evaluate`` is the float64 reference of a graph; the shaders match it
+(IEEE NaN: the kernels run SignedZeroInfNanPreserve).
 """
 
 from __future__ import annotations
@@ -40,8 +39,6 @@ OP_DIV, OP_RCP, OP_SQRT, OP_RSQRT, OP_EXP, OP_LOG, OP_SIN, OP_COS, OP_TANH, OP_L
     OP_SEL, OP_MOV, OP_MULZ = range(15, 38)
 MAX_TAPE, MAX_LIT, MAX_REG = 512, 32, 256
 MAX_G = 128             # a scatter program's G values (registers per sample)
-_LEAVES = {'lde': OP_LDE, 'lds': OP_LDS, 'ldp': OP_LDP, 'ldk': OP_LDK, 'lit': OP_LIT,
-           'lda': OP_LDA}
 _BINARY = {'add': OP_ADD, 'sub': OP_SUB, 'mul': OP_MUL, 'div': OP_DIV, 'pow': OP_POW,
            'atan2': OP_ATAN2, 'min': OP_MIN, 'max': OP_MAX, 'wrap': OP_WRAP, 'gt': OP_GT,
            'ge': OP_GE, 'mulz': OP_MULZ}
@@ -351,13 +348,12 @@ class Cond:
 class Tape:
     """A graph compiled to shader instructions: live nodes in creation order
     (operands first), linear-scan registers, literals deduplicated, then the
-    outputs, ('sts' | 'st1' | 'stg', index, node). ``leafmap`` gives the
-    instruction (opcode, operand) of leaves other than the tracer's own (a
-    program's E[j][c], say); any other leaf is refused."""
+    outputs, ('sts' | 'st1' | 'stg', index, node). ``leaf(node)`` gives the
+    instruction (opcode, operand) that loads a leaf of the kernel's program,
+    or None for a leaf no input of the kernel provides (refused)."""
 
-    def __init__(self, g: Graph, outs, name: str, leafmap: dict | None = None):
+    def __init__(self, g: Graph, outs, name: str, leaf):
         self.g, self.outs, self.name = g, outs, name
-        leafmap = leafmap or {}
         nodes = g.nodes
         order = sorted(self._reach())
         last = {}
@@ -390,15 +386,13 @@ class Tape:
                 bits = struct.unpack('<i', struct.pack('<f', n[1]))[0]
                 a = lits.setdefault(bits, len(lits))
                 instrs.append((OP_LIT, r, a, 0))
-            elif n in leafmap:
-                op_, a_ = leafmap[n]
-                instrs.append((op_, r, a_, 0))
-            elif n[0] in _LEAVES:
-                instrs.append((_LEAVES[n[0]], r, n[1], 0))
             elif n[0] not in _ARITH:
-                raise InvalidError(f'{g.what}: the {name} tape reads {n}, which no input '
-                                   'provides' + (' (a gather\'s entry that Derivatives did not '
-                                                 'save)' if n[0] == 'unsaved' else ''))
+                code = leaf(n)
+                if code is None:
+                    raise InvalidError(f'{g.what}: the {name} tape reads {n}, which no input '
+                                       'provides' + (' (a gather\'s entry that Derivatives did '
+                                                     'not save)' if n[0] == 'unsaved' else ''))
+                instrs.append((code[0], r, code[1], 0))
             elif n[0] == 'sel':
                 if r != ops[0]:
                     instrs.append((OP_MOV, r, ops[0], 0))
@@ -422,36 +416,6 @@ class Tape:
         self.instrs = instrs
         self.literals = [b for b, _ in sorted(lits.items(), key=lambda kv: kv[1])]
         self.n_reg = max(n_reg, 1)
-
-    def run(self, n: int, out_width: int | None = None, **inputs):
-        """Evaluate the graph in float64 over n samples. inputs: lde / lds / lda
-        / ldp as (n, w) arrays, ldk as a sequence of floats."""
-        nodes, val = self.g.nodes, {}
-        live = sorted({i for i in range(len(nodes))} & self._reach())
-        for i in live:
-            t = nodes[i]
-            if t[0] == 'lit':
-                val[i] = np.full(n, t[1])
-            elif t[0] == 'ldk':
-                val[i] = np.full(n, float(inputs['ldk'][t[1]]))
-            elif t[0] in _LEAVES:
-                val[i] = np.asarray(inputs[t[0]], np.float64)[:, t[1]]
-            else:
-                with np.errstate(all='ignore'):
-                    val[i] = np.broadcast_to(_EVAL[t[0]](*(val[a] for a in t[1:])), (n,))
-        out = {}
-        for kind, idx, i in self.outs:
-            out.setdefault(kind, {})[idx] = val[i]
-        res = {}
-        for kind, cols in out.items():
-            w = out_width if out_width is not None else max(cols) + 1
-            a = np.zeros((n, w))
-            for idx, v in cols.items():
-                a[:, idx] = v
-            res[kind] = a
-        if out_width is not None:
-            res.setdefault('stg', np.zeros((n, out_width)))
-        return res
 
     def _reach(self):
         nodes, live, stack = self.g.nodes, set(), [o[2] for o in self.outs]

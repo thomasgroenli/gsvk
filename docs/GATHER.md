@@ -265,11 +265,13 @@ were the fit kernels).
 
 | File | What |
 |---|---|
-| `gsvk/gather.py` | `Gather`, `Scatter`: tracing, validation, plans, recordings |
+| `gsvk/gather.py` | `Gather`, `Scatter`: their programs, traced |
+| `gsvk/_program.py` | tracing a program (shared with `Map`, `Derivatives`): its leaves by name |
+| `gsvk/_launch.py` | a call: validation, call caches, launch planning, recording |
 | `gsvk/ad.py` | `vjp`, `jvp`, `Derivatives`; each op's rules |
 | `gsvk/_trace.py` | the graph, tapes, `evaluate` (float64) |
 | `gsvk/_spirv.py` | programs written into the modules as straight-line SPIR-V |
-| `gsvk/_progkernel.py` | per-device pipelines and the recording ring |
+| `gsvk/_progkernel.py` | per-device modules, limits, the recording ring, timestamps, order statistics |
 | `gsvk/ops.py` | the program language's functions |
 | `gsvk/shaders/prog_common.glsl` | spec constants, tables, the per-tpb stack |
 | `gsvk/shaders/prog_samples.glsl` | a chunk's samples: positions, offsets, the order-1 tails |

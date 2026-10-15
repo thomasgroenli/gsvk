@@ -48,8 +48,10 @@ import math
 
 import numpy as np
 
+from .builders import _order, poly_matrix
 from .errors import InvalidError
-from .knot_vector import KnotVector
+from .knot_vector import KnotVector, unreached
+from .space import _derivative_order
 
 __all__ = ['bspline', 'dx', 'fd', 'integral', 'integral_transform', 'ispline', 'poly_matrix',
            'unreached']
@@ -112,19 +114,6 @@ class _Poly(dict):
 
 def _kv(kv) -> KnotVector:
     return kv if isinstance(kv, KnotVector) else KnotVector(kv)
-
-
-def unreached(kv: KnotVector) -> np.ndarray:
-    """Per interval: no x is ever encoded into it (its knots are equal,
-    finite or the same infinity)."""
-    b = np.asarray(kv.base)
-    return b[:-1] == b[1:]
-
-
-def _order(order, lo: int) -> int:
-    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < lo:
-        raise InvalidError(f'order must be an integer >= {lo}, got {order!r}')
-    return int(order)
 
 
 def bspline(kv, order) -> np.ndarray:
@@ -229,19 +218,6 @@ def fd(t, dx: int) -> np.ndarray:
     return w
 
 
-def poly_matrix(continuity: int) -> np.ndarray:
-    """Hermite evaluation matrix for degree ``2*continuity - 1``: row
-    ``2*dx`` is the dx-th derivative at f = 0, row ``2*dx + 1`` at f = 1;
-    columns are the coefficients, low to high."""
-    m = 2 * continuity
-    a = np.zeros((m, m))
-    for dx in range(continuity):
-        a[2 * dx, dx] = math.factorial(dx)
-        for i in range(dx, m):
-            a[2 * dx + 1, i] = math.perm(i, dx)
-    return a
-
-
 def ispline(kv, order, bias: float = 0.0, continuity=None) -> np.ndarray:
     """genspline's ``compute_ispline``: FD-matching pieces, ``(n, order,
     2*continuity)``. On each interval the pieces' values and derivatives up
@@ -295,12 +271,6 @@ def ispline(kv, order, bias: float = 0.0, continuity=None) -> np.ndarray:
         else:
             pieces[i, 1:, 0] = fd(stencil(i + 1), 0)    # [−∞, rhs)
     return pieces
-
-
-def _derivative_order(k) -> int:
-    if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or k < 0:
-        raise InvalidError(f'dx: the derivative order must be an integer >= 0, got {k!r}')
-    return int(k)
 
 
 def _local(pieces, I):

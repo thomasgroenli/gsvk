@@ -23,7 +23,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run from a checkout
 
 import gsvk  # noqa: E402
-from gsvk import gather  # noqa: E402
+from gsvk import _launch  # noqa: E402
 from gsvk import _kernel as K  # noqa: E402
 from gsvk import _ring  # noqa: E402
 
@@ -64,13 +64,13 @@ def main():
     rng = np.random.default_rng(0)
     n, nch, order = args.n_samples, args.channels, args.order
     records = [0]
-    dispatch = gather._vkCmdDispatch      # recorded once per recording
+    dispatch = _launch._vkCmdDispatch     # recorded once per recording
 
     def counting(*a):
         records[0] += 1
         return dispatch(*a)
 
-    _ring.RingSlot.submit, gather._vkCmdDispatch = _stub_submit, counting
+    _ring.RingSlot.submit, _launch._vkCmdDispatch = _stub_submit, counting
     print(f'{dev}  host only (submit stubbed)  n_samples={n} channels={nch} order={order}')
     print('  µs per call, min / median of repeats; rec = recordings per call')
     for ndim in args.ndim:
@@ -92,7 +92,7 @@ def main():
             rate = records[0] / (i[0] or 1)
             print(f'  {ndim}D forward period {period}: {lo:7.1f} / {med:7.1f}   rec {rate:4.2f}')
 
-        if K.kernel_for(dev).encode_slots:
+        if K.kernel_for(dev).push_descriptor is not None:
             axes = [gsvk.upload_axis(dev, np.linspace(0, 1, 9, dtype=np.float32))
                     for _ in range(ndim)]
             xw = dev.tensor(rng.uniform(0, 1, (n, ndim)).astype(np.float32))

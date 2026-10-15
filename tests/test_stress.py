@@ -404,7 +404,7 @@ class Problem:
 class StressDifferential(unittest.TestCase):
     def test_seeds(self):
         dev = device_under_test()
-        if not gsvk.kernel.kernel_for(dev).encode_slots:
+        if gsvk.kernel.kernel_for(dev).push_descriptor is None:
             self.skipTest('encode family needs VK_KHR_push_descriptor')
         n_ops = int(os.environ.get('GSVK_STRESS_OPS', '300'))
         for seed in range(int(os.environ.get('GSVK_STRESS_SEEDS', '2'))):

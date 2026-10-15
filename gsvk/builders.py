@@ -16,12 +16,30 @@ import math
 
 import numpy as np
 
-from ._reference_builders import _order, poly_matrix, unreached
 from .errors import InvalidError
-from .knot_vector import KnotVector
+from .knot_vector import KnotVector, unreached
 from .space import Space1D
 
 __all__ = ['bspline', 'ispline']
+
+
+def _order(order, lo: int) -> int:
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < lo:
+        raise InvalidError(f'order must be an integer >= {lo}, got {order!r}')
+    return int(order)
+
+
+def poly_matrix(continuity: int) -> np.ndarray:
+    """Hermite evaluation matrix for degree ``2*continuity - 1``: row
+    ``2*dx`` is the dx-th derivative at f = 0, row ``2*dx + 1`` at f = 1;
+    columns are the coefficients, low to high."""
+    m = 2 * continuity
+    a = np.zeros((m, m))
+    for dx in range(continuity):
+        a[2 * dx, dx] = math.factorial(dx)
+        for i in range(dx, m):
+            a[2 * dx + 1, i] = math.perm(i, dx)
+    return a
 
 
 def _kv(kv) -> KnotVector:

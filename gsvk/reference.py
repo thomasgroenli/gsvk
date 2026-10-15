@@ -4,6 +4,7 @@
     gsvk.spread(tpb, x, primal, dual)            reference.spread(tpb, x, primal, dual)
     g(tpbs, x, primal, outs, ins=..., k=S, at=)  reference.gather(g, tpbs, x, primal, outs, ...)
     s(tpbs, x, out, ins=..., k=S, at=)           reference.scatter(s, tpbs, x, out, ...)
+    m(outs, ins, k=S, at=)                       reference.map(m, outs, ins, k=S, at=)
     gsvk.order_stats(tpb, x, shape, windows)     reference.order_stats(tpb, x, shape, windows)
 
 Each takes what the call takes, gsvk.Tensor or numpy arrays alike: a tpb
@@ -32,7 +33,7 @@ from .encoded import ENCODED
 from .errors import InvalidError
 
 __all__ = ['bspline', 'bucket_keys', 'dx', 'fd', 'gather', 'integral', 'integral_transform',
-           'interpolate', 'ispline', 'order_stats', 'scatter', 'spread']
+           'interpolate', 'ispline', 'map', 'order_stats', 'scatter', 'spread']
 
 
 def _host(a, dtype=np.float64) -> np.ndarray:
@@ -108,8 +109,7 @@ def _scalars(prog, k, at) -> list:
 def _program_leaf(ins, kvals, rows, b: int = 0, B: int = 1, shared=()):
     """A Gather / Scatter program's input and scalar leaves at ``rows`` for
     group b of B: a per-group input's columns b w .. (b + 1) w, a shared
-    input's own."""
-    from .gather import _IN_LEAF
+    input's own (gsvk/_program.py names the leaves)."""
     vals = []
     for i, t in enumerate(ins):
         a = t
@@ -119,9 +119,9 @@ def _program_leaf(ins, kvals, rows, b: int = 0, B: int = 1, shared=()):
         vals.append(a)
 
     def leaf(t):
-        if t[0] in _IN_LEAF:
-            return vals[_IN_LEAF.index(t[0])][rows, t[1]]
-        if t[0] == 'ldk':
+        if t[0] == 'in':
+            return vals[t[1]][rows, t[2]]
+        if t[0] == 'k':
             return kvals[t[1]]
         raise KeyError(t)
     return leaf
@@ -195,11 +195,11 @@ def scatter(prog, tpbs, x, out, ins=(), k=None, at=None, accumulate: bool = True
 
         def tap(sel, weights):
             def leaf(t):
-                if t[0] == 'lde':
+                if t[0] == 'G':
                     return G[sel, t[1]]
                 if t[0] == 'w':
                     return weights[t[1]]
-                if t[0] == 'ldk':
+                if t[0] == 'k':
                     return kvals[t[1]]
                 raise KeyError(t)
             return evaluate(tt.g, [o[2] for o in tt.outs], leaf, len(sel))
@@ -212,6 +212,58 @@ def scatter(prog, tpbs, x, out, ins=(), k=None, at=None, accumulate: bool = True
             for (_, c, _), v in zip(tt.outs, tap(u // ncoef, summed)):
                 np.add.at(acc[:, b * K + c], u % ncoef, v)
     return acc.reshape(shape)
+
+
+def map(prog, outs, ins, k=None, at=None) -> tuple:
+    """Float64 oracle of the :class:`gsvk.Map` call ``prog(outs, ins, k,
+    at)``: ``(outputs, k)``, the outputs shaped as ``outs`` and the scalars
+    after the call, ``k`` with the reduced value at its slot (the sum in
+    float64; with ``sum=('hi', 'lo')`` hi its float32 rounding and lo the
+    rest; max and min propagate NaN, and are -inf / +inf over no elements),
+    or None when the program reduces nothing."""
+    from ._trace import evaluate
+    xs = [_host(t).reshape(-1) for t in ins]
+    shapes = [_host(t).shape for t in outs]
+    n = len(xs[0]) if xs else int(np.prod(shapes[0])) if shapes else 0
+    kvals = _scalars(prog, k, at)
+    tp = prog._tape
+
+    def leaf(t):
+        if t[0] == 'in':
+            return xs[t[1]]
+        if t[0] == 'k':
+            return kvals[t[1]]
+        raise KeyError(t)
+    vals = evaluate(tp.g, [o[2] for o in tp.outs], leaf, n)
+    res, red = [None] * prog.n_out, None
+    for (kind, m, _), v in zip(tp.outs, vals):
+        if kind == 'sts':
+            res[m] = np.array(v).reshape(shapes[m])
+        else:
+            red = np.asarray(v)
+    if prog.reduce is None:
+        return res, None
+    kind = prog.reduce[0]
+    with np.errstate(invalid='ignore'):
+        if kind == 'sum':
+            value = float(red.sum()) if n else 0.0
+        elif kind == 'max':
+            value = float(np.max(red)) if n else -np.inf
+        else:
+            value = float(np.min(red)) if n else np.inf
+    targets = prog._targets
+    if len(targets) == 2:
+        hi = float(np.float32(value))
+        parts = {targets[0]: hi, targets[1]: value - hi}
+    else:
+        parts = {targets[0]: value}
+    if isinstance(k, Mapping):
+        return res, {**k, **parts}
+    knew = _host(k).astype(np.float64).copy()
+    flat = knew.reshape(-1)
+    for nm, v in parts.items():
+        flat[at[nm]] = v
+    return res, knew
 
 
 def interpolate(tpb, x, primal, dual=None, accumulate: bool = False) -> np.ndarray:

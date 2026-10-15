@@ -17,12 +17,13 @@ measurements below that name apply were taken on it; the knob functions
 they tuned are the ones the gather and scatter call.
 
 Name mapping for the C identifiers used below: `do_apply` → the gather /
-scatter call (`gsvk/gather.py` `_call`, `_prepare`, `_run`),
-`ensure_device_cache` → `Kernel.__init__`, `tile_k_value` /
+scatter call (`gsvk/_launch.py` `call`, `prepare`, `run`),
+`ensure_device_cache` → `Kernel.__init__` and the kernel families'
+(`ProgKernel`, `EncodeKernel`, `OrderKernel`), `tile_k_value` /
 `wg_size_value` / `smem_floats_for_call` / `cluster_add_default` / … → the
 same names in `gsvk/knobs.py`, `probe_subgroup_caps` →
-`Kernel._subgroup_props` (the scatter's build choice in
-`Kernel.__init__`), `alloc_host_visible_ubo` → `Device.create_host_visible`,
+`_progkernel._subgroup_props` (the scatter's build choice in
+`ProgKernel.__init__`), `alloc_host_visible_ubo` → `Device._create_host_visible`,
 `slot->meta_ubo_mapped` → `RingSlot.meta_view`. `do_profile_pass` (the
 `GSVK_PERF` counter profile) went with apply.
 
@@ -1366,7 +1367,7 @@ Unsorted, a problem's cost therefore depended on the order of the caller's axes.
 | [1,4,4,4] | 193 | 52 |
 
 **What the host does.**
-- The gather and scatter's `_prepare` (`gsvk/gather.py`) runs the dims in descending order of basis order. The sort is stable, so equal orders keep the caller's order, and uniform orders are unchanged.
+- The gather and scatter's `prepare` (`gsvk/_launch.py`) runs the dims in descending order of basis order. The sort is stable, so equal orders keep the caller's order, and uniform orders are unchanged.
 - The per-dim meta arrays and the per-dim spec constants (the variant tables, identity mask, combo split, dim-0 cache size) are filled in that order.
 - The shader reads x through a column map in spec constants 18, 19, 24–27 (`SPEC_X_COL_0` .. `_5`, 5 bits per dim, 6 dims a word), so the index folds at compile time.
 - **Why not a meta array.** A first version read the map from the meta UBO. That put a dependent UBO load in front of every x load, and cost small dispatches (4096 samples, 4 ch) 6–14% in the forward. At 1e6 samples it was within 0.6%.

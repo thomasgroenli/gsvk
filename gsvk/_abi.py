@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import volkano as vk
 
-from .validate import MAX_NDIM
+#: Per-call ndim cap: sizes the per-dim records of the meta UBOs and the
+#: per-dim spec words (TUNING §1.7).
+MAX_NDIM = 32
 
 LOCAL_SIZE_X = 256   # encode-family shaders' local_size_x
 SCAN_TILE = 4096     # MUST equal SCAN_TILE in scan*.comp.glsl

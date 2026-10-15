@@ -6,7 +6,7 @@ Uses VK_KHR_pipeline_executable_properties to report what the driver's
 compiler produced for the variant a call would take: on NVIDIA, Register
 Count, Shared Memory Size (declared shared memory plus register spill) and
 Local Memory Size. The variant comes from the call's own planning
-(gsvk.gather._prepare) on a problem of the given shape; nothing runs on the
+(gsvk/_launch.py prepare) on a problem of the given shape; nothing runs on the
 GPU (CLUSTER_ADD and the residency cap are fixed by knobs, which would
 otherwise measure the samples' order), so it works on busy or shared GPUs
 and turns a knob re-sweep into a deterministic spill check.
@@ -54,7 +54,7 @@ def main():
 
     import numpy as np
     import gsvk
-    from gsvk import gather, identity
+    from gsvk import _launch, identity
     from gsvk._abi import PROG_SPEC_FIELDS
     from gsvk._kernel import kernel_for
     from gsvk._progkernel import prog_kernel_for
@@ -81,7 +81,7 @@ def main():
             prog, kind, widths, grouped = identity._T, 'scatter', [1], 1
         else:
             prog, kind, widths, grouped = identity._PUT, 'gather', [], 0
-        p = gather._prepare(prog, kind, k, pk, [tpb], x, field, widths, grouped, (), 0, False)
+        p = _launch.prepare(prog, kind, k, pk, [tpb], x, field, widths, grouped, (), 0, False)
         v = p.variant
         label = f'{nd}D {"adj" if adjoint else "fwd"} {ch:3d}ch {spc:g}spc'
         short = (f'tk={v["tile_k"]} wg={v["wg_size"]} mcc={v["max_cached_ch"]}/'

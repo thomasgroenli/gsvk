@@ -17,12 +17,16 @@ from tests.common import REPO, device_under_test, run_isolated, transfer_lock_or
 
 def host(m: gsvk.Map, ins, kvals=()):
     """The Map's outputs (n, n_out) and per-element reduced values (n,) in
-    float64, from its tape (gsvk/_trace.py Tape.run)."""
+    float64, from its graph (gsvk/_trace.py evaluate)."""
+    from gsvk._trace import evaluate
     ins = [np.asarray(a, np.float64).reshape(-1) for a in ins]
     n = len(ins[0]) if ins else 0
-    X = np.stack(ins, 1) if ins else np.zeros((n, 0))
-    r = m._tape.run(n=n, ldp=X, ldk=list(kvals))
-    return r.get('sts', np.zeros((n, 0))), r.get('stg', np.zeros((n, 1)))[:, 0]
+    tp = m._tape
+    vals = evaluate(tp.g, [o[2] for o in tp.outs],
+                    lambda t: ins[t[1]] if t[0] == 'in' else float(kvals[t[1]]), n)
+    outs = [v for (kind, _, _), v in zip(tp.outs, vals) if kind == 'sts']
+    red = [v for (kind, _, _), v in zip(tp.outs, vals) if kind == 'stg']
+    return (np.stack(outs, 1) if outs else np.zeros((n, 0))), (red[0] if red else np.zeros(n))
 
 
 def every_op(a, b, k):

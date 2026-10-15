@@ -31,17 +31,17 @@ import gsvk
 from gsvk import knobs
 from gsvk import identity
 from gsvk._abi import PROG_SPEC_FIELDS
-from gsvk.gather import prog_kernel_for
+from gsvk._progkernel import prog_kernel_for
 from tests.common import (device_under_test, expected, knob_env, last_variant, random_problem,
                           rel_err, reset_knobs, run_isolated, upload_tpb)
 
 TOL = 2e-5
 
 
-def scatter_variants(k):
-    """The spec tuples the identity scatter (tests.common.apply's adjoint)
-    has built on kernel ``k``."""
-    return identity._T._slot(prog_kernel_for(k)).variants
+def scatter_variants(pk):
+    """The spec tuples the identity scatter (gsvk.spread) has built on the
+    device's ProgKernel ``pk``."""
+    return identity._T._slot(pk).variants
 
 # (ndim, extent, order, n_channels, layout). 'sort': cell-sorted, so most
 # subgroups hold one cell and the rest two; 'sparse' is sorted at ~7 samples
@@ -130,7 +130,7 @@ class GroupedAdjoint(unittest.TestCase):
     def check(self, env, cases=CASES):
         with knob_env(self.dev, {**FORCE_CA, **env}):
             results = run_cases(self.dev, cases)
-            k = gsvk.kernel.kernel_for(self.dev)
+            k = prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
             for s in scatter_variants(k):   # forced on, unless the module refuses it
                 v = dict(zip(PROG_SPEC_FIELDS, s))
                 self.assertEqual(v['cluster_add'], int(k.cluster_add_ok), v)
@@ -167,7 +167,7 @@ class GroupedAdjoint(unittest.TestCase):
                 with self.subTest(wg=wg, forced=forced), knob_env(self.dev, env), \
                         mock.patch.object(knobs, 'full_subgroups',
                                           (lambda *a: 1) if forced else knobs.full_subgroups):
-                    k = gsvk.kernel.kernel_for(self.dev)
+                    k = prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
                     lanes = k.subgroup_size
                     want = int(forced or (k.group_reduce and k.cluster_add_ok and lanes >= 8
                                           and wg % lanes == 0))
@@ -192,7 +192,7 @@ class GroupedAdjoint(unittest.TestCase):
         for wg in ('96', '64', '128', '48'):
             env = {**FORCE_CA, 'GSVK_WG_SIZE': wg, 'GSVK_TILE_K': '2'}
             with self.subTest(wg=wg), knob_env(self.dev, env):
-                lanes = gsvk.kernel.kernel_for(self.dev).subgroup_size
+                lanes = prog_kernel_for(gsvk.kernel.kernel_for(self.dev)).subgroup_size
                 w = int(wg)
                 if lanes < 4 or lanes > w:
                     continue
@@ -234,7 +234,7 @@ class GroupedAdjoint(unittest.TestCase):
                             tpb = upload_tpb(self.dev, coefs, strides, tables)
                             p = self.dev.zeros(primal.shape)
                             gsvk.spread(tpb, self.dev.tensor(x), p, self.dev.tensor(dual))
-                            k = gsvk.kernel.kernel_for(self.dev)
+                            k = prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
                             if k.group_reduce and case[4] <= 2 * k.subgroup_size:
                                 # K=1 up to a K=2 subgroup's span: GRP_RUNS applies
                                 self.assertEqual(last_variant(self.dev)['tile_k'], 1)
@@ -258,7 +258,7 @@ class GroupedAdjoint(unittest.TestCase):
                         p = self.dev.zeros(primal.shape)
                         gsvk.spread(tpb, self.dev.tensor(x), p, self.dev.tensor(dual))
                         v = last_variant(self.dev)
-                        if tk is None and gsvk.kernel.kernel_for(self.dev).group_reduce:
+                        if tk is None and prog_kernel_for(gsvk.kernel.kernel_for(self.dev)).group_reduce:
                             self.assertEqual(v['tile_k'], 2)
                         want = expected(coefs, strides, tables, x, primal, dual, True)
                         self.assertLess(rel_err(p.numpy(), want), TOL)
@@ -322,7 +322,7 @@ import gsvk
 from tests.common import device_under_test
 from tests.test_subgroups import run_cases
 dev = device_under_test()
-print('S', gsvk.kernel.kernel_for(dev).subgroup_size, flush=True)
+print('S', gsvk._progkernel.prog_kernel_for(gsvk.kernel.kernel_for(dev)).subgroup_size, flush=True)
 
 def run(*tag):   # 'C' before each case: a driver abort shows where it was
     for case, err in run_cases(dev, before=lambda c: print('C', *c, *tag, flush=True)):

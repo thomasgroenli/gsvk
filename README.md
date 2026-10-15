@@ -377,8 +377,11 @@ gsvk/device.py     instance and device registry, Device (queue, timeline, transf
 gsvk/errors.py     the exception types
 gsvk/encoded.py    ENCODED, pack_encoded, unpack_encoded
 gsvk/kernel.py     public encode / histogram / permute / flush / wait_idle / release
-gsvk/_kernel.py    Kernel: recording and concat caches, order statistics, the scatter's build
+gsvk/_kernel.py    Kernel: what every kernel shares (command pool, pipeline cache, recording
+                   claim / commit and Kernel.run, concat cache, captures)
+gsvk/_encode.py    the encode family's device side (pipelines, histogram scratch, rings)
 gsvk/order.py      order_stats / OrderStats: sample-order statistics (docs/ORDER.md)
+gsvk/_orderkernel.py order statistics' device side
 gsvk/_pipeline.py  shader modules (chosen by declared subgroup ops), PipelineSlot,
                    pipeline disk cache and statistics
 gsvk/_ring.py      RingSlot, kernel-wide scratch, prebound commands, barriers
@@ -386,9 +389,12 @@ gsvk/_abi.py       meta layouts, bindings, spec-constant order (checked by tests
 gsvk/_pool.py      caching tensor allocator
 gsvk/sortplan.py   sort_plan / SortPlan
 gsvk/gather.py     Gather / Scatter: programmable gather and scatter through tpbs (docs/GATHER.md)
+gsvk/_launch.py    a Gather / Scatter call: validation, call caches, launch planning, recording
+gsvk/_progkernel.py gather / scatter device side: modules, limits, ring, timestamps, order cache
+gsvk/_args.py      call arguments every program kernel validates alike (tensors, scalars)
 gsvk/ad.py         vjp, jvp, Derivatives: differentiation of programs
+gsvk/_program.py   tracing a program: the proxies its function sees, its leaves by name
 gsvk/_trace.py     programs: the graph, tapes, the float64 evaluator
-gsvk/_progkernel.py gather / scatter pipelines and recordings per device
 gsvk/identity.py   interpolate, spread: the identity programs (one tpb, K = 1)
 gsvk/map.py        Map: traced programs over aligned tensors, with reductions (docs/MAP.md)
 gsvk/_mapkernel.py map pipelines, partials and recordings per device
@@ -397,7 +403,7 @@ gsvk/ops.py        the program language's functions
 gsvk/capture.py    Capture: calls recorded into one command buffer and replayed (docs/CAPTURE.md)
 gsvk/knobs.py      GSVK_* env knobs and the default pickers
 gsvk/validate.py   input validation of the encode family and of tpbs
-gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
+gsvk/basis.py      Axis, Basis1D, the identity tables the kernels bind, bucket_count
 gsvk/reference.py  float64 oracles, one per kernel, on the kernel's own arguments; the builder oracles
 gsvk/_reference_builders.py  scalar builder oracles: bspline, ispline, dx, integral
 gsvk/knot_vector.py KnotVector: knots and boundaries; encode is the oracle of gsvk.encode

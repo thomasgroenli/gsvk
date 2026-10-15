@@ -12,7 +12,7 @@ import gsvk
 from gsvk import ops
 from gsvk._trace import Graph, Sym, evaluate
 from gsvk.errors import InvalidError
-from gsvk.map import _K as MapK
+from gsvk._program import Scalars
 from tests.cases import CASES, ns3, piecewise, transcendental
 
 H = 1e-6
@@ -177,7 +177,7 @@ class AcrossPasses(unittest.TestCase):
                 class Ef:
                     def __getitem__(self, j):
                         return type('R', (), {'__getitem__': lambda _, c: E0[(j, c)]})()
-                k0 = MapK(g0, tuple(consts))
+                k0 = Scalars(g0, tuple(consts), 'program')
                 out0 = fn(Ef(), _Row(g0, 'p'), k0)
                 Ev = rng.uniform(-0.8, 0.8, (n, J_n))
                 if name == 'piecewise':
@@ -185,7 +185,7 @@ class AcrossPasses(unittest.TestCase):
                 P = rng.uniform(-0.5, 0.5, (n, 3))
                 K = rng.uniform(0.5, 1.5, len(consts))
                 base = {('p', c): P[:, c] for c in range(3)}
-                base.update({('ldk', j): np.full(n, K[j]) for j in range(len(consts))})
+                base.update({('k', j): np.full(n, K[j]) for j in range(len(consts))})
 
                 def outs(Evals):
                     v = {**base, **{('E',) + e: Evals[:, i] for i, e in enumerate(D.jet)}}
@@ -195,7 +195,7 @@ class AcrossPasses(unittest.TestCase):
                 # Another program: the saved entries' values and the inputs only.
                 g = Graph('program')
                 saved = leaves(g, 's', len(D.saved))
-                k = MapK(g, tuple(consts))
+                k = Scalars(g, tuple(consts), 'program')
                 p = _Row(g, 'p')
                 seeds = leaves(g, 'y', D.n_outputs)
                 G = D.vjp(saved, seeds, p, k=k)
@@ -226,7 +226,7 @@ class AcrossPasses(unittest.TestCase):
     def test_errors(self):
         D = gsvk.Derivatives(ns3)
         g = Graph('program')
-        k = MapK(g, ('nu',))
+        k = Scalars(g, ('nu',), 'program')
         s = leaves(g, 's', len(D.saved))
         with self.assertRaisesRegex(InvalidError, 'saved values for'):
             D.vjp(s[:-1], [1.0] * 4, _Row(g, 'p'), k=k)

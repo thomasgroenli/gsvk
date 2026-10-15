@@ -20,7 +20,7 @@ import gsvk._abi
 import gsvk._kernel
 import gsvk._pipeline
 import gsvk._progkernel
-import gsvk.gather
+import gsvk._launch
 from gsvk import identity, knobs
 from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           reset_knobs, run_isolated, upload_tpb)
@@ -209,12 +209,12 @@ class Knobs(unittest.TestCase):
         load a module declaring GroupNonUniform* on a device without them."""
         with self.knob_env({'GSVK_FORCE_NO_SUBGROUP': '1'}):
             self.probe()
-            k = gsvk.kernel.kernel_for(self.dev)
+            k = gsvk._progkernel.prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
             self.assertTrue(k.scatter_spv_name.endswith('_nosg'), k.scatter_spv_name)
             for name in (k.scatter_spv_name, 'gather'):
                 self.assertEqual(gsvk._pipeline.required_subgroup_ops(
                     gsvk._pipeline._load_spv(name)), 0)
-            pk = gsvk.gather.prog_kernel_for(k)
+            pk = k
             ca = gsvk._abi.PROG_SPEC_FIELDS.index('cluster_add')
             variants = identity._T._slots[pk].variants
             self.assertTrue(variants)
@@ -223,9 +223,9 @@ class Knobs(unittest.TestCase):
     def test_shared_memory_budget(self):
         """Overrides that need more shared memory than the device has are
         refused before a pipeline is built (MCC=64, WG=256 hung the 3090)."""
-        k = gsvk.kernel.kernel_for(self.dev)
+        pk = gsvk._progkernel.prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
         with self.assertRaises(gsvk.InvalidError):
-            gsvk.gather._check_resources(k, dict(max_cached_ch=64, tile_k=2, wg_size=256,
+            gsvk._launch.check_resources(pk, dict(max_cached_ch=64, tile_k=2, wg_size=256,
                                                  smem_floats=1, max_register_ch=4,
                                                  coalesce_dual=0, combo_split0=1,
                                                  combo_split1=1), 1, 'gather')

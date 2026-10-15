@@ -33,16 +33,12 @@ gather stored for it::
 
 from __future__ import annotations
 
-import inspect
-
-import numpy as np
-
+from . import _program as P
 from ._trace import _ARITH, Graph, Sym
 from .errors import InvalidError
 
 __all__ = ['Derivatives', 'jvp', 'vjp']
 
-_POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 
 
 # ---- each op's rules -------------------------------------------------------------------------
@@ -231,23 +227,13 @@ def _graph_of(values, what: str) -> Graph:
     return g
 
 
-def _node(g: Graph, v, what: str) -> int:
-    if isinstance(v, Sym):
-        if v._g is not g:
-            raise InvalidError(f'{what}: values from different traces mixed')
-        return v._i
-    if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_)):
-        return g.lit(float(v))
-    raise InvalidError(f'{what}: a {type(v).__name__} is not a traced value or a number')
-
-
 def _outputs(g: Graph, out, what: str):
     """(node per output, whether f returned one value)."""
     if isinstance(out, (list, tuple)):
         if not out:
             raise InvalidError(f'{what}: f returned no values')
-        return [_node(g, v, f'{what}: output {m}') for m, v in enumerate(out)], False
-    return [_node(g, out, f'{what}: the output')], True
+        return [P.node(g, v, f'{what}: output {m}') for m, v in enumerate(out)], False
+    return [P.node(g, out, f'{what}: the output')], True
 
 
 def _cone(nodes, outs, xset):
@@ -313,7 +299,7 @@ def _forward(g: Graph, outs, tangents: dict) -> list:
 
 
 def _variables(g: Graph, xs, what: str) -> list:
-    xi = [_node(g, x, f'{what}: variable {i}') for i, x in enumerate(xs)]
+    xi = [P.node(g, x, f'{what}: variable {i}') for i, x in enumerate(xs)]
     if any(not isinstance(x, Sym) for x in xs):
         raise InvalidError(f'{what}: the variables must be traced values')
     if len(set(xi)) != len(xi):
@@ -337,7 +323,7 @@ def vjp(f, *xs):
     def pullback(*seeds):
         if len(seeds) != len(outs):
             raise InvalidError(f'vjp: {len(seeds)} seeds for {len(outs)} outputs')
-        sn = [None if s is None else _node(g, s, f'vjp: seed {m}') for m, s in enumerate(seeds)]
+        sn = [None if s is None else P.node(g, s, f'vjp: seed {m}') for m, s in enumerate(seeds)]
         adj = _reverse(g, outs, sn, set(xi))
         return tuple(Sym(g, adj.get(i, g.lit(0.0))) for i in xi)
     value = Sym(g, outs[0]) if single else [Sym(g, o) for o in outs]
@@ -355,7 +341,7 @@ def jvp(f, xs, tangents):
         raise InvalidError(f'jvp: {len(tangents)} tangents for {len(xs)} variables')
     g = _graph_of(xs, 'jvp')
     xi = _variables(g, xs, 'jvp')
-    tn = {x: _node(g, t, f'jvp: tangent {i}') for i, (x, t) in enumerate(zip(xi, tangents))}
+    tn = {x: P.node(g, t, f'jvp: tangent {i}') for i, (x, t) in enumerate(zip(xi, tangents))}
     out = f(*xs)
     outs, single = _outputs(g, out, 'jvp')
     tans = _forward(g, outs, tn)
@@ -365,55 +351,6 @@ def jvp(f, xs, tangents):
 
 
 # ---- across passes ------------------------------------------------------------------------
-
-class _ScanE:
-    """E while Derivatives traces fn on its own: any (tpb, channel) pair."""
-    __slots__ = ('_g',)
-
-    def __init__(self, g: Graph):
-        self._g = g
-
-    def __getitem__(self, j):
-        _index(j, 'E[j]: the tpb')
-        g = self._g
-
-        class _Row:
-            def __getitem__(self, c):
-                _index(c, f'E[{j}][c]: the channel')
-                return Sym(g, g.node(('E', int(j), int(c))))
-        return _Row()
-
-
-class _ScanIn:
-    __slots__ = ('_g', '_i')
-
-    def __init__(self, g: Graph, i: int):
-        self._g, self._i = g, i
-
-    def __getitem__(self, c):
-        _index(c, f'input {self._i}[c]: the column')
-        return Sym(self._g, self._g.node(('in', self._i, int(c))))
-
-
-class _ScanK:
-    __slots__ = ('_g',)
-
-    def __init__(self, g: Graph):
-        object.__setattr__(self, '_g', g)
-
-    def __getattr__(self, name):
-        if name.startswith('__'):
-            raise AttributeError(name)
-        return Sym(self._g, self._g.node(('k', name)))
-
-    def __setattr__(self, name, value):
-        raise InvalidError('program: scalars are read-only')
-
-
-def _index(v, what: str) -> None:
-    if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) or v < 0:
-        raise InvalidError(f'{what} must be an int >= 0, not {v!r}')
-
 
 class _Proxy:
     """E inside another program's trace: the stored entries' values, and
@@ -458,21 +395,13 @@ class Derivatives:
     """
 
     def __init__(self, fn):
-        if not callable(fn):
-            raise InvalidError(f'Derivatives: fn must be callable, got {type(fn).__name__}')
-        try:
-            params = list(inspect.signature(fn).parameters.values())
-        except (TypeError, ValueError):
-            raise InvalidError('Derivatives: fn has no inspectable signature') from None
-        if len(params) < 2 or any(p.kind not in _POSITIONAL for p in params):
-            raise InvalidError('Derivatives: fn takes E, its inputs, then k, as positional '
-                               'parameters: fn(E, *ins, k)')
-        self.fn, self.n_ins = fn, len(params) - 2
+        self.fn, self.n_ins = fn, P.n_inputs(fn, 'Derivatives', 2, 'fn(E, *ins, k)')
         g = Graph('program')
-        out = fn(_ScanE(g), *(_ScanIn(g, i) for i in range(self.n_ins)), _ScanK(g))
+        out = fn(P.Grid(g, lambda j, c: g.node(('E', j, c)), 'E'),
+                 *P.inputs(g, self.n_ins, 'program'), P.Scalars(g, None, 'program'))
         if isinstance(out, Sym) or not isinstance(out, (list, tuple)) or not out:
             raise InvalidError('Derivatives: fn returns a list of outputs')
-        outs = [_node(g, v, f'Derivatives: output {m}') for m, v in enumerate(out)]
+        outs = [P.node(g, v, f'Derivatives: output {m}') for m, v in enumerate(out)]
         self.n_outputs = len(outs)
         nodes = g.nodes
         E = {i for i in range(len(nodes)) if nodes[i][0] == 'E'}
@@ -522,7 +451,7 @@ class Derivatives:
         out = self.fn(E, *ins, k)
         if not isinstance(out, (list, tuple)) or len(out) != self.n_outputs:
             raise InvalidError(f'Derivatives.{what}: fn returned another number of outputs')
-        outs = [_node(g, v, f'Derivatives.{what}: output {m}') for m, v in enumerate(out)]
+        outs = [P.node(g, v, f'Derivatives.{what}: output {m}') for m, v in enumerate(out)]
         xs = {e: E.node(*e) for e in self.jet}
         if len(set(xs.values())) != len(xs):
             raise InvalidError(f'Derivatives.{what}: two jet entries read one value')
@@ -535,7 +464,7 @@ class Derivatives:
         seeds = list(seeds)
         if len(seeds) != len(outs):
             raise InvalidError(f'Derivatives.vjp: {len(seeds)} seeds for {len(outs)} outputs')
-        sn = [None if s is None else _node(g, s, f'Derivatives.vjp: seed {m}')
+        sn = [None if s is None else P.node(g, s, f'Derivatives.vjp: seed {m}')
               for m, s in enumerate(seeds)]
         adj = _reverse(g, outs, sn, set(xs.values()))
         zero = g.lit(0.0)
@@ -545,7 +474,7 @@ class Derivatives:
         """``[sum_(j, c) d out_m / d E[j][c] tangents[j][c]]`` per output;
         tangents: E-like (``tangents[j][c]``), the tangent gather's own E."""
         g, outs, xs = self._retrace(saved, ins, k, 'jvp')
-        tn = {i: _node(g, tangents[e[0]][e[1]], f'Derivatives.jvp: tangent {e}')
+        tn = {i: P.node(g, tangents[e[0]][e[1]], f'Derivatives.jvp: tangent {e}')
               for e, i in xs.items()}
         return [Sym(g, t) for t in _forward(g, outs, tn)]
 

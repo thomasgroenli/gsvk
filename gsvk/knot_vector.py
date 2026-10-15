@@ -224,3 +224,10 @@ class KnotVector:
 
     def __repr__(self):
         return f'KnotVector(n_knots={self.n_knots}, interval={self.interval})'
+
+
+def unreached(kv: KnotVector) -> np.ndarray:
+    """Per interval: no x is ever encoded into it (its knots are equal,
+    finite or the same infinity)."""
+    b = np.asarray(kv.base)
+    return b[:-1] == b[1:]

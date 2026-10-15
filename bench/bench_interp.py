@@ -208,7 +208,7 @@ def timed(dev, fn, args, warm_s: float) -> list[float]:
 
 def gpu_times(dev, fn, calls: int) -> list[float]:
     """GPU µs per call from the recording's timestamps."""
-    k = kernel_for(dev)
+    k = prog_kernel_for(kernel_for(dev))
     if not k.ts_supported:
         return []
     k.timestamps = True
