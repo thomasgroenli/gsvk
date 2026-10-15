@@ -13,7 +13,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import apply, assert_encodes_like, device_under_test, rel_err
+from tests.common import assert_encodes_like, device_under_test, host_tpb, rel_err
 
 TOL = 2e-5
 INF = math.inf
@@ -186,15 +186,18 @@ class Residency(unittest.TestCase):
             self.assertIsInstance(ax, gsvk.Axis)
             self.assertIsInstance(bs, gsvk.Basis1D)
             np.testing.assert_array_equal(ax.kv.numpy(), np.asarray(s.kv.base, np.float32))
-            np.testing.assert_array_equal(bs.coefficients.numpy(), s.pieces.astype(np.float32))
-            np.testing.assert_array_equal(bs.table.numpy(), s.table)
+            np.testing.assert_array_equal(bs.pieces.numpy(), s.pieces.astype(np.float32))
+            if s.identity:
+                self.assertIsNone(bs.table)               # the identity: no table
+            else:
+                np.testing.assert_array_equal(bs.table.numpy(), s.table)
+                self.assertTrue(bs.table.read_only)
             self.assertEqual(bs.stride, s.stride)
-            self.assertTrue(ax.kv.read_only and bs.coefficients.read_only and bs.table.read_only)
-        self.assertIs(tpb[0].table, gsvk.identity_table(self.dev, 2))
-        self.assertTrue(tpb[0].table.identity)
-        self.assertFalse(tpb[1].table.identity)
+            self.assertTrue(ax.kv.read_only and bs.pieces.read_only)
+        self.assertTrue(tpb[0].identity)
+        self.assertFalse(tpb[1].identity)
         with self.assertRaises(gsvk.InvalidError):
-            tpb[1].coefficients.write(np.zeros((6, 3, 2), np.float32))
+            tpb[1].pieces.write(np.zeros((6, 3, 2), np.float32))
 
     def test_interned(self):
         """The same Space1D gives the same tensors; equal contents share them;
@@ -207,16 +210,16 @@ class Residency(unittest.TestCase):
         axes2, tpb2 = gsvk.Space([a]).on(self.dev)
         self.assertIs(tpb2[0], tpb[0])
         self.assertIs(axes2[0], axes[0])
-        self.assertIs(tpb[1].coefficients, tpb[0].coefficients)
+        self.assertIs(tpb[1].pieces, tpb[0].pieces)
         self.assertIs(axes[1].kv, axes[0].kv)
         self.assertIs(axes[2].kv, axes[0].kv)
-        self.assertIsNot(tpb[2].coefficients, tpb[0].coefficients)
+        self.assertIsNot(tpb[2].pieces, tpb[0].pieces)
 
     def test_weak(self):
         """The uploads go when the last space holding them does."""
         a = gsvk.Space1D(KV6, pieces(self.rng, 6, 3, 3))
         _, tpb = gsvk.Space([a]).on(self.dev)
-        w = weakref.ref(tpb[0].coefficients)
+        w = weakref.ref(tpb[0].pieces)
         del tpb
         gc.collect()
         self.assertIsNotNone(w())
@@ -228,10 +231,10 @@ class Residency(unittest.TestCase):
         a = gsvk.Space1D(KV6, pieces(self.rng, 6, 2, 2))
         sp = gsvk.Space([a])
         _, tpb = sp.on(self.dev)
-        tpb[0].coefficients.free()
+        tpb[0].pieces.free()
         _, tpb2 = sp.on(self.dev)
-        self.assertIsNot(tpb2[0].coefficients, tpb[0].coefficients)
-        np.testing.assert_array_equal(tpb2[0].coefficients.numpy(), a.pieces.astype(np.float32))
+        self.assertIsNot(tpb2[0].pieces, tpb[0].pieces)
+        np.testing.assert_array_equal(tpb2[0].pieces.numpy(), a.pieces.astype(np.float32))
 
 
 def _ghost_pieces(rng, kv, coef_period, order, degp1):
@@ -268,13 +271,13 @@ class HandBuilt(unittest.TestCase):
         dual = self.rng.standard_normal((len(x), n_ch)).astype(np.float32)
 
         out = dev.zeros(dual.shape)
-        apply(tpb, xe, dev.tensor(primal), out)
-        want = ref.apply(coefs, strides, tables, x, primal.copy(), np.zeros_like(dual))
+        gsvk.interpolate(tpb, xe, dev.tensor(primal), out, accumulate=True)
+        want = ref.interpolate(host_tpb(coefs, strides, tables), x, primal)
         self.assertLess(rel_err(out.numpy(), want), TOL)
 
         out = dev.zeros(primal.shape)
-        apply(tpb, xe, out, dev.tensor(dual), adjoint=True)
-        want = ref.apply(coefs, strides, tables, x, np.zeros_like(primal), dual.copy(), True)
+        gsvk.spread(tpb, xe, out, dev.tensor(dual))
+        want = ref.spread(host_tpb(coefs, strides, tables), x, np.zeros_like(primal), dual)
         self.assertLess(rel_err(out.numpy(), want), TOL)
 
     def x_world(self, space, n):

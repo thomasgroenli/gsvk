@@ -8,7 +8,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import (apply, assert_encodes_like, device_under_test, expected, knob_env,
+from tests.common import (assert_encodes_like, device_under_test, expected, knob_env,
                           oracle_encode, overwritten, random_problem, rel_err, tent_coefficients,
                           upload_tpb)
 
@@ -371,7 +371,7 @@ class SortedApply(unittest.TestCase):
                                    atol=1e-6)
         gsvk.histogram(axes, xe, si, bo)
         gsvk.permute(xe, xs, si)
-        apply(tpb, xs, primal, dual_s)
+        gsvk.interpolate(tpb, xs, primal, dual_s, accumulate=True)
         gsvk.permute(dual_s, dual, si, inverse=True)
         np.testing.assert_allclose(dual.numpy()[:, 0], [25, 15, 35, 25], rtol=1e-6)
 
@@ -396,7 +396,7 @@ class SortedApply(unittest.TestCase):
 
         # forward
         P, Ds, D = dev.tensor(primal), dev.zeros(dual.shape), dev.zeros(dual.shape)
-        apply(tpb, xs, P, Ds)
+        gsvk.interpolate(tpb, xs, P, Ds, accumulate=True)
         gsvk.permute(Ds, D, si, inverse=True)
         want = expected(coefs, strides, tables, x_enc, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), want), 2e-5)
@@ -404,17 +404,27 @@ class SortedApply(unittest.TestCase):
         # adjoint: permute dual into sort order, no inverse afterwards
         Dd, Dds, Pa = dev.tensor(dual), dev.zeros(dual.shape), dev.zeros(primal.shape)
         gsvk.permute(Dd, Dds, si)
-        apply(tpb, xs, Pa, Dds, adjoint=True)
+        gsvk.spread(tpb, xs, Pa, Dds)
         want = expected(coefs, strides, tables, x_enc, primal, dual, True)
         self.assertLess(rel_err(Pa.numpy(), want), 2e-5)
 
 
-if __name__ == '__main__':
-    unittest.main()
+def through(plan, tpb, P, D, adjoint=False, accumulate=True):
+    """One tpb on the plan's sorted positions with ``D`` in the caller's
+    order: permute D in, interpolate or spread on x_sorted, permute back."""
+    dev = plan.device
+    Ds = dev.empty(D.shape)
+    gsvk.permute(D, Ds, plan.sample_indices)
+    if adjoint:
+        gsvk.spread(tpb, plan.x_sorted, P, Ds, accumulate=accumulate)
+        return
+    gsvk.interpolate(tpb, plan.x_sorted, P, Ds, accumulate=accumulate)
+    gsvk.permute(Ds, D, plan.sample_indices, inverse=True)
 
 
 class SortPlanTests(unittest.TestCase):
-    """gsvk.sort_plan: sort once, apply with duals in the caller's order."""
+    """gsvk.sort_plan: sort once; gathers and scatters on x_sorted, with
+    per-sample tensors permuted in and out (through())."""
 
     def setUp(self):
         self.dev = device_under_test()
@@ -429,8 +439,9 @@ class SortPlanTests(unittest.TestCase):
         return coefs, strides, tables, primal, dual, axes, xw, x_enc
 
     def test_masked_rows_kept(self):
-        """NaN world coordinates mask their samples: a forward through the
-        plan writes nothing to their dual rows, accumulate=False included."""
+        """NaN world coordinates mask their samples: interpolating on the
+        sorted positions writes nothing to their dual rows, accumulate=False
+        included."""
         dev = self.dev
         coefs, strides, tables, primal, dual, axes, xw, x_enc = self.problem([9, 7], 3000, 3)
         xw[::17, 1] = np.nan
@@ -441,10 +452,9 @@ class SortPlanTests(unittest.TestCase):
         want = expected(coefs, strides, tables, x_enc, primal, dual, False)
         for accumulate in (True, False):
             with self.subTest(accumulate=accumulate):
-                # Another dual first, so the plan's sorted scratch holds other rows.
-                plan.apply(tpb, P, dev.tensor(np.full_like(dual, 7.0)))
+                through(plan, tpb, P, dev.tensor(np.full_like(dual, 7.0)))
                 D = dev.tensor(dual)
-                plan.apply(tpb, P, D, accumulate=accumulate)
+                through(plan, tpb, P, D, accumulate=accumulate)
                 got = D.numpy()
                 np.testing.assert_array_equal(got[::17], dual[::17])
                 self.assertLess(rel_err(got, want + dual if accumulate
@@ -462,11 +472,11 @@ class SortPlanTests(unittest.TestCase):
             for accumulate in (True, False):
                 with self.subTest(ndim=len(extents), accumulate=accumulate):
                     D = dev.tensor(dual)
-                    plan.apply(tpb, P, D, accumulate=accumulate)
+                    through(plan, tpb, P, D, accumulate=accumulate)
                     self.assertLess(rel_err(D.numpy(), want_f + dual if accumulate else want_f),
                                     TOL)
                     G = dev.tensor(primal)
-                    plan.apply(tpb, G, dev.tensor(dual), adjoint=True, accumulate=accumulate)
+                    through(plan, tpb, G, dev.tensor(dual), adjoint=True, accumulate=accumulate)
                     self.assertLess(rel_err(G.numpy(), want_a + primal if accumulate else want_a),
                                     TOL)
 
@@ -486,9 +496,9 @@ class SortPlanTests(unittest.TestCase):
         b = dual
         r_s = dev.empty(b.shape)
         gsvk.permute(dev.tensor(-b), r_s, plan.sample_indices)   # -b, sorted
-        apply(tpb, plan.x_sorted, dev.tensor(primal), r_s)    # r = A p - b, sorted
+        gsvk.interpolate(tpb, plan.x_sorted, dev.tensor(primal), r_s, accumulate=True)    # r = A p - b, sorted
         g = dev.zeros(primal.shape)
-        apply(tpb, plan.x_sorted, g, r_s, adjoint=True)       # g = Aᵀ r
+        gsvk.spread(tpb, plan.x_sorted, g, r_s)       # g = Aᵀ r
         r = expected(coefs, strides, tables, x_enc, primal, b, False) - b
         want = expected(coefs, strides, tables, x_enc, primal, r, True)
         self.assertLess(rel_err(g.numpy(), want), 1e-4)
@@ -500,5 +510,8 @@ class SortPlanTests(unittest.TestCase):
             gsvk.sort_plan(axes, dev.zeros((10, 2)))
         plan = gsvk.sort_plan(axes, dev.zeros((10, 1)))
         with self.assertRaises(gsvk.InvalidError):
-            plan.apply([gsvk.upload_basis(dev, tent_coefficients(4))], dev.zeros((4, 1)),
-                       dev.zeros((9, 1)))
+            plan.update(dev.zeros((9, 1)))
+
+
+if __name__ == '__main__':
+    unittest.main()

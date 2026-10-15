@@ -14,7 +14,7 @@ import gsvk
 import gsvk._kernel as K
 from gsvk._progkernel import PROG_RECORDINGS
 import gsvk._ring as R
-from tests.common import apply, device_under_test, expected, random_problem, rel_err, upload_tpb
+from tests.common import device_under_test, expected, random_problem, rel_err, upload_tpb
 
 
 def recordings(fn) -> int:
@@ -35,7 +35,7 @@ class RecordingCacheHits(unittest.TestCase):
 
     def run_n(self, n, D=None):
         for _ in range(n):
-            apply(self.tpb, self.X, self.P, D or self.D)
+            gsvk.interpolate(self.tpb, self.X, self.P, D or self.D, accumulate=True)
 
     def test_steady_state_resubmits(self):
         """Fresh tensors: at most one recording per ring slot, then pure resubmits."""
@@ -91,7 +91,7 @@ class RecordingCacheHits(unittest.TestCase):
             self.run_n(6)
             self.assertEqual(len(fills), 1)
             new = coefs[0] * 2
-            self.tpb[0].coefficients.write(new)
+            self.tpb[0].pieces.write(new)
             self.run_n(3)
             self.assertEqual(len(fills), 2)
         self.D.zero()
@@ -118,14 +118,14 @@ class RecordingCacheHits(unittest.TestCase):
                     tables[0] = tables[0][::-1].copy()
                     tpb[0].table.write(tables[0])
                 D.zero()
-                apply(tpb, X, P, D)
+                gsvk.interpolate(tpb, X, P, D, accumulate=True)
                 want = expected(coefs, strides, tables, x, primal, dual, False)
                 with self.subTest(ndim=ndim, step=step, change=change):
                     self.assertLess(rel_err(D.numpy(), want), 2e-5)
 
     def run_all(self, duals):
         for d in duals:
-            apply(self.tpb, self.X, self.P, d)
+            gsvk.interpolate(self.tpb, self.X, self.P, d, accumulate=True)
 
     def test_sort_iteration_replays(self):
         """encode -> histogram -> permute -> apply -> unpermute, repeated with
@@ -144,7 +144,7 @@ class RecordingCacheHits(unittest.TestCase):
             gsvk.encode(axes, xw, xe)
             gsvk.histogram(axes, xe, si, bo)
             gsvk.permute(xe, xs, si)
-            apply(self.tpb, xs, self.P, ds)
+            gsvk.interpolate(self.tpb, xs, self.P, ds, accumulate=True)
             gsvk.permute(ds, d, si, inverse=True)
         iteration()
         self.assertEqual(recordings(lambda: [iteration() for _ in range(3)]), 0)
@@ -159,14 +159,14 @@ class VariantCount(unittest.TestCase):
         rng = np.random.default_rng(3)
         coefs, strides, tables, *_ = random_problem(rng, [6, 5], 4, 10, 1)
         tpb = upload_tpb(dev, coefs, strides, tables)
-        from gsvk import _identity, gather
-        variants = _identity._ADD._slot(gather.prog_kernel_for(K.kernel_for(dev))).variants
+        from gsvk import gather, identity
+        variants = identity._ADD._slot(gather.prog_kernel_for(K.kernel_for(dev))).variants
         before = None
         for n_samples in (100, 257, 1001):
             for nch in (1, 2, 3, 4):   # one MAX_CACHED_CH tier
                 x = gsvk.pack_encoded(rng.uniform(0, 5, (n_samples, 2)))
                 P = dev.zeros((6, 5, nch))
-                apply(tpb, dev.tensor(x), P, dev.zeros((n_samples, nch)))
+                gsvk.interpolate(tpb, dev.tensor(x), P, dev.zeros((n_samples, nch)), accumulate=True)
                 if before is None:
                     before = len(variants)
         self.assertEqual(len(variants), before)

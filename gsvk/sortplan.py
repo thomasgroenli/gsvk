@@ -1,13 +1,15 @@
-"""Sort once, apply many times: the sort-layout fast path as one object.
+"""Sorted positions: encode, histogram and permute as one object.
 
-``encode → histogram → permute`` puts samples in cell order, which the
-adjoint needs for its grouped scatter (see docs/TUNING.md §1.11) and which
-also keeps the forward's primal reads local. A sort costs one encode, one
-histogram and one permute; it pays off when many applies reuse it.
-:class:`SortPlan` keeps the sorted positions and the permutation, and does
-the dual permutes around each apply (the identity programs, gsvk/_identity.py),
-so callers keep their samples in their own order. ``update`` re-sorts new positions into the same tensors, which
-keeps every recording cache hot.
+``encode → histogram → permute`` puts samples in cell order (row-major over
+the dims, the primal's own layout). The scatter takes its grouped paths on
+sorted samples (docs/TUNING.md §1.11), and the gather reads the primal
+locally; a sort costs one encode, one histogram and one permute, and pays
+off when many calls reuse it. :class:`SortPlan` keeps the sorted positions
+and the permutation. A caller runs its gathers and scatters on
+``x_sorted``, with its per-sample tensors permuted into sorted order (or
+kept there) by :func:`gsvk.permute` and ``sample_indices``. ``update``
+re-sorts new positions into the same tensors, which keeps every recording
+cache hot.
 """
 
 from __future__ import annotations
@@ -18,17 +20,18 @@ from .basis import bucket_count
 from .device import Tensor
 from .encoded import ENCODED
 from .errors import InvalidError
-from . import _identity
 from .kernel import encode, histogram, permute
 
 
 class SortPlan:
     """Sorted sample positions plus the permutation that produced them.
 
-    ``x_sorted`` (encoded, in cell order) and ``sample_indices``
-    (``sample_indices[k]`` = the caller's sample in sorted slot ``k``) are
-    public: a caller that keeps its duals in sorted order can pass
-    ``x_sorted`` to its own gsvk.Gather / gsvk.Scatter and skip the permutes.
+    - ``x_encoded``: the positions encoded, in the caller's order;
+    - ``x_sorted``: the same, in cell order;
+    - ``sample_indices``: ``sample_indices[k]`` is the caller's sample in
+      sorted slot ``k``, so ``gsvk.permute(t, t_sorted, plan.sample_indices)``
+      sorts a per-sample tensor and ``inverse=True`` puts it back;
+    - ``bucket_offsets``: the histogram's exclusive prefix sum of cell counts.
     """
 
     def __init__(self, axes, x_world: Tensor):
@@ -44,7 +47,6 @@ class SortPlan:
         self.x_sorted = dev.zeros((n, ndim), ENCODED)
         self.sample_indices = dev.zeros((n,), np.int32)
         self.bucket_offsets = dev.zeros((bucket_count(self.axes) + 1,), np.int32)
-        self._sorted_duals: dict[tuple, Tensor] = {}
         self.update(x_world)
 
     @property
@@ -60,36 +62,8 @@ class SortPlan:
         histogram(self.axes, self.x_encoded, self.sample_indices, self.bucket_offsets)
         permute(self.x_encoded, self.x_sorted, self.sample_indices)
 
-    def _sorted_dual(self, dual: Tensor) -> Tensor:
-        """A reused sorted-order buffer shaped like ``dual``."""
-        key = (dual.shape, dual.dtype.str)
-        t = self._sorted_duals.get(key)
-        if t is None:
-            t = self._sorted_duals[key] = self.device.empty(dual.shape, dual.dtype)
-        return t
-
-    def apply(self, tpb, primal: Tensor, dual: Tensor, adjoint: bool = False,
-              accumulate: bool = True) -> None:
-        """The tpb on the sorted positions, with ``dual`` in the caller's
-        sample order: forward ``dual (+)= A(x) primal``, adjoint ``primal
-        (+)= Aᵀ(x) dual``. A masked sample's dual row keeps what it held."""
-        if dual.shape[:1] != (self.n_samples,):
-            raise InvalidError(f'sort_plan.apply: dual has {dual.shape[0]} rows, '
-                               f'plan has {self.n_samples} samples')
-        s = self._sorted_dual(dual)
-        si = self.sample_indices
-        if adjoint:
-            permute(dual, s, si)                          # to sorted order
-            _identity.transpose(tpb, self.x_sorted, primal, s, accumulate=accumulate)
-            return
-        # The existing values, sorted: added to, or (accumulate=False) kept
-        # in the rows of masked samples, which the forward leaves alone.
-        permute(dual, s, si)
-        _identity.forward(tpb, self.x_sorted, primal, s, accumulate=accumulate)
-        permute(s, dual, si, inverse=True)                # back to the caller's order
-
 
 def sort_plan(axes, x_world: Tensor) -> SortPlan:
     """Encode and sort ``x_world`` (world coordinates, (n_samples, ndim)) by
-    cell for repeated :meth:`SortPlan.apply` calls. See :class:`SortPlan`."""
+    cell. See :class:`SortPlan`."""
     return SortPlan(axes, x_world)

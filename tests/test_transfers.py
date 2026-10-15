@@ -335,20 +335,28 @@ class Krons(unittest.TestCase):
                 self.check(self.mats(mats), shape_in, n_ch)
 
     def test_pass_order(self):
-        """Measured on the first apply, then fixed; the result is the same in
-        both orders."""
+        """Ascending until tune() measures both orders and keeps the faster;
+        the result is the same in both orders, and tune() inside a capture
+        raises."""
         mats = self.mats([(12, 6), (10, 5), (14, 7)])
         K = gsvk.Kron(mats)
         A = self.dev.tensor(self.rng.standard_normal((6, 5, 7, 2)).astype(np.float32))
         y = K @ A
         plan = next(iter(K._plans.values()))
+        self.assertEqual(plan.order, 'ascending')
+        self.assertFalse(plan.measured)
+        with self.dev.capture():
+            with self.assertRaises(gsvk.InvalidError):
+                K.tune(A)
+        order = K.tune(A)
+        self.assertIn(order, ('ascending', 'descending'))
         self.assertTrue(plan.measured)
-        self.assertEqual(list(plan.passes), [plan.order])
-        other = 'descending' if plan.order == 'ascending' else 'ascending'
+        self.assertEqual(list(plan.passes), [order])
+        self.assertEqual(K.tune(A), order)                          # measured once
+        self.assertLess(rel_err((K @ A).numpy(), y.numpy()), 2e-6)
         alt = gsvk.Kron(mats)
         alt_plan = alt._plan(A)
-        alt_plan.measured = True
-        alt_plan.order = other
+        alt_plan.order = 'descending'
         self.assertLess(rel_err((alt @ A).numpy(), y.numpy()), 2e-6)
 
     def test_capture(self):
@@ -357,7 +365,7 @@ class Krons(unittest.TestCase):
         K = gsvk.Kron(mats)
         a = self.rng.standard_normal((5, 4, 3)).astype(np.float32)
         A, out = dev.tensor(a), dev.zeros((10, 8, 3))
-        K.apply(A, out, accumulate=False)                         # uploads, measures
+        K.apply(A, out, accumulate=False)                         # uploads
         with dev.capture() as cg:
             K.apply(A, out, accumulate=False)
         a2 = self.rng.standard_normal(a.shape).astype(np.float32)

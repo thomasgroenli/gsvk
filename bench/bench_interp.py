@@ -1,6 +1,6 @@
-"""Steady-state cost of applying a tpb on sorted input (the identity programs,
-gsvk/_identity.py: gsvk.Gather / gsvk.Scatter with one tpb, K = 1): wall
-clock, GPU time and host overhead.
+"""Steady-state cost of interpolating and spreading through a tpb on sorted
+input (gsvk.interpolate, gsvk.spread: gsvk.Gather / gsvk.Scatter with one
+tpb, K = 1): wall clock, GPU time and host overhead.
 
 Encode, histogram and permute run once per config, outside the timed region;
 only the forward and the transpose on the sorted samples are timed (accumulating).
@@ -31,7 +31,7 @@ the adjoint's TILE_K, CLUSTER_ADD and residency defaults all turn on density
 and the samples' order (TUNING §1.1, §1.4, §1.11; docs/ORDER.md), so sweep
 it, e.g. --spc 1 16 32 64 256.
 
-    python bench/bench_apply.py --device 1 --ndim 1 2 3 4 --channels 4 32 \\
+    python bench/bench_interp.py --device 1 --ndim 1 2 3 4 --channels 4 32 \\
         --mode sync async --json out.json
 """
 
@@ -54,7 +54,6 @@ sys.path.insert(0, str(REPO))  # run from a checkout without installing
 import gsvk  # noqa: E402
 from gsvk import knobs  # noqa: E402
 from gsvk import reference as ref  # noqa: E402
-from gsvk import _identity  # noqa: E402
 from gsvk._kernel import kernel_for  # noqa: E402
 from gsvk._progkernel import PROG_RECORDINGS  # noqa: E402
 from gsvk._progkernel import prog_kernel_for  # noqa: E402
@@ -156,22 +155,21 @@ class Problem:
         x, dual = (self.x_floor, self.dual_floor) if floor else (self.x, self.dual)
         tpb, primal = self.tpb, self.primal
         if adjoint:
-            return lambda: _identity.transpose(tpb, x, primal, dual)
-        return lambda: _identity.forward(tpb, x, primal, dual)
+            return lambda: gsvk.spread(tpb, x, primal, dual)
+        return lambda: gsvk.interpolate(tpb, x, primal, dual, accumulate=True)
 
     def gate(self, dev) -> tuple[float, float]:
         """(forward rel err on GATE_ROWS rows, adjoint dot-test rel err)."""
-        tables = [np.arange(self.order, dtype=np.int32)[None]] * self.ndim
         x_host = self.x.numpy()
         y = dev.zeros(self.dual.shape)
-        _identity.forward(self.tpb, self.x, self.primal, y)
+        gsvk.interpolate(self.tpb, self.x, self.primal, y, accumulate=True)
         y = y.numpy()
         rows = np.random.default_rng(1).choice(self.n, min(GATE_ROWS, self.n), replace=False)
-        want = ref.apply(self.coefs, [1] * self.ndim, tables, x_host[rows], self.p_host,
-                         np.zeros((len(rows), self.n_channels), np.float32))
+        host = [gsvk.Basis1D(c) for c in self.coefs]          # identity tables, stride 1
+        want = ref.interpolate(host, x_host[rows], self.p_host)
         fwd = float(np.abs(y[rows] - want).max() / max(np.abs(want).max(), 1e-30))
         g = dev.zeros(self.primal.shape)
-        _identity.transpose(self.tpb, self.x, g, self.dual)
+        gsvk.spread(self.tpb, self.x, g, self.dual)
         g = g.numpy()
         terms = y.astype(np.float64) * self.d_host
         lhs = terms.sum()

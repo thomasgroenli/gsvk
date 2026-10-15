@@ -15,7 +15,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import apply, device_under_test, knob_env, run_isolated
+from tests.common import device_under_test, host_tpb, knob_env, run_isolated
 
 THREADS = 10     # 2 recordings each, more than the 16 cached: evictions interleave with waits
 
@@ -26,18 +26,18 @@ def _worker(dev, tpb, coefs, primal, primal_np, seed, iters, errors):
     x_np = gsvk.pack_encoded(rng.uniform(0, 12, (n, 2)))
     d_np = rng.standard_normal((n, 3)).astype(np.float32)
     tables = [np.arange(4, dtype=np.int32)[None]] * 2
-    want_f = ref.apply(coefs, [1, 1], tables, x_np, primal_np, np.zeros_like(d_np), False)
-    want_a = ref.apply(coefs, [1, 1], tables, x_np, np.zeros_like(primal_np), d_np.copy(), True)
+    want_f = ref.interpolate(host_tpb(coefs, [1, 1], tables), x_np, primal_np)
+    want_a = ref.spread(host_tpb(coefs, [1, 1], tables), x_np, np.zeros_like(primal_np), d_np)
     try:
         X, D = dev.tensor(x_np), dev.zeros(d_np.shape)
         Dual, G = dev.tensor(d_np), dev.zeros(primal_np.shape)
         for _ in range(iters):
             D.zero()
-            apply(tpb, X, primal, D)
-            apply(tpb, X, primal, D)
+            gsvk.interpolate(tpb, X, primal, D, accumulate=True)
+            gsvk.interpolate(tpb, X, primal, D, accumulate=True)
             f = D.numpy()
             G.zero()
-            apply(tpb, X, G, Dual, adjoint=True)
+            gsvk.spread(tpb, X, G, Dual)
             a = G.numpy()
             errors.append(max(np.abs(f - 2 * want_f).max() / np.abs(want_f).max(),
                               np.abs(a - want_a).max() / np.abs(want_a).max()))

@@ -21,13 +21,13 @@ import weakref
 import numpy as np
 
 from ._reference_builders import unreached
-from .basis import Basis1D, identity_table
+from .basis import Basis1D
 from .device import Device, Tensor
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, ShapeError
 from .kernel import wait_idle
+from .identity import interpolate
 from .space import Space, Space1D
-from .spline import _forward
 from .validate import MAX_NDIM
 
 __all__ = ['AxisMatrix', 'Kron', 'prolongation', 'projection']
@@ -385,7 +385,7 @@ def _ident(dev: Device) -> Basis1D:
         if b is None or not b.alive:
             b = grids[('ident',)] = dev.tensor(np.ones((1, 1, 1), np.float32))
             b.read_only = True
-    return Basis1D(b, 1, identity_table(dev, 1))
+    return Basis1D(b, 1, None)
 
 
 def _axis_basis(dev: Device, M: AxisMatrix) -> Basis1D:
@@ -394,7 +394,7 @@ def _axis_basis(dev: Device, M: AxisMatrix) -> Basis1D:
     with _lock:
         mats, _ = _caches(dev)
         e = mats.get(M)
-        if e is None or not (e.coefficients.alive and e.table.alive):
+        if e is None or not (e.pieces.alive and e.table.alive):
             pieces = dev.tensor(M.vals.astype(np.float32)[:, :, None])
             table = dev.tensor(M.cols.astype(np.int32))
             pieces.read_only = table.read_only = True
@@ -457,7 +457,7 @@ class _Plan:
         for k, (primal, grid, bases, n, buf) in enumerate(passes):
             last = buf is None
             out = dst.view((n, self.n_ch)) if last else buf
-            _forward(bases, grid, cur.view(primal), out, accumulate and last)
+            interpolate(bases, grid, cur.view(primal), out, accumulate and last)
             cur = out
 
     def choose_order(self, src: Tensor) -> None:
@@ -491,9 +491,12 @@ class Kron:
       one identity dimension, those after it identity dimensions, the
       samples every point of the pass's output grid (positions cached per
       device and shape). The passes chain through two scratch tensors.
-    - The pass order (from axis 0 up, or down) is measured once per device,
-      channel count and input shape, on the first apply outside a capture.
-      The first apply also uploads, so it must not be inside a capture.
+    - The passes run from axis 0 up, prolongation's best order. The other
+      order wins on some restrictions (docs/TRANSFERS.md §4.1):
+      ``K.tune(src)`` measures both for ``src``'s device, input shape and
+      channel count and keeps the faster.
+    - The first apply for a device, shape and channel count uploads, so it
+      must not be inside a capture.
     """
 
     __array_ufunc__ = None
@@ -548,9 +551,21 @@ class Kron:
         if dst.aliases(src):
             raise InvalidError('Kron: dst is src (or a view of it); the passes would overwrite '
                                'what they read')
-        if not plan.measured and not src.device.capturing:
-            plan.choose_order(src)
         plan.run(src, dst, accumulate, plan.order)
+
+    def tune(self, src: Tensor) -> str:
+        """Time both pass orders (from axis 0 up, and down) on ``src``'s
+        device, input shape and channel count, and keep the faster for every
+        later apply with them; returns it, ``'ascending'`` or
+        ``'descending'``. It waits for the device between timed calls, so it
+        must not run inside a capture. Measured once: later calls return the
+        choice."""
+        plan = self._plan(src)
+        if not plan.measured:
+            if src.device.capturing:
+                raise InvalidError('Kron.tune: it times calls, so not inside a capture')
+            plan.choose_order(src)
+        return plan.order
 
     def __matmul__(self, src) -> Tensor:
         """``(⊗ M_d) src``: a new tensor."""

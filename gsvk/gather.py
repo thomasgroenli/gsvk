@@ -103,6 +103,7 @@ from ._ring import (
     _vkCmdWriteTimestamp,
 )
 from ._trace import _ARITH, MAX_G, OP_LDA, OP_LDE, Graph, Sym, Tape
+from .basis import table_of
 from .device import Tensor, _bump, _writable
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
@@ -534,46 +535,51 @@ def _check_tpbs(prog, tpbs, ndim: int, dev, op: str) -> list:
         b0 = tpbs[j0][d]
         for j in prog.ops:
             b = tpbs[j][d]
-            if b.coefficients.shape[:2] != b0.coefficients.shape[:2]:
+            if b.pieces.shape[:2] != b0.pieces.shape[:2]:
                 raise ShapeError(f'{op}: tpbs[{j}][{d}]: (coef_period, order) '
-                                 f'{b.coefficients.shape[:2]} != tpbs[{j0}][{d}]\'s '
-                                 f'{b0.coefficients.shape[:2]}: the tpbs share their addressing')
+                                 f'{b.pieces.shape[:2]} != tpbs[{j0}][{d}]\'s '
+                                 f'{b0.pieces.shape[:2]}: the tpbs share their addressing')
             if b.stride != b0.stride or b.table is not b0.table:
                 raise InvalidError(f'{op}: tpbs[{j}][{d}]: stride / table differ from '
                                    f'tpbs[{j0}][{d}]\'s: the tpbs share their addressing '
-                                   '(pass the same table tensor)')
+                                   '(pass the same table tensor, or None for each)')
     return tpbs
 
 
 def _merge_tables(tpbs, field, ops):
-    """The tables a nonlinear tap's merge mask reads, as (table, extent)
-    readers; validation proper happens under the lock."""
+    """Per dim, whether two taps of a sample can share a coefficient, as
+    readers of the bases' tables (a nonlinear tap's merge mask); validation
+    proper happens under the lock."""
     try:
         tpb = list(list(tpbs)[ops[0]])
         ext = field.shape[:len(tpb)]
-        return [_TableRead(b.table, int(e)) for b, e in zip(tpb, ext)]
+        return [_TableRead(b, int(e)) for b, e in zip(tpb, ext)]
     except (TypeError, AttributeError, IndexError):
         return []
 
 
 class _TableRead:
-    """A table's rows mod the extent, read back when the table changes."""
+    """A basis's table rows mod the extent, read back when the table changes
+    (an identity table clashes exactly when the order passes the extent)."""
     _cache: dict = {}
 
-    __slots__ = ('t', 'ext')
+    __slots__ = ('t', 'order', 'ext')
 
-    def __init__(self, t, ext: int):
-        self.t, self.ext = t, ext
+    def __init__(self, b, ext: int):
+        self.t, self.order, self.ext = b.table, b.pieces.shape[1], ext
 
     def key(self):
-        return (self.t.uid, self.t.version, self.ext)
+        t = self.t
+        return (0, self.order, self.ext) if t is None else (t.uid, t.version, self.ext)
 
     def read(self) -> None:
         t = self.t
-        if not isinstance(t, Tensor) or not t.alive or self.key() in _TableRead._cache:
+        if self.key() in _TableRead._cache:
             return
-        if t.identity:
-            clash = t.shape[1] > self.ext
+        if t is None:
+            clash = self.order > self.ext
+        elif not isinstance(t, Tensor) or not t.alive:
+            return
         else:
             rows = np.mod(t.device.read(t, _capture_ok=True).astype(np.int64), self.ext)
             clash = any(len(set(r)) < len(r) for r in rows)
@@ -725,7 +731,7 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
             return 'zero' if kind == 'scatter' and not accumulate else True
         kern = kernel_for(dev)
         pk = prog_kernel_for(kern)
-        key = (prog._uid, kind, tuple(tuple((b.coefficients.uid, b.table.uid, b.stride)
+        key = (prog._uid, kind, tuple(tuple((b.pieces.uid, _table_uid(b), b.stride)
                                             for b in tpbs[j]) for j in prog.ops),
                x.uid, field.uid, tuple(t.uid for t in ins), tuple(t.uid for t in outs),
                k.uid if isinstance(k, Tensor) else 0, kmap, bool(accumulate), merge, grouped,
@@ -745,10 +751,16 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
                 pk.calls.clear()
             pk.calls[ck] = [prep, epoch]
         if tables is not None and dev.capturing:
-            dev.current_capture.check(('merge', prog._uid, tuple(t.t.uid for t in tables)),
+            dev.current_capture.check(('merge', prog._uid, tuple(t.key()[:1] for t in tables)),
                                       *_merge_check(tables, merge, perm))
         _run(prep, kind, kern, pk, tpbs, x, field, ins, outs, k, accumulate)
     return True
+
+
+def _table_uid(b) -> int:
+    """A basis's table in a cache key: its uid, 0 for the identity (the
+    order, which fixes it, is in the pieces' shape)."""
+    return 0 if b.table is None else b.table.uid
 
 
 def _call_key(prog, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked):
@@ -758,7 +770,7 @@ def _call_key(prog, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked
     return (prog._uid, x.uid, field.uid, 0 if k is None else k.uid, accumulate, masked,
             tuple([t.uid for t in ins]), tuple([t.uid for t in outs]),
             tuple(at.items()) if at else None, tuple(shared) if shared else None,
-            *[(b.coefficients.uid, b.table.uid, b.stride) for j in prog.ops for b in tpbs[j]])
+            *[(b.pieces.uid, _table_uid(b), b.stride) for j in prog.ops for b in tpbs[j]])
 
 
 _SEQ = (list, tuple)
@@ -805,7 +817,7 @@ def _alive(prog, tpbs, x, field, outs, ins, k) -> bool:
         return False
     for j in prog.ops:
         for b in tpbs[j]:
-            if not (b.coefficients.alive and b.table.alive):
+            if not (b.pieces.alive and (b.table is None or b.table.alive)):
                 return False
     return True
 
@@ -832,15 +844,15 @@ def _merge_check(tables, mask, perm):
 
 def _perm(tpbs, j0: int, ndim: int) -> list:
     """Shader dims: descending order of basis order (TUNING §2.6)."""
-    return sorted(range(ndim), key=lambda d: -tpbs[j0][d].coefficients.shape[1])
+    return sorted(range(ndim), key=lambda d: -tpbs[j0][d].pieces.shape[1])
 
 
 # ---- planning and recording -------------------------------------------------------------------
 
 class _Prep:
     """A call's derived state. No tensor references: ``parts`` names the
-    concat's sources as (tpb, dim, 'coefficients' | 'table', byte offset),
-    taken from the call's tpbs when it runs."""
+    concat's sources as (tpb, dim, 'pieces' | 'table', byte offset), taken
+    from the call's tpbs when it runs."""
     __slots__ = ('uid', 'pipe', 'meta', 'pmeta', 'parts', 'concat_key', 'concat_bytes',
                  'coefs_bytes', 'table_base', 'table_bytes', 'groups', 'queue', 'variant',
                  'direct')
@@ -899,7 +911,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     for i, d in enumerate(perm):
         vs = []
         for oi, j in enumerate(ops):
-            c = tpbs[j][d].coefficients
+            c = tpbs[j][d].pieces
             for v, cv in enumerate(vs):
                 if cv is c:
                     break
@@ -913,7 +925,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
         variants.append(vs)
         vdeg.append([c.shape[2] for c in vs])
     b0 = tpbs[ops[0]]
-    orders = [b0[d].coefficients.shape[1] for d in perm]
+    orders = [b0[d].pieces.shape[1] for d in perm]
     combos = math.prod(orders)
     if combos > INT32_MAX:
         raise InvalidError(f'{kind}: Π(order) = {combos} > INT32_MAX')
@@ -931,14 +943,15 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
             pmeta[PROG_META_DEGP1 + i * PROG_MAX_VAR + v] = c.shape[2]
             j = next(ops[oi] for oi in range(len(ops)) if opvar[oi][i] == v)
             parts.append((c, 4 * nc))
-            srcs.append((j, d, 'coefficients', 4 * nc))
+            srcs.append((j, d, 'pieces', 4 * nc))
             nc += c.nbytes // 4
     pmeta[PROG_META_TOTAL] = nc
     pmeta[PROG_META_KMAP:PROG_META_KMAP + len(kmap)] = kmap
     table_base = -(-4 * nc // k.ssbo_align) * k.ssbo_align
     table_offs, nt = [], 0
+    tables = [table_of(b, dev) for b in b0]
     for d in perm:
-        tb = b0[d].table
+        tb = tables[d]
         table_offs.append(nt)
         parts.append((tb, table_base + 4 * nt))
         srcs.append((ops[0], d, 'table', table_base + 4 * nt))
@@ -959,11 +972,11 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     meta[0], meta[1], meta[2], meta[3] = n, C, combos, int(adjoint)
     for i, d in enumerate(perm):
         b = b0[d]
-        meta[_AM['coef_period']][i] = b.coefficients.shape[0]
+        meta[_AM['coef_period']][i] = b.pieces.shape[0]
         meta[_AM['order']][i] = orders[i]
         meta[_AM['degp1']][i] = vdeg[i][0]
         meta[_AM['stride']][i] = b.stride
-        meta[_AM['table_period']][i] = b.table.shape[0]
+        meta[_AM['table_period']][i] = tables[d].shape[0]
         meta[_AM['primal_extent']][i] = field.shape[d]
         meta[_AM['pstride']][i] = field.strides[d]
         meta[_AM['coef_offset']][i] = pmeta[i * PROG_MAX_VAR]
@@ -997,7 +1010,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
         tk = knobs.tile_k_value(ndim, False, C, spc, 2 * k.subgroup_size)
         if knobs._tile_k_env() is None and tk * max(reg, 1) * J > REG_BUDGET:
             tk = 1
-    periods = {b.table.shape[0] for b in b0}
+    periods = {t.shape[0] for t in tables}
     strides = {b.stride for b in b0}
     out_cols = B * prog.widths[0] if kind == 'gather' else C
     coalesce = knobs.coalesce_dual(out_cols, ndim, adjoint, mcc, reg, cpu)
@@ -1032,7 +1045,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
              smem_floats=smem_floats,
              table_period=periods.pop() if len(periods) == 1 else 0,
              stride=strides.pop() if len(strides) == 1 else INT32_MAX,
-             identity_mask=pack_identity_mask(b0[d].table.identity for d in perm),
+             identity_mask=pack_identity_mask(b0[d].table is None for d in perm),
              dim0_cache=dim0, nact=nact, queue=queue,
              **pack_x_col(perm),
              coalesce_dual=coalesce, combo_split0=cs0, combo_split1=cs1,
@@ -1095,11 +1108,12 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
     do_ts = k.timestamps and not capturing
     if p.direct is not None:
         j, d, jt, dt = p.direct
-        cb, tb = tpbs[j][d].coefficients, tpbs[jt][dt].table
+        cb, tb = tpbs[j][d].pieces, table_of(tpbs[jt][dt], dev)
         srcs = (cb, tb)
         key = (p.uid, do_ts)
     else:
-        parts = [(getattr(tpbs[j][d], what), off) for j, d, what, off in p.parts]
+        parts = [(tpbs[j][d].pieces if what == 'pieces' else table_of(tpbs[j][d], dev), off)
+                 for j, d, what, off in p.parts]
         c = k._concat_for(p.concat_key, parts, p.concat_bytes, op)
         srcs = [t for t, _ in parts]
         key = (p.uid, c.id, do_ts)

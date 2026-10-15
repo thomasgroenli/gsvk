@@ -27,52 +27,58 @@ class Axis:
 
 @dataclass
 class Basis1D:
-    """Polynomial pieces plus their addressing.
+    """One dim of a tpb: polynomial pieces plus their addressing.
 
-    coefficients : float32 ``(coef_period, order, degp1)``; ``[I, idx, k]`` is
-                   the k-th (low-to-high) coefficient of slot ``idx`` on
-                   interval ``I mod coef_period``, in local coords f ∈ [0, 1).
-    stride       : signed multiplier in ``sum = I * stride + table[I mod period][idx]``.
-    table        : int32 ``(period, order)``; identity ``[[0..order-1]]`` is
-                   LOOKBACK addressing (see :func:`identity_table`).
+    pieces : float32 ``(coef_period, order, degp1)``; ``[I, idx, k]`` is the
+             k-th (low-to-high) coefficient of slot ``idx`` on interval
+             ``I mod coef_period``, in local coords f ∈ [0, 1).
+    stride : signed multiplier in ``I * stride + table[I mod period][idx]``,
+             the coefficient slot ``idx`` of interval ``I`` addresses (wrapped
+             mod the primal's extent).
+    table  : int32 ``(period, order)``, or None for the identity
+             ``[[0 .. order-1]]`` (LOOKBACK addressing), which the walk
+             addresses without a table load.
+
+    The kernels take tensors; the oracles (gsvk.reference) take the same
+    Basis1D over numpy arrays too.
     """
-    coefficients: Tensor
+    pieces: Tensor
     stride: int = 1
     table: Tensor | None = None
 
-    def __post_init__(self):
-        if self.table is None and self.coefficients.ndim == 3:
-            self.table = identity_table(self.coefficients.device, self.coefficients.shape[1])
-
     @property
     def coef_period(self) -> int:
-        return self.coefficients.shape[0]
+        return self.pieces.shape[0]
 
     @property
     def order(self) -> int:
-        return self.coefficients.shape[1]
+        return self.pieces.shape[1]
 
     @property
     def degp1(self) -> int:
-        return self.coefficients.shape[2]
+        return self.pieces.shape[2]
+
+    @property
+    def identity(self) -> bool:
+        """Identity (LOOKBACK) addressing: no table."""
+        return self.table is None
 
 
-def identity_table(device: Device, order: int) -> Tensor:
-    """The shared ``(1, order)`` LOOKBACK table ``[0..order-1]`` on ``device``.
-
-    One tensor per ``(device, order)``, aliased by every basis that asks and
-    kept by the device until it closes. It is read-only; to release a basis
-    early, free its ``coefficients``, not its table.
-    """
+def _identity_table(device: Device, order: int) -> Tensor:
+    """The device's ``(1, order)`` table ``[[0 .. order-1]]``, which the
+    kernels bind for a basis without a table (the walk never loads it). One
+    tensor per ``(device, order)``, read-only, kept until the device closes."""
     tables = device._identity_tables
     t = tables.get(order)
-    if t is None or not t._finalizer.alive:
+    if t is None or not t.alive:
         t = tables[order] = device.tensor(np.arange(order, dtype=np.int32)[None, :])
-        # Shared by every basis that asks, and the walk skips the
-        # table load for it (identity mask), so its contents are fixed.
-        t.identity = True
         t.read_only = True
     return t
+
+
+def table_of(b: Basis1D, device: Device) -> Tensor:
+    """``b``'s table tensor: its own, or the identity table of its order."""
+    return b.table if b.table is not None else _identity_table(device, b.order)
 
 
 def bucket_count(axes) -> int:
@@ -88,9 +94,10 @@ def bucket_count(axes) -> int:
     return b
 
 
-def upload_basis(device: Device, coefficients, stride: int = 1, table=None) -> Basis1D:
-    """Convenience: numpy ``(coef_period, order, degp1)`` → :class:`Basis1D`."""
-    c = device.tensor(np.asarray(coefficients, np.float32))
+def upload_basis(device: Device, pieces, stride: int = 1, table=None) -> Basis1D:
+    """Numpy ``(coef_period, order, degp1)`` pieces (and a table, None for
+    the identity) → a :class:`Basis1D` on ``device``."""
+    c = device.tensor(np.asarray(pieces, np.float32))
     t = None if table is None else device.tensor(np.asarray(table, np.int32))
     return Basis1D(c, stride, t)
 

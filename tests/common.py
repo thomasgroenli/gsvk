@@ -15,7 +15,7 @@ from unittest import mock
 import numpy as np
 
 import gsvk
-from gsvk import _identity, knobs
+from gsvk import knobs
 from gsvk import reference as ref
 
 REPO = Path(__file__).resolve().parent.parent
@@ -58,17 +58,6 @@ def upload_tpb(dev, coefs, strides, tables):
     return [gsvk.upload_basis(dev, c, s, t) for c, s, t in zip(coefs, strides, tables)]
 
 
-def apply(tpb, x, primal, dual, adjoint: bool = False, accumulate: bool = True) -> None:
-    """One tpb through the identity programs (gsvk/_identity.py), with the
-    signature gsvk.apply had: forward ``dual (+)= A(x) primal``, adjoint
-    ``primal (+)= A(x)^T dual``. Tests of the walk and the scatter keep their
-    cases through it."""
-    if adjoint:
-        _identity.transpose(tpb, x, primal, dual, accumulate=accumulate)
-    else:
-        _identity.forward(tpb, x, primal, dual, accumulate=accumulate)
-
-
 def last_prep(dev):
     """The device's latest gather or scatter call's prep: ``.variant`` (spec
     constants by name), ``.groups`` (the grid)."""
@@ -82,11 +71,19 @@ def last_variant(dev) -> dict:
     return last_prep(dev).variant
 
 
+def host_tpb(coefs, strides, tables):
+    """A tpb over numpy arrays, as gsvk.reference takes it (a table of None
+    is the identity)."""
+    return [gsvk.Basis1D(c, s, t) for c, s, t in zip(coefs, strides, tables)]
+
+
 def expected(coefs, strides, tables, x, primal, dual, adjoint):
-    """Oracle result of one apply starting from zeroed output."""
+    """Oracle result of one interpolate (adjoint: spread) into a zeroed
+    output."""
+    tpb = host_tpb(coefs, strides, tables)
     if adjoint:
-        return ref.apply(coefs, strides, tables, x, np.zeros_like(primal), dual.copy(), True)
-    return ref.apply(coefs, strides, tables, x, primal.copy(), np.zeros_like(dual), False)
+        return ref.spread(tpb, x, np.zeros_like(primal), dual)
+    return ref.interpolate(tpb, x, primal)
 
 
 FRAC_TOL = 1e-6   # the encode shader's fraction against the oracle's: float32 rounding

@@ -15,7 +15,7 @@ import numpy as np
 import gsvk
 from gsvk.errors import InvalidError
 from tests.cases import CASES, make_case
-from tests.common import apply, device_under_test, rel_err, transfer_lock_order
+from tests.common import device_under_test, rel_err, transfer_lock_order
 
 TABLES = [np.array([[0, 1, 2, 3]], np.int32), np.array([[0, 1, 2]], np.int32)]
 _MOVE = gsvk.Map(lambda c, k: [0.9 * c + 0.01])
@@ -77,8 +77,8 @@ def body(w):
     w.square(c.tpbs, c.x, w.dg, ins=[w.r], accumulate=False)
     w.upd([w.P], [w.P, w.g], k=w.S, at={'lr': 0})          # the primal moves
     w.gather(c.tpbs, c.x, w.P, [w.r2, w.sq], ins=[c.payload], k=w.K, at={'a': 0})
-    apply(w.tpb, w.x, w.pa, w.da, accumulate=False)
-    apply(w.tpb, w.x, w.pb, w.da, adjoint=True, accumulate=False)
+    gsvk.interpolate(w.tpb, w.x, w.pa, w.da)
+    gsvk.spread(w.tpb, w.x, w.pb, w.da, accumulate=False)
     gsvk.encode(w.axes, w.xw, w.xe)
     gsvk.histogram(w.axes, w.xe, w.si, w.bo)
     gsvk.permute(w.xe, w.xs, w.si)
@@ -140,15 +140,15 @@ class CaptureReplay(unittest.TestCase):
         scale = gsvk.Map(lambda c, k: [2.0 * c])
 
         def run(w):
-            scale([w.tpb[1].coefficients], [w.tpb[1].coefficients])
-            apply(w.tpb, w.x, w.pa, w.da, accumulate=False)
+            scale([w.tpb[1].pieces], [w.tpb[1].pieces])
+            gsvk.interpolate(w.tpb, w.x, w.pa, w.da)
         run(a)
         with dev.capture() as cg:
             run(b)
         np.testing.assert_array_equal(b.da.numpy(), a.da.numpy())
-        new = np.random.default_rng(9).standard_normal(a.tpb[0].coefficients.shape)
+        new = np.random.default_rng(9).standard_normal(a.tpb[0].pieces.shape)
         for w in (a, b):
-            w.tpb[0].coefficients.write(new.astype(np.float32))
+            w.tpb[0].pieces.write(new.astype(np.float32))
         run(a)
         cg.replay()
         np.testing.assert_array_equal(b.da.numpy(), a.da.numpy())
@@ -161,7 +161,7 @@ class CaptureReplay(unittest.TestCase):
         a, b = build(dev, 3), build(dev, 3)
 
         def run(w):
-            apply(w.tpb, w.x, w.pa, w.da, accumulate=False)
+            gsvk.interpolate(w.tpb, w.x, w.pa, w.da)
             gsvk.histogram(w.axes, w.xe, w.si, w.bo)
         for w in (a, b):
             gsvk.encode(w.axes, w.xw, w.xe)
@@ -172,7 +172,7 @@ class CaptureReplay(unittest.TestCase):
         for _ in range(9):
             tpb = [gsvk.upload_basis(dev, rng.standard_normal((e, 4, 4)).astype(np.float32))
                    for e in (9, 8)]
-            apply(tpb, a.x, a.pa, dev.zeros(a.da.shape))
+            gsvk.interpolate(tpb, a.x, a.pa, dev.zeros(a.da.shape), accumulate=True)
         n = 50_000
         big = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 8, (n, 2))))
         gsvk.histogram(a.axes, big, dev.zeros((n,), np.int32), dev.zeros(a.bo.shape, np.int32))

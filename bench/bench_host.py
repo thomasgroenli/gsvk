@@ -2,7 +2,7 @@
 
 Stubs the queue submit, so the numbers do not depend on GPU speed or on
 other processes sharing the GPU. Reports µs per call for the identity
-forward (gsvk/_identity.py: a gsvk.Gather with one tpb) in call patterns that
+forward (gsvk.interpolate: a gsvk.Gather with one tpb) in call patterns that
 cycle through `period` distinct signatures (a recording cache with R
 entries hits only when the pattern fits in it), and the encode / histogram /
 permute entry points.
@@ -23,7 +23,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # run from a checkout
 
 import gsvk  # noqa: E402
-from gsvk import _identity, gather  # noqa: E402
+from gsvk import gather  # noqa: E402
 from gsvk import _kernel as K  # noqa: E402
 from gsvk import _ring  # noqa: E402
 
@@ -80,7 +80,7 @@ def main():
         x = dev.tensor(gsvk.pack_encoded(rng.uniform(0, extent, (n, ndim))))
         primal = dev.tensor(rng.standard_normal((extent,) * ndim + (nch,)).astype(np.float32))
         duals = [dev.zeros((n, nch)) for _ in range(max(PERIODS))]
-        calls = [lambda d=d: _identity.forward(tpb, x, primal, d) for d in duals]
+        calls = [lambda d=d: gsvk.interpolate(tpb, x, primal, d, accumulate=True) for d in duals]
         for period in PERIODS:
             i = [0]
 

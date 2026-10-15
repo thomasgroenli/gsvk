@@ -46,7 +46,7 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
   runs it.
   - `tpbs`: a list of tpbs, each a list of `Basis1D` per dim. They share
     their addressing in every dim (order, coef_period, stride, the same
-    table tensor); their pieces may differ.
+    table tensor or `table=None`, the identity); their pieces may differ.
   - `x`: `(n, ndim)` `gsvk.ENCODED`. `primal`: `(*extents, B·K)` float32:
     B groups of the program's K components, group b's channel c at b·K + c.
     The program runs once per sample and group.
@@ -71,25 +71,32 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
   sample and group, its inputs per group or shared as the gather's, and
   group b's component c scatters into channel b·K + c. `accumulate=False`
   clears `out` first, in the same submission. A masked sample adds nothing.
-- **`gsvk.reference.gather(prog, tpbs, strides, tables, x, primal, ins, k, shared)`**
-  and **`gsvk.reference.scatter(prog, ..., shape, ins, k, shared)`** are the
-  float64 oracles, on numpy arrays.
+- **`gsvk.reference.gather(prog, tpbs, x, primal, outs, ins, k, at, shared, masked)`**
+  and **`gsvk.reference.scatter(prog, tpbs, x, out, ins, k, at, accumulate, shared)`**
+  are the float64 oracles. They take the call's own arguments, tensors or
+  numpy arrays alike (a tpb's `Basis1D` may hold arrays), and return the
+  arrays the call leaves in the tensors it writes.
 
 **The identity programs** are interpolation and its transpose, what
 `gsvk.apply` did until it was pruned (CORE.md §7.5): one tpb, K = 1, so every
-channel is a group.
+channel is a group. `gsvk.interpolate` and `gsvk.spread` are these
+(`gsvk/identity.py`):
 
 ```python
+gsvk.interpolate(tpb, x, c, dual)                  # dual  = A(x) c (accumulate=True: +=)
+gsvk.spread(tpb, x, c, dual)                       # c    += Aᵀ(x) dual (accumulate=False: =)
+# the same, as programs:
 A   = gsvk.Gather(lambda E, k: [E[0][0]], components=1)              # dual  = A(x) c
 Add = gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)    # dual += A(x) c
 AT  = gsvk.Scatter(lambda d, k: {(0, 0): d[0]}, components=1)        # c    += Aᵀ(x) dual
 A([tpb], x, c, [dual], masked='keep')
 Add([tpb], x, c, [dual], ins=[dual], masked='keep')
-AT([tpb], x, c, ins=[dual])                   # accumulate=False overwrites c
+AT([tpb], x, c, ins=[dual])
 ```
 
-The spline layer (`M @ c`, `M.apply`, `M.T.apply`, `Kron`) and
-`SortPlan.apply` run these.
+A masked sample keeps its dual row in `interpolate` and adds nothing in
+`spread`. The spline layer (`M @ c`, `M.apply`, `M.T.apply`, `Kron`) runs
+them.
 
 ## 2. The program language
 

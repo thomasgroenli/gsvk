@@ -20,7 +20,6 @@ $GSVK_STRESS_OPS ops (default 300; gates use 4 x 1500). For long runs:
 from __future__ import annotations
 
 import argparse
-import inspect
 import os
 import sys
 import unittest
@@ -30,7 +29,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import apply, device_under_test, oracle_encode
+from tests.common import device_under_test, oracle_encode
 
 TOL = 2e-4
 F32 = np.float32
@@ -56,7 +55,6 @@ class Stress:
         self.counts: Counter = Counter()
         self.max_err = 0.0
         self.failures: list[str] = []
-        self.has_accumulate = 'accumulate' in inspect.signature(apply).parameters
 
     def T(self, a, dtype=None):
         a = np.asarray(a)
@@ -160,10 +158,16 @@ class Problem:
         if rng.random() < 0.3:
             table = rng.integers(-2, 3, (int(rng.integers(1, 3)), self.order)).astype(np.int32)
         b = gsvk.upload_basis(s.dev, self.rand_coef(d), int(rng.choice([1, 1, 2, -1])), table)
-        s.M[b.coefficients.uid] = b.coefficients.numpy()  # upload_basis bypasses T()
-        if b.table.uid not in s.M:
+        s.M[b.pieces.uid] = b.pieces.numpy()  # upload_basis bypasses T()
+        if b.table is not None and b.table.uid not in s.M:
             s.M[b.table.uid] = b.table.numpy()
         return b
+
+    def host_tpb(self):
+        """The tpb's host mirror, for gsvk.reference."""
+        M = self.s.M
+        return [gsvk.Basis1D(M[b.pieces.uid], b.stride, None if b.table is None
+                             else M[b.table.uid]) for b in self.tpb]
 
     def rand_x(self, n):
         return gsvk.pack_encoded(np.stack([self.s.rng.uniform(0, e, n) for e in self.ext], 1))
@@ -273,17 +277,14 @@ class Problem:
         s = self.s
         X, P, D, adjoint, acc = spec
         out = P if adjoint else D
-        if s.has_accumulate:
-            apply(self.tpb, X, P, D, adjoint=adjoint, accumulate=acc)
-        else:
-            if not acc:
-                out.zero()
-            apply(self.tpb, X, P, D, adjoint=adjoint)
+        (gsvk.spread if adjoint else gsvk.interpolate)(self.tpb, X, P, D, accumulate=acc)
         p, d = s.M[P.uid].copy(), s.M[D.uid].copy()
         if not acc:
             (p if adjoint else d)[...] = 0
-        ref.apply([s.M[b.coefficients.uid] for b in self.tpb], [b.stride for b in self.tpb],
-                  [s.M[b.table.uid] for b in self.tpb], s.M[X.uid], p, d, adjoint)
+        if adjoint:
+            p = ref.spread(self.host_tpb(), s.M[X.uid], p, d).astype(F32)
+        else:
+            d = ref.interpolate(self.host_tpb(), s.M[X.uid], p, d, accumulate=True).astype(F32)
         s.M[out.uid] = p if adjoint else d
         s.counts['apply_ad' if adjoint else 'apply_fw'] += 1
 
@@ -307,27 +308,27 @@ class Problem:
         b = self.tpb[d]
         if k < 0.3:
             a = self.rand_coef(d)
-            b.coefficients.write(a)
-            M[b.coefficients.uid] = a
+            b.pieces.write(a)
+            M[b.pieces.uid] = a
             s.hist.append(f'nd{self.ndim} coef_write d={d}')
         elif k < 0.45:
-            b.coefficients.zero()
-            M[b.coefficients.uid] = np.zeros_like(M[b.coefficients.uid])
+            b.pieces.zero()
+            M[b.pieces.uid] = np.zeros_like(M[b.pieces.uid])
             s.hist.append(f'nd{self.ndim} coef_zero d={d}')
         elif k < 0.6:
             src = self.alt[d]
-            b.coefficients.copy_(src)
-            M[b.coefficients.uid] = M[src.uid].copy()
+            b.pieces.copy_(src)
+            M[b.pieces.uid] = M[src.uid].copy()
             s.hist.append(f'nd{self.ndim} coef_copy d={d}')
         elif k < 0.7:
-            b.coefficients, self.alt[d] = self.alt[d], b.coefficients
+            b.pieces, self.alt[d] = self.alt[d], b.pieces
             s.hist.append(f'nd{self.ndim} coef_swap d={d}')
         elif k < 0.85:
             b.stride = int(s.rng.choice([1, 2, -1, 3]))
             s.hist.append(f'nd{self.ndim} stride d={d} -> {b.stride}')
         else:
             tb = b.table
-            if M.get(tb.uid) is not None and tb is not gsvk.identity_table(s.dev, self.order):
+            if tb is not None and M.get(tb.uid) is not None:
                 a = s.rng.integers(-2, 3, tb.shape).astype(np.int32)
                 tb.write(a)
                 M[tb.uid] = a
@@ -375,22 +376,22 @@ class Problem:
             d = int(s.rng.integers(self.ndim))
             b = self.tpb[d]
             X, P, D = self.xr, self.P[0], self.D[0]
-            apply(self.tpb, X, P, D)   # warm any identity-keyed cache with it
-            ref.apply([M[bb.coefficients.uid] for bb in self.tpb], [bb.stride for bb in self.tpb],
-                      [M[bb.table.uid] for bb in self.tpb], M[X.uid], M[P.uid], M[D.uid])
-            b.coefficients.free()
+            gsvk.interpolate(self.tpb, X, P, D, accumulate=True)   # warm any identity-keyed cache with it
+            M[D.uid] = ref.interpolate(self.host_tpb(), M[X.uid], M[P.uid], M[D.uid],
+                                       accumulate=True).astype(F32)
+            b.pieces.free()
             try:
-                apply(self.tpb, X, P, D)
+                gsvk.interpolate(self.tpb, X, P, D, accumulate=True)
                 s.fail('MISMATCH: apply with a freed coefficient tensor did not raise')
             except gsvk.InvalidError:
                 s.counts['freed_rejected'] += 1
-            b.coefficients = s.T(self.rand_coef(d))
+            b.pieces = s.T(self.rand_coef(d))
         s.counts['free'] += 1
 
     def op_read(self):
         rng = self.s.rng
         pools = [self.D, self.P, self.Pa, self.Dbig, [self.xe, self.xs], [self.si, self.bo],
-                 [b.coefficients for b in self.tpb]]
+                 [b.pieces for b in self.tpb]]
         pool = pools[int(rng.integers(len(pools)))]
         self.s.check(pool[int(rng.integers(len(pool)))], f'nd{self.ndim}')
 

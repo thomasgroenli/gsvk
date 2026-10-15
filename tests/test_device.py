@@ -11,7 +11,7 @@ import volkano as vk
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import apply, device_under_test, run_isolated, tent_coefficients
+from tests.common import device_under_test, host_tpb, run_isolated, tent_coefficients
 
 
 class Tensors(unittest.TestCase):
@@ -78,7 +78,7 @@ class Tensors(unittest.TestCase):
         r = run_isolated('''
             import importlib
             import numpy as np, gsvk
-            from tests.common import apply, device_under_test, random_problem, upload_tpb, expected
+            from tests.common import device_under_test, random_problem, upload_tpb, expected
             D = importlib.import_module('gsvk.device')
             dev = device_under_test()
             print('family', dev.xfer_family)
@@ -88,7 +88,7 @@ class Tensors(unittest.TestCase):
             X, P, Dt = dev.tensor(x), dev.tensor(primal), dev.zeros(dual.shape)
             for i in range(3):
                 Dt.write(dual)                       # copy engine
-                apply(tpb, X, P, Dt)                 # compute, after the write
+                gsvk.interpolate(tpb, X, P, Dt, accumulate=True)   # compute, after the write
                 got = Dt.numpy()                     # copy engine, after the apply
                 want = expected(coefs, strides, tables, x, primal, dual, False) + dual
                 assert np.abs(got - want).max() <= 2e-5 * np.abs(want).max(), i
@@ -104,25 +104,27 @@ class Tensors(unittest.TestCase):
         self.assertIn('ok', r.stdout)
 
     def test_identity_tables_close_with_the_device(self):
-        """The shared tables live on their device (fresh process: closes it)."""
+        """The identity tables the kernels bind for table=None live on their
+        device (fresh process: closes it)."""
         r = run_isolated('''
             import gsvk
+            from gsvk.basis import _identity_table
             from tests.common import device_under_test
             dev = device_under_test()
-            t = gsvk.identity_table(dev, 4)
-            assert gsvk.identity_table(dev, 4) is t
+            t = _identity_table(dev, 4)
+            assert _identity_table(dev, 4) is t
             dev.close()
             assert not dev._identity_tables
             dev2 = gsvk.device(dev.index)
-            assert gsvk.identity_table(dev2, 4) is not t
+            assert _identity_table(dev2, 4) is not t
             print('ok')
         ''', {})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('ok', r.stdout)
 
     def test_identity_table_is_read_only(self):
-        t = gsvk.identity_table(self.dev, 4)
-        self.assertTrue(t.identity)
+        from gsvk.basis import _identity_table
+        t = _identity_table(self.dev, 4)
         for op in (lambda: t.write(np.zeros((1, 4), np.int32)), t.zero,
                    lambda: t.copy_(self.dev.zeros((1, 4), np.int32))):
             with self.assertRaises(gsvk.InvalidError):
@@ -219,10 +221,10 @@ class FreedTensors(unittest.TestCase):
         dev.max_ssbo_bytes = 512  # x is 2048 bytes, dual 1024
         try:
             with self.assertRaises(gsvk.InvalidError):
-                apply([b], x, p, d)
+                gsvk.interpolate([b], x, p, d, accumulate=True)
         finally:
             dev.max_ssbo_bytes = limit
-        apply([b], x, p, d)
+        gsvk.interpolate([b], x, p, d, accumulate=True)
 
 
 class Views(unittest.TestCase):
@@ -263,16 +265,15 @@ class Views(unittest.TestCase):
         x = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 4, (16, 1))))
         primal = dev.tensor(rng.standard_normal((4, 1)).astype(np.float32))
         mid = dev.zeros((16, 1))
-        apply([tent], x, primal, mid)
+        gsvk.interpolate([tent], x, primal, mid, accumulate=True)
         x2 = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 16, (5, 1))))
         cells = gsvk.upload_basis(dev, tent_coefficients(16))
         out = dev.zeros((5, 1))
-        apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
-        want = ref.apply([tent_coefficients(16)], [1], [np.arange(2, dtype=np.int32)[None]],
-                         x2.numpy(), mid.numpy(), np.zeros((5, 1), np.float32))
+        gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
+        want = ref.interpolate([gsvk.Basis1D(tent_coefficients(16))], x2.numpy(), mid.numpy())
         np.testing.assert_allclose(out.numpy(), want, rtol=1e-6)
         mid.view((16,)).fill_(1.0)                      # a write the next apply must see
-        apply([cells], x2, mid.view((16, 1)), out, accumulate=False)
+        gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
         np.testing.assert_allclose(out.numpy(), 1.0, rtol=1e-6)
 
     def test_lifetime(self):
@@ -290,10 +291,10 @@ class Views(unittest.TestCase):
             w.view((3, 2))
 
     def test_read_only(self):
-        table = gsvk.identity_table(self.dev, 3)
+        table = self.dev.tensor(np.arange(3, dtype=np.int32)[None])
+        table.read_only = True
         v = table.view((3,))
         self.assertTrue(v.read_only)
-        self.assertFalse(v.identity)
         with self.assertRaises(gsvk.InvalidError):
             v.fill_(1)
 
@@ -405,7 +406,7 @@ class Reference(unittest.TestCase):
         c = tent_coefficients(4)
         x = gsvk.pack_encoded([[0.5], [1.5], [2.5], [3.5]])
         p = np.array([[10], [20], [30], [40]], np.float32)
-        out = ref.apply([c], [1], [np.array([[0, 1]], np.int32)], x, p, np.zeros((4, 1), np.float32))
+        out = ref.interpolate(host_tpb([c], [1], [np.array([[0, 1]], np.int32)]), x, p)
         np.testing.assert_allclose(out[:, 0], [15, 25, 35, 25])
 
     def test_adjoint_is_transpose(self):
@@ -415,8 +416,8 @@ class Reference(unittest.TestCase):
         x = gsvk.pack_encoded(np.stack([rng.uniform(0, 5, 200), rng.uniform(0, 4, 200)], 1))
         p = rng.standard_normal((5, 4, 2)).astype(np.float32)
         d = rng.standard_normal((200, 2)).astype(np.float32)
-        Ap = ref.apply(coefs, [1, 1], tables, x, p, np.zeros_like(d))
-        Atd = ref.apply(coefs, [1, 1], tables, x, np.zeros_like(p), d, adjoint=True)
+        Ap = ref.interpolate(host_tpb(coefs, [1, 1], tables), x, p)
+        Atd = ref.spread(host_tpb(coefs, [1, 1], tables), x, np.zeros_like(p), d)
         self.assertAlmostEqual(float((Ap * d).sum()), float((p * Atd).sum()), places=2)
 
 

@@ -1,6 +1,6 @@
 """Compile-time pipeline statistics of the identity programs' variants
-(gsvk/_identity.py: the gather and the scatter with one tpb, K = 1),
-without dispatching.
+(gsvk.interpolate and gsvk.spread: the gather and the scatter with one
+tpb, K = 1), without dispatching.
 
 Uses VK_KHR_pipeline_executable_properties to report what the driver's
 compiler produced for the variant a call would take: on NVIDIA, Register
@@ -54,7 +54,7 @@ def main():
 
     import numpy as np
     import gsvk
-    from gsvk import _identity, gather
+    from gsvk import gather, identity
     from gsvk._abi import PROG_SPEC_FIELDS
     from gsvk._kernel import kernel_for
     from gsvk._progkernel import prog_kernel_for
@@ -78,9 +78,9 @@ def main():
             x = dev.zeros((args.n_samples, nd), gsvk.ENCODED)   # shapes only: no data read
         field = dev.zeros((extent,) * nd + (ch,))
         if adjoint:
-            prog, kind, widths, grouped = _identity._T, 'scatter', [1], 1
+            prog, kind, widths, grouped = identity._T, 'scatter', [1], 1
         else:
-            prog, kind, widths, grouped = _identity._PUT, 'gather', [], 0
+            prog, kind, widths, grouped = identity._PUT, 'gather', [], 0
         p = gather._prepare(prog, kind, k, pk, [tpb], x, field, widths, grouped, (), 0, False)
         v = p.variant
         label = f'{nd}D {"adj" if adjoint else "fwd"} {ch:3d}ch {spc:g}spc'

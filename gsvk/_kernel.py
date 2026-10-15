@@ -65,7 +65,7 @@ from ._ring import (
     _vkCmdFillBuffer,
 )
 from ._vk import check, device_command, void_ptr
-from .basis import bucket_count
+from .basis import bucket_count, table_of
 from .device import _READBACK_FLAGS, Device, Tensor, _bump
 from .errors import InvalidError, UnsupportedError
 from .order import window_starts
@@ -619,7 +619,8 @@ class Kernel:
         counts alone."""
         ndim = len(tpb)
         key = (x_encoded.uid, x_encoded.version, tuple(primal.shape[:ndim]),
-               tuple([(b.stride, b.table.uid, b.table.version) for b in tpb]), tuple(windows))
+               tuple([(b.stride, b.order) if b.table is None else
+                      (b.stride, b.table.uid, b.table.version) for b in tpb]), tuple(windows))
         cache = self._order_cache
         got = cache.get(key)
         if got is not None:
@@ -650,7 +651,8 @@ class Kernel:
         cells = math.prod(int(e) for e in primal.shape[:len(tpb)])
         if cells * 4 * n_channels <= knobs.residency_limit(l2, combos):
             return 0
-        keys = math.prod(b.table.shape[0] * int(e) for b, e in zip(tpb, primal.shape))
+        keys = math.prod((1 if b.table is None else b.table.shape[0]) * int(e)
+                         for b, e in zip(tpb, primal.shape))
         if keys > ORDER_MAX_KEYS:
             return 0
         steps = knobs.residency_steps(wg_size)
@@ -674,7 +676,7 @@ class Kernel:
         dev = self.dev
         ndim, n = len(tpb), x_encoded.shape[0]
         pext = [int(e) for e in primal_shape[:ndim]]
-        tables = [b.table for b in tpb]
+        tables = [table_of(b, dev) for b in tpb]
         tper = [t.shape[0] for t in tables]
         keys = math.prod(tp * pe for tp, pe in zip(tper, pext))
         cells = math.prod(pext)

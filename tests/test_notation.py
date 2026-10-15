@@ -19,18 +19,15 @@ TOL = 2e-5
 
 
 def reference_forward(space, x_encoded, c):
-    """f(x) from gsvk.reference.apply, NaN where a position is masked."""
-    want = ref.apply([s.pieces.astype(np.float32) for s in space], [s.stride for s in space],
-                     [s.table for s in space], x_encoded, c.copy(),
-                     np.zeros((len(x_encoded), c.shape[-1]), np.float32))
+    """f(x) from gsvk.reference.interpolate (a Space's dims are bases), NaN
+    where a position is masked."""
+    want = ref.interpolate(list(space), x_encoded, c)
     want[np.isnan(x_encoded['frac']).any(axis=1)] = np.nan
     return want
 
 
 def reference_adjoint(space, x_encoded, r):
-    return ref.apply([s.pieces.astype(np.float32) for s in space], [s.stride for s in space],
-                     [s.table for s in space], x_encoded,
-                     np.zeros((*space.shape, r.shape[-1]), np.float32), r.copy(), True)
+    return ref.spread(list(space), x_encoded, np.zeros((*space.shape, r.shape[-1])), r)
 
 
 @contextlib.contextmanager
@@ -194,7 +191,9 @@ class Fill(unittest.TestCase):
         with self.assertRaises(gsvk.InvalidError):
             dev.empty((2, 1), gsvk.ENCODED).fill_(0)
         with self.assertRaises(gsvk.InvalidError):
-            gsvk.identity_table(dev, 3).fill_(1)       # read-only
+            ro = dev.zeros((3,))
+            ro.read_only = True
+            ro.fill_(1)                                # read-only
         with dev.capture():
             u = dev.empty((3,))
             u.fill_(1.5)

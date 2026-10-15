@@ -251,8 +251,9 @@ nothing of spaces; docs/CORE.md §2). That gives three things:
 - **Shared uploads.** Dims with byte-identical pieces, tables or knots share
   one tensor: the same builder on the same knot vector in 4 dims uploads its
   pieces and knots once.
-- **Identity tables** come from `gsvk.identity_table`. It already shares one
-  per `(device, order)` and lets the walk skip the table load (`SPEC_IDENTITY_MASK`).
+- **Identity tables** are no table: a dim with the identity layout gets
+  `Basis1D(table=None)`, which the walk addresses without a table load
+  (`SPEC_IDENTITY_MASK`).
 
 `x @ A` and `A @ c` call `on` themselves. It stays public for callers who mix
 the space layer with their own gsvk.Gather / gsvk.Scatter programs.
@@ -263,8 +264,8 @@ the space layer with their own gsvk.Gather / gsvk.Scatter programs.
 encoded positions in the caller's order, and both directions run unsorted:
 - **Forward:** needs no permutes.
 - **Adjoint:** scatters without the grouped scatter (TUNING §1.11). README
-  "When sorting pays" measures it at 0.86 ms against 0.19 ms through
-  `plan.apply` (1D, 1000 cells), and 4.50 ms against 0.89 ms (3D, 16³ cells).
+  "When sorting pays" measures it at 0.86 ms against 0.19 ms through a
+  sort's permutes (1D, 1000 cells), and 4.50 ms against 0.89 ms (3D, 16³ cells).
 - **`M.update(x_new)`** re-encodes in place. `M.x_encoded` holds the
   positions; `M.dx(d, k)` is the derivative's matrix on that same tensor, so
   an update moves the whole bundle.

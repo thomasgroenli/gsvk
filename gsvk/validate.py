@@ -89,14 +89,16 @@ def validate_tpb(tpb):
         raise NdimError(f'tpb: {len(tpb)} > MAX_NDIM={MAX_NDIM}')
     device = None
     for d, b in enumerate(tpb):
-        c = _tensor(b.coefficients, f'tpb[{d}].coefficients')
+        c = _tensor(b.pieces, f'tpb[{d}].pieces')
         if c.ndim != 3:
-            raise NdimError(f'tpb[{d}].coefficients: ndim {c.ndim} != 3')
+            raise NdimError(f'tpb[{d}].pieces: ndim {c.ndim} != 3')
         if c.shape[0] < 1:
-            raise InvalidError(f'tpb[{d}].coefficients: coef_period < 1')
-        _dtype(c, _F32, f'tpb[{d}].coefficients')
+            raise InvalidError(f'tpb[{d}].pieces: coef_period < 1')
+        _dtype(c, _F32, f'tpb[{d}].pieces')
+        device = device or c.device
+        _on(c, device, f'tpb[{d}].pieces')
         if b.table is None:
-            raise InvalidError(f'tpb[{d}].table: missing')
+            continue
         tb = _tensor(b.table, f'tpb[{d}].table')
         if tb.ndim != 2:
             raise NdimError(f'tpb[{d}].table: ndim {tb.ndim} != 2')
@@ -106,12 +108,10 @@ def validate_tpb(tpb):
             raise ShapeError(f'tpb[{d}].table: width {tb.shape[1]} != order {c.shape[1]}')
         _dtype(tb, _I32, f'tpb[{d}].table')
         if tb.device is not c.device:
-            raise DeviceMismatchError(f'tpb[{d}]: table and coefficients on different devices')
-        device = device or c.device
-        _on(c, device, f'tpb[{d}].coefficients')
-    _fits_total([b.coefficients for b in tpb], device, 'tpb[*].coefficients')
-    _fits_total([b.table for b in tpb], device, 'tpb[*].table')
-    combos = math.prod(b.coefficients.shape[1] for b in tpb)
+            raise DeviceMismatchError(f'tpb[{d}]: table and pieces on different devices')
+    _fits_total([b.pieces for b in tpb], device, 'tpb[*].pieces')
+    _fits_total([b.table for b in tpb if b.table is not None], device, 'tpb[*].table')
+    combos = math.prod(b.pieces.shape[1] for b in tpb)
     if combos > _I32_MAX:
         raise InvalidError(f'tpb: Π(order) = {combos} combos per sample > INT32_MAX')
     return device

@@ -458,7 +458,7 @@ class Device:
         #: cached validations recheck liveness only after it changes.
         self.free_epoch = 0
         self.kernel = None  # set lazily by gsvk.kernel
-        self._identity_tables: dict[int, 'Tensor'] = {}   # order -> shared LOOKBACK table
+        self._identity_tables: dict[int, 'Tensor'] = {}   # order -> basis._identity_table
         # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
         # every tensor its own allocation, as before). Ranges return to it
         # when the graveyard reaps a tensor.
@@ -1269,7 +1269,6 @@ class Tensor:
         #: cell shared with every view of the allocation (see view).
         self._ver = [0]
         self._base = None   # the tensor this is a view of
-        self.identity = False   # the shared identity table (basis.identity_table)
         self.read_only = False
         if device.closed:
             raise InvalidError(f'device {device.index} is closed')
@@ -1334,7 +1333,6 @@ class Tensor:
         v.uid = next(_uids)
         v._ver = self._ver
         v._base = self._base or self
-        v.identity = False
         v.read_only = self.read_only
         v._host = self._host
         v.buffer, v.memory = self.buffer, self.memory

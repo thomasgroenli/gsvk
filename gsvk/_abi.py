@@ -47,8 +47,8 @@ def pack_x_col(perm) -> dict[str, int]:
 
 
 def pack_identity_mask(identity) -> int:
-    """Spec id 10 (SPEC_IDENTITY_MASK): bit d set where dim d's table is the
-    shared identity table. Signed int32."""
+    """Spec id 10 (SPEC_IDENTITY_MASK): bit d set where dim d's basis has the
+    identity table (``table=None``). Signed int32."""
     return _int32(sum(1 << d for d, i in enumerate(identity) if i))
 
 # The walk's meta UBO (binding 5, std430): 4 scalars (n_samples,

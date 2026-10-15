@@ -15,8 +15,8 @@ from gsvk import reference as ref
 from gsvk._trace import Graph
 from gsvk.errors import InvalidError
 
-ONE = [np.ones((1, 1, 1), np.float32)]
-TWO = [2 * np.ones((1, 1, 1), np.float32)]
+ONE = [gsvk.Basis1D(np.ones((1, 1, 1), np.float32))]          # host tpbs: one dim, order 1
+TWO = [gsvk.Basis1D(2 * np.ones((1, 1, 1), np.float32))]
 
 
 def host(fn, E, P, tpbs=1, k=()):
@@ -25,8 +25,8 @@ def host(fn, E, P, tpbs=1, k=()):
     n = len(E)
     g = gsvk.Gather(fn, components=1, k=k)
     x = gsvk.pack_encoded(np.arange(n, dtype=np.float64)[:, None])
-    return ref.gather(g, [ONE, TWO][:tpbs], [1], [np.zeros((1, 1), np.int32)], x,
-                      np.asarray(E, np.float64)[:, None], ins=[np.asarray(P, np.float64)])[0]
+    return ref.gather(g, [ONE, TWO][:tpbs], x, np.asarray(E, np.float64)[:, None],
+                      ins=[np.asarray(P, np.float64)])[0]
 
 
 class Values(unittest.TestCase):

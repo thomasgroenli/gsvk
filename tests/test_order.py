@@ -10,7 +10,7 @@ import numpy as np
 
 import gsvk
 from gsvk import reference as ref
-from tests.common import apply, device_under_test, knob_env, upload_tpb
+from tests.common import device_under_test, host_tpb, knob_env, upload_tpb
 
 
 def encoded(intervals, rng, nan_every=0):
@@ -50,7 +50,7 @@ class OrderStats(unittest.TestCase):
         coefs = [np.ones((e, o, 1), np.float32) for e, o in zip(extents, orders)]
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         got = gsvk.order_stats(tpb, self.dev.tensor(x), primal_extents, windows, starts)
-        want = ref.order_stats(x, strides, tables, primal_extents, windows, starts)
+        want = ref.order_stats(tpb, x, primal_extents, windows, starts)
         self.assertEqual((got.n_samples, got.pairs, got.changes, got.windows, got.starts),
                          (want.n_samples, want.pairs, want.changes, want.windows, want.starts))
         np.testing.assert_array_equal(got.distinct, want.distinct)
@@ -103,7 +103,7 @@ class OrderStats(unittest.TestCase):
                     dual = np.zeros((n, 2), np.float32)
                     dual[start:start + length] = 1
                     P = self.dev.zeros(pext + (2,))
-                    apply(tpb, X, P, self.dev.tensor(dual), adjoint=True)
+                    gsvk.spread(tpb, X, P, self.dev.tensor(dual))
                     touched = int((P.numpy() != 0).any(axis=-1).sum())
                     self.assertEqual(got.working_set[0, j], touched)
 
@@ -201,8 +201,8 @@ class OrderStats(unittest.TestCase):
         dual = rng.standard_normal((500, 3)).astype(np.float32)
         tpb = upload_tpb(dev, coefs, [0, 0], tables)
         primal = dev.zeros((2, 2, 3))
-        apply(tpb, dev.tensor(x), primal, dev.tensor(dual), adjoint=True)
-        want = ref.apply(coefs, [0, 0], tables, x, np.zeros((2, 2, 3), np.float32), dual, True)
+        gsvk.spread(tpb, dev.tensor(x), primal, dev.tensor(dual))
+        want = ref.spread(host_tpb(coefs, [0, 0], tables), x, np.zeros((2, 2, 3), np.float32), dual)
         np.testing.assert_allclose(primal.numpy(), want, rtol=1e-5, atol=1e-4)
 
     def test_validation(self):

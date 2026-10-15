@@ -44,7 +44,8 @@ def program_gather(c, names):
 
 
 def oracle_args(c):
-    return c.coefs, c.strides, c.tables, c.x_np
+    """The case's tpbs and positions, host-side, for gsvk.reference."""
+    return c.host_tpbs, c.x_np
 
 
 class Oracle(unittest.TestCase):
@@ -80,7 +81,7 @@ class Oracle(unittest.TestCase):
                 ins_np = [want[0].astype(np.float32)]
                 self.assertTrue(lin.linear)
                 self.assertLess(rel_err(out.numpy(), ref.scatter(lin, *oracle_args(c),
-                                                                 c.primal.shape, ins=ins_np)), tol)
+                                                                 np.zeros(c.primal.shape), ins=ins_np)), tol)
                 C = c.C
                 sqr = gsvk.Scatter(
                     lambda r_, k: [r_[i % M] for i in range(len(jet))], components=C,
@@ -89,7 +90,7 @@ class Oracle(unittest.TestCase):
                 self.assertFalse(sqr.linear)
                 sqr(c.tpbs, c.x, out, ins=[r], accumulate=False)
                 self.assertLess(rel_err(out.numpy(), ref.scatter(sqr, *oracle_args(c),
-                                                                 c.primal.shape, ins=ins_np)), tol)
+                                                                 np.zeros(c.primal.shape), ins=ins_np)), tol)
 
 
 class LeastSquares(unittest.TestCase):
@@ -169,7 +170,7 @@ class LeastSquares(unittest.TestCase):
                 self.assertLess(abs(uHv - float((Ju * Jv).sum())),
                                 1e-4 * np.abs(hv.numpy()).sum() * np.abs(u).max())
                 Sh = ref.gather(fwd, *oracle_args(c), c.primal, ins=[c.pay_np], k=c.consts)[0]
-                want = ref.scatter(diag, *oracle_args(c), c.primal.shape,
+                want = ref.scatter(diag, *oracle_args(c), np.zeros(c.primal.shape),
                                    ins=[Sh, c.pay_np], k=c.consts)
                 self.assertLess(rel_err(dg.numpy(), want), tol)
                 self.assertTrue((dg.numpy() >= 0).all())
@@ -200,7 +201,7 @@ class Semantics(unittest.TestCase):
         o = dev.zeros(c.primal.shape)
         s(c.tpbs, c.x, o, ins=[dev.tensor(pay)], accumulate=False)
         self.assertTrue(np.isfinite(o.numpy()).all())
-        want = ref.scatter(s, *oracle_args(c), c.primal.shape, ins=[np.nan_to_num(pay)])
+        want = ref.scatter(s, *oracle_args(c), np.zeros(c.primal.shape), ins=[np.nan_to_num(pay)])
         self.assertLess(rel_err(o.numpy(), want), TOL)
 
     def test_three_inputs_two_outputs_and_aliasing(self):
@@ -225,7 +226,7 @@ class Semantics(unittest.TestCase):
         out = dev.zeros(c.primal.shape)
         s(c.tpbs, c.x, out, ins=[ta, tb, td])
         s(c.tpbs, c.x, out, ins=[ta, tb, td])               # accumulates
-        want = 2 * ref.scatter(s, *oracle_args(c), c.primal.shape, ins=[a, b, d])
+        want = 2 * ref.scatter(s, *oracle_args(c), np.zeros(c.primal.shape), ins=[a, b, d])
         self.assertLess(rel_err(out.numpy(), want), TOL)
 
     def test_scalar_slots(self):
@@ -253,15 +254,14 @@ class Semantics(unittest.TestCase):
         dev = self.dev
         c, _, _ = case(dev, '1d_data', extents=(5,), n=300, variants=[[0]])
         tab = dev.tensor(np.array([[0, 1, 2, 3]], np.int32))
-        tpbs = [[gsvk.Basis1D(c.tpbs[0][0].coefficients, 1, tab)]]
+        tpbs = [[gsvk.Basis1D(c.tpbs[0][0].pieces, 1, tab)]]
         s = gsvk.Scatter(lambda p, k: [p[0], p[1]], components=2,
                          tap=lambda G, w, k: [(G[0] * w[0]) ** 2, G[1] * w[0] * w[0]])
         out = dev.zeros((5, 2))
         for rows in ([[0, 1, 2, 3]], [[0, 1, 0, 2]], [[4, 4, 4, 4]]):
             tab.write(np.array(rows, np.int32))
             s(tpbs, c.x, out, ins=[c.payload], accumulate=False)
-            want = ref.scatter(s, [[c.coefs[0][0]]], [1], [np.array(rows, np.int32)], c.x_np,
-                               (5, 2), ins=[c.pay_np])
+            want = ref.scatter(s, tpbs, c.x_np, np.zeros((5, 2)), ins=[c.pay_np])
             self.assertLess(rel_err(out.numpy(), want), TOL, rows)
 
     def test_capture_and_replay(self):
@@ -284,11 +284,11 @@ class Semantics(unittest.TestCase):
             want = ref.gather(g, *oracle_args(c), prim, ins=[c.pay_np], k=c.consts)[0]
             self.assertLess(rel_err(r.numpy(), want), TOL)
             self.assertLess(rel_err(out.numpy(), ref.scatter(
-                s, *oracle_args(c), prim.shape, ins=[want.astype(np.float32)])), TOL)
+                s, *oracle_args(c), np.zeros(prim.shape), ins=[want.astype(np.float32)])), TOL)
             P.write((prim * 0.9).astype(np.float32))
             if step == 1:
                 new = rng.standard_normal(c.coefs[1][0].shape).astype(np.float32)
-                c.tpbs[1][0].coefficients.write(new)
+                c.tpbs[1][0].pieces.write(new)
                 c.coefs[1][0][...] = new
             cg.replay()
 
@@ -361,7 +361,7 @@ class Groups(unittest.TestCase):
                 for sc in (lin, sqr):
                     sc(c.tpbs, c.x, out, ins=[r], accumulate=False)
                     self.assertLess(rel_err(out.numpy(), ref.scatter(
-                        sc, *oracle_args(c), c.primal.shape, ins=ins_np)), tol)
+                        sc, *oracle_args(c), np.zeros(c.primal.shape), ins=ins_np)), tol)
 
     def test_shared_inputs(self):
         """An input the groups share is (n, w): read by every group's row."""
@@ -392,7 +392,7 @@ class Groups(unittest.TestCase):
                                  tap=tap)
             o = dev.zeros(c.primal.shape)
             s(c.tpbs, c.x, o, ins=[c.payload, q], shared=[1], accumulate=False)
-            want = ref.scatter(s, *oracle_args(c), c.primal.shape, ins=[c.pay_np, q_np],
+            want = ref.scatter(s, *oracle_args(c), np.zeros(c.primal.shape), ins=[c.pay_np, q_np],
                                shared=[1])
             self.assertLess(rel_err(o.numpy(), want), TOL)
 
@@ -413,38 +413,34 @@ class Groups(unittest.TestCase):
 
 
 class Identity(unittest.TestCase):
-    """The identity programs (gsvk/_identity.py), what the spline layer, Kron
-    and SortPlan run: the gather of E plus the output row (masked rows kept)
-    accumulating, of E alone overwriting, the default-tap scatter of the row
-    the transpose; against the float64 oracle of A(x)."""
+    """gsvk.interpolate and gsvk.spread, the identity programs the spline
+    layer and Kron run: the gather of E plus the output row (masked rows
+    kept) accumulating, of E alone overwriting, the default-tap scatter of
+    the row the transpose; against the float64 oracle of A(x)."""
 
     @classmethod
     def setUpClass(cls):
         cls.dev = device_under_test()
 
     def test_against_oracle(self):
-        from gsvk import _identity
         dev = self.dev
         for name, C in (('1d_data', 1), ('1d_data', 37), ('2d_nonlinear', 4), ('3d_ns', 32),
                         ('2d_tables_nan', 19), ('2d_unsorted', 3), ('1d_wrap', 5),
                         ('3d_order1', 8), ('32d_order1', 6), ('8d', 2)):
             with self.subTest(name, C=C):
                 c, tol, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
-                tpb, coefs = c.tpbs[0], c.coefs[0]
+                tpb, host = c.tpbs[0], c.host_tpbs[0]
                 p0 = (0.5 * rng.standard_normal((*c.primal.shape[:-1], C))).astype(np.float32)
                 d0 = rng.standard_normal((c.n, C)).astype(np.float32)
-                fwd = ref.apply(coefs, c.strides, c.tables, c.x_np, p0, np.zeros_like(d0), False)
-                adj = ref.apply(coefs, c.strides, c.tables, c.x_np, np.zeros_like(p0), d0, True)
-                nan = np.isnan(gsvk.unpack_encoded(c.x_np)).any(axis=1)
                 P = dev.tensor(p0)
                 for accumulate in (True, False):
                     d = dev.tensor(d0)
-                    _identity.forward(tpb, c.x, P, d, accumulate=accumulate)
-                    want = d0 + fwd if accumulate else np.where(nan[:, None], d0, fwd)
+                    gsvk.interpolate(tpb, c.x, P, d, accumulate=accumulate)
+                    want = ref.interpolate(host, c.x_np, p0, d0, accumulate=accumulate)
                     self.assertLess(rel_err(d.numpy(), want), tol, ('fwd', accumulate))
                     p = dev.tensor(p0)
-                    _identity.transpose(tpb, c.x, p, dev.tensor(d0), accumulate=accumulate)
-                    want = p0 + adj if accumulate else adj
+                    gsvk.spread(tpb, c.x, p, dev.tensor(d0), accumulate=accumulate)
+                    want = ref.spread(host, c.x_np, p0, d0, accumulate=accumulate)
                     self.assertLess(rel_err(p.numpy(), want), tol, ('adj', accumulate))
 
 
@@ -524,7 +520,7 @@ class Validation(unittest.TestCase):
               dev.zeros((1,) * n33 + (2,)), [out], **ok)
         with self.assertRaisesRegex(NdimError, 'dims'):
             g([c.tpbs[0][:1]], c.x, P, [out], **ok)
-        bad = [[c.tpbs[0][0], gsvk.Basis1D(c.tpbs[0][1].coefficients, 1,
+        bad = [[c.tpbs[0][0], gsvk.Basis1D(c.tpbs[0][1].pieces, 1,
                                            dev.tensor(np.arange(3, dtype=np.int32)[None]))]]
         g2 = gsvk.Gather(lambda E, p, k: [E[0][0] + E[1][0]], components=2)
         with self.assertRaisesRegex(InvalidError, 'share their addressing'):
@@ -608,22 +604,21 @@ class Knobs(unittest.TestCase):
             for s in (lin, sqr):
                 s(c.tpbs, c.x, out, ins=[r], accumulate=False)
                 errs_s.append(rel_err(out.numpy(), ref.scatter(s, *oracle_args(c),
-                                                               c.primal.shape, ins=ins_np)))
+                                                               np.zeros(c.primal.shape), ins=ins_np)))
             note()
             worst = keep(worst, errs, f'{{name}}/{{B}}')
             worst_s = keep(worst_s, errs_s, f'{{name}}/{{B}}')
-        from gsvk import _identity
         for name, C in (('2d_tables_nan', 57), ('3d_ns', 8), ('32d_order1', 5)):
             c, _, rng = case(dev, name, variants=[CASES[name]['variants'][0]])
-            tpb, coefs = c.tpbs[0], c.coefs[0]
+            tpb = c.tpbs[0]
             p0 = (0.5 * rng.standard_normal((*c.primal.shape[:-1], C))).astype(np.float32)
             d0 = rng.standard_normal((c.n, C)).astype(np.float32)
             gd, pg = dev.tensor(d0), dev.zeros(p0.shape)
-            _identity.forward(tpb, c.x, dev.tensor(p0), gd)
-            _identity.transpose(tpb, c.x, pg, dev.tensor(d0))
+            gsvk.interpolate(tpb, c.x, dev.tensor(p0), gd, accumulate=True)
+            gsvk.spread(tpb, c.x, pg, dev.tensor(d0))
             note()
-            fwd = ref.apply(coefs, c.strides, c.tables, c.x_np, p0, np.zeros_like(d0), False)
-            adj = ref.apply(coefs, c.strides, c.tables, c.x_np, np.zeros_like(p0), d0, True)
+            fwd = ref.interpolate(c.host_tpbs[0], c.x_np, p0)
+            adj = ref.spread(c.host_tpbs[0], c.x_np, np.zeros_like(p0), d0)
             worst = keep(worst, [rel_err(gd.numpy(), d0 + fwd)], f'{{name}}/identity')
             worst_s = keep(worst_s, [rel_err(pg.numpy(), adj)], f'{{name}}/identity')
         print('WORST', *worst)

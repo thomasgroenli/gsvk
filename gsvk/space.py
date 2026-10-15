@@ -19,7 +19,7 @@ import weakref
 
 import numpy as np
 
-from .basis import Axis, Basis1D, identity_table
+from .basis import Axis, Basis1D
 from .device import Device, Tensor
 from .errors import InvalidError, NdimError, ShapeError
 from ._reference_builders import _derivative_order, unreached
@@ -444,7 +444,7 @@ class Space:
         Uploads are kept per device, weakly on each :class:`Space1D`, so
         repeated calls give the same tensors and the recording caches stay
         warm. Dims with byte-identical knots, pieces or tables share one
-        tensor, and an identity table is :func:`gsvk.identity_table`'s.
+        tensor; a dim with the identity table has none (``table=None``).
         The tensors are read-only. The first call for a dim uploads, which
         is a host transfer: not inside a capture."""
         with _lock:
@@ -477,12 +477,12 @@ def _alive(*tensors) -> bool:
 def _on(dev: Device, s: Space1D) -> tuple[Axis, Basis1D]:
     spaces, _ = _caches(dev)
     e = spaces.get(s)
-    if e is not None and _alive(e[0].kv, e[1].coefficients, e[1].table):
+    if e is not None and _alive(e[0].kv, e[1].pieces) and (e[1].table is None
+                                                           or e[1].table.alive):
         return e
     axis = Axis(_shared(dev, 'kv', np.asarray(s.kv.base, np.float32)))
     coefs = _shared(dev, 'pieces', s.pieces.astype(np.float32))
-    table = (identity_table(dev, s.order) if s.identity
-             else _shared(dev, 'table', s.table))
+    table = None if s.identity else _shared(dev, 'table', s.table)
     e = spaces[s] = (axis, Basis1D(coefs, s.stride, table))
     return e
 

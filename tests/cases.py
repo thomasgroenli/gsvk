@@ -114,14 +114,15 @@ def make_case(dev, rng, extents, orders, C, n, variants, program, P=0, consts=No
     """Random pieces per (dim, variant) (variant v has degp1 max(1, 4 - v)
     unless degp1 is given), shared addressing, random positions (sorted by
     cell unless sort=False). Returns a namespace: tpbs, x, payload (tensors
-    or None), primal (array), program, consts, and the oracle's coefs,
-    strides, tables, x and payload arrays."""
+    or None), primal (array), program, consts, and the oracle's host_tpbs
+    (Basis1D over numpy arrays), coefs, strides, tables, x and payload
+    arrays."""
     ndim = len(extents)
     strides = strides or [1] * ndim
     tabs = tables or [np.arange(o, dtype=np.int32)[None] for o in orders]
-    ttab = [gsvk.identity_table(dev, orders[d]) if tables is None else dev.tensor(tabs[d])
-            for d in range(ndim)]
-    pieces, bases = {}, {}
+    ttab = [None if tables is None else dev.tensor(tabs[d]) for d in range(ndim)]
+    htab = [None if tables is None else tabs[d] for d in range(ndim)]
+    pieces, bases, host = {}, {}, {}
     for row in variants:
         for d, v in enumerate(row):
             if (d, v) not in pieces:
@@ -129,6 +130,7 @@ def make_case(dev, rng, extents, orders, C, n, variants, program, P=0, consts=No
                 pieces[(d, v)] = rng.standard_normal(
                     (extents[d] if d % 2 == 0 else 1, orders[d], g)).astype(np.float32)
                 bases[(d, v)] = gsvk.Basis1D(dev.tensor(pieces[(d, v)]), strides[d], ttab[d])
+                host[(d, v)] = gsvk.Basis1D(pieces[(d, v)], strides[d], htab[d])
     xw = np.stack([rng.uniform(x_lo * e, e, n) for e in extents], 1)
     if nan:
         xw[rng.random(n) < nan, 0] = np.nan
@@ -141,6 +143,7 @@ def make_case(dev, rng, extents, orders, C, n, variants, program, P=0, consts=No
         x=dev.tensor(x), payload=None if pay is None else dev.tensor(pay),
         primal=(0.5 * rng.standard_normal((*extents, C))).astype(np.float32),
         program=program, consts=dict(consts or {}), C=C, n=n, P=P, B=1,
+        host_tpbs=[[host[(d, v)] for d, v in enumerate(row)] for row in variants],
         coefs=[[pieces[(d, v)] for d, v in enumerate(row)] for row in variants],
         strides=strides, tables=tabs, x_np=x, pay_np=pay)
 

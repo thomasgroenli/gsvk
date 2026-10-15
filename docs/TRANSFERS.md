@@ -332,6 +332,8 @@ Ruled 2026-10-09: the recommendations, as written.
    the two agree to 1.6e-14 on periodic, clamped and ghost B-spline pairs.*
 4. **Coarsening:** none; `refine` only.
 5. **`Kron`'s implementation:** per-axis apply.
-6. **Pass order:** measured once per `Kron`, device and channel count, on
-   its first apply outside a capture (both orders, interleaved, the fastest
-   of three calls each); ascending until then.
+6. **Pass order:** ascending, unless `K.tune(src)` has measured both
+   orders for the device, input shape and channel count (interleaved, the
+   fastest of three calls each). *Changed 2026-10-15: the first apply
+   measured it, silently waiting on the device; the measurement is
+   explicit now, and rowsolve's BPX calls it at setup.*

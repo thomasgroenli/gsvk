@@ -21,8 +21,8 @@ import gsvk._kernel
 import gsvk._pipeline
 import gsvk._progkernel
 import gsvk.gather
-from gsvk import _identity, knobs
-from tests.common import (apply, device_under_test, expected, knob_env, random_problem, rel_err,
+from gsvk import identity, knobs
+from tests.common import (device_under_test, expected, knob_env, random_problem, rel_err,
                           reset_knobs, run_isolated, upload_tpb)
 
 
@@ -40,9 +40,9 @@ class Knobs(unittest.TestCase):
         tpb = upload_tpb(dev, coefs, strides, tables)
         X = dev.tensor(x)
         D = dev.zeros(dual.shape)
-        apply(tpb, X, dev.tensor(primal), D)
+        gsvk.interpolate(tpb, X, dev.tensor(primal), D, accumulate=True)
         P = dev.zeros(primal.shape)
-        apply(tpb, X, P, dev.tensor(dual), adjoint=True)
+        gsvk.spread(tpb, X, P, dev.tensor(dual))
         gsvk.wait_idle()
         self.assertLess(rel_err(D.numpy(), expected(coefs, strides, tables, x, primal, dual, False)), 2e-5)
         self.assertLess(rel_err(P.numpy(), expected(coefs, strides, tables, x, primal, dual, True)), 2e-5)
@@ -200,7 +200,7 @@ class Knobs(unittest.TestCase):
                     gsvk._pipeline._load_spv(name)), 0)
             pk = gsvk.gather.prog_kernel_for(k)
             ca = gsvk._abi.PROG_SPEC_FIELDS.index('cluster_add')
-            variants = _identity._T._slots[pk].variants
+            variants = identity._T._slots[pk].variants
             self.assertTrue(variants)
             self.assertTrue(all(spec[ca] == 0 for spec in variants))
 
@@ -233,7 +233,7 @@ class Knobs(unittest.TestCase):
             tpb, X, coefs, strides, tables, x, primal, dual = self.probe()
             D2 = self.dev.zeros(dual.shape)
             for _ in range(9):
-                apply(tpb, X, self.dev.tensor(primal), D2)
+                gsvk.interpolate(tpb, X, self.dev.tensor(primal), D2, accumulate=True)
             gsvk.wait_idle()
             want = 9 * expected(coefs, strides, tables, x, primal, dual, False)
             self.assertLess(rel_err(D2.numpy(), want), 2e-5)
@@ -249,7 +249,7 @@ class Knobs(unittest.TestCase):
             n = gsvk._progkernel.PROG_RECORDINGS  # each call misses: up to n in flight
             for _ in range(10 * n):
                 d = dev.empty(dual.shape)
-                apply(tpb, X, P, d)
+                gsvk.interpolate(tpb, X, P, d, accumulate=True)
                 del d
             self.assertLessEqual(len(dev._graveyard), n + 2)
             gsvk.wait_idle()
@@ -260,7 +260,7 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GS_VK_TUNED_ASYNC': '0'}):
             tpb, X, *_, primal, dual = self.probe()
             D = self.dev.zeros(dual.shape)
-            apply(tpb, X, self.dev.tensor(primal), D)
+            gsvk.interpolate(tpb, X, self.dev.tensor(primal), D, accumulate=True)
             self.assertEqual(self.dev.completed_value(), self.dev.last_signal)
 
     def test_wait_modes(self):
@@ -308,7 +308,7 @@ class KnobsFreshProcess(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             r = run_isolated('''
 import numpy as np, gsvk
-from gsvk import _identity, knobs
+from gsvk import identity, knobs
 from tests.common import device_under_test
 assert knobs.async_dispatch()
 dev = device_under_test()
