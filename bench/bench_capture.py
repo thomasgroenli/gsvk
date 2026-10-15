@@ -99,12 +99,12 @@ def solve(gn, S, g, d, x, r, z, p, ap) -> None:
 
 def best_of(f, dev, S, repeats: int = 5) -> float:
     f()
-    dev.read(S)
+    S.numpy()
     best = float('inf')
     for _ in range(repeats):
         t = time.perf_counter()
         f()
-        dev.read(S)
+        S.numpy()
         best = min(best, time.perf_counter() - t)
     return best
 
@@ -131,7 +131,7 @@ def main() -> int:
         t = time.perf_counter()
         cg.replay()
         host = time.perf_counter() - t
-        dev.read(S)
+        S.numpy()
         print(f'{str(extents):>11} {n:>9} samples: issued {issued * 1e3:6.2f} ms, '
               f'replayed {replayed * 1e3:6.2f} ms ({issued / replayed:.2f}x), '
               f'{cg.n_ops} commands, replay() {host * 1e6:.0f} us host')

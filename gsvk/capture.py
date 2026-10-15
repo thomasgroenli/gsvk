@@ -83,7 +83,7 @@ class _Arena:
         size = -(-nbytes // self.align) * self.align
         if not self.chunks or self.used + size > self.chunks[-1][3]:
             n = max(_ARENA_CHUNK, size)
-            buf, mem, raw, _ = self.dev.create_host_visible(
+            buf, mem, raw, _ = self.dev._create_host_visible(
                 n, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
             self.chunks.append((buf, mem, raw, n))
             self.used = 0
@@ -95,7 +95,7 @@ class _Arena:
     def release(self) -> None:
         if not self.dev.closed:
             for buf, mem, _, _ in self.chunks:
-                self.dev.retire_buffer(buf, mem)
+                self.dev._retire_buffer(buf, mem)
         self.chunks = []
 
 
@@ -121,7 +121,7 @@ class _Slot(_Writes):
         self.preset([like.writes[i].descriptorType for i in range(n)], like.meta_binding)
 
     def begin(self, op: str) -> int:
-        self.cap.barrier()
+        self.cap._barrier()
         return _SIMULTANEOUS
 
     def end(self, op: str, host: bool = False) -> None:
@@ -169,16 +169,16 @@ class Capture:
         self.state = 'new'          # recording, ready, failed (the block raised), dead
         self.k = None
         self.cmd = None             # the segment being recorded
-        self.segments: list = []    # raw command buffers, in order
+        self._segments: list = []    # raw command buffers, in order
         self.n_ops = 0              # calls recorded
         self._seg_ops = 0           # in the current segment
         self.signal_value = 0       # of the last run
-        self.effects: list = []     # in call order: the tensors written
-        self.written: set = set()   # uids of the tensors written in the block
-        self.tensors: dict = {}     # uid -> every tensor the commands bind
-        self.hooks: list = []       # before each replay's submission, under the device lock
-        self.after: list = []       # after it, under the device lock
-        self.checks: list = []      # (prepare outside the lock, verify under it: False = again)
+        self._effects: list = []     # in call order: the tensors written
+        self._written: set = set()   # uids of the tensors written in the block
+        self._tensors: dict = {}     # uid -> every tensor the commands bind
+        self._hooks: list = []       # before each replay's submission, under the device lock
+        self._after: list = []       # after it, under the device lock
+        self._checks: list = []      # (prepare outside the lock, verify under it: False = again)
         self._check_keys: set = set()
         self._res = _Resources(dev)
         self._arena = self._res.arena
@@ -221,7 +221,7 @@ class Capture:
             self._close_segment()
             self.state = 'ready' if exc_type is None else 'failed'
             self._submit('capture', True)
-            self._epoch = dev.free_epoch
+            self._epoch = dev._free_epoch
         return False
 
     def replay(self) -> None:
@@ -239,26 +239,26 @@ class Capture:
         if getattr(dev._tls, 'capture', None) is not None:
             raise InvalidError('capture: replay inside a capture block')
         while True:
-            for prepare, _ in self.checks:
+            for prepare, _ in self._checks:
                 prepare()                      # may transfer: outside the device lock
             with dev._lock:
-                if self.state == 'dead' or dev.kernel is not self.k:
+                if self.state == 'dead' or dev._kernel is not self.k:
                     self.state = 'dead'
                     raise InvalidError('capture: the kernel was released since (gsvk.release '
                                        'or Device.close); capture again')
-                if dev.free_epoch != self._epoch:
-                    for t in self.tensors.values():
+                if dev._free_epoch != self._epoch:
+                    for t in self._tensors.values():
                         if not t._finalizer.alive:
                             raise InvalidError('capture: a tensor it uses has been freed')
-                    self._epoch = dev.free_epoch
-                if not all(verify() for _, verify in self.checks):
+                    self._epoch = dev._free_epoch
+                if not all(verify() for _, verify in self._checks):
                     continue                   # changed meanwhile: prepare again
-                for h in self.hooks:
+                for h in self._hooks:
                     h()
                 self._submit('capture.replay', False)
-                for t in self.effects:
-                    t.version += 1
-                for h in self.after:
+                for t in self._effects:
+                    t._ver[0] += 1
+                for h in self._after:
                     h()
                 return
 
@@ -271,7 +271,7 @@ class Capture:
         if not callable(fn):
             raise InvalidError(f'capture: before_replay takes a callable, not a '
                                f'{type(fn).__name__}')
-        self.hooks.append(fn)
+        self._hooks.append(fn)
 
     def after_replay(self, fn) -> None:
         """Run ``fn()`` after each replay is queued, under the device lock: a
@@ -280,18 +280,18 @@ class Capture:
         if not callable(fn):
             raise InvalidError(f'capture: after_replay takes a callable, not a '
                                f'{type(fn).__name__}')
-        self.after.append(fn)
+        self._after.append(fn)
 
     def _submit(self, op: str, first: bool) -> None:
         """Queue the recorded commands (one submission)."""
         dev = self.dev
         wait = not knobs.async_dispatch()
         s = self.signal_value
-        for handle in self.segments:
-            s = dev.enqueue(handle, op, undo=(self, self.signal_value), check_idle=not wait)
+        for handle in self._segments:
+            s = dev._enqueue(handle, op, undo=(self, self.signal_value), check_idle=not wait)
             self.signal_value = self._res.signal = s
         if wait:
-            dev.wait_value(s, op)
+            dev._wait_value(s, op)
 
     def _kernel_released(self) -> None:
         """Kernel.release: the command buffers and everything they bind are gone."""
@@ -305,12 +305,12 @@ class Capture:
         self._seg_ops = 0
 
     def _close_segment(self) -> None:
-        _end(self.cmd, 'capture', self.dev.uma)
+        _end(self.cmd, 'capture', self.dev._uma)
         if self._seg_ops:
-            self.segments.append(self.cmd.value)
+            self._segments.append(self.cmd.value)
 
     # ---- recording, for the ops ----------------------------------------------------------------
-    def barrier(self) -> None:
+    def _barrier(self) -> None:
         """Before each recorded call: everything recorded so far completes
         and its writes are visible (as between two submissions)."""
         if self._seg_ops:                  # segments are submissions of their own
@@ -318,30 +318,30 @@ class Capture:
         self._seg_ops += 1
         self.n_ops += 1
 
-    def slot_like(self, ring_slot) -> _Slot:
+    def _slot_like(self, ring_slot) -> _Slot:
         return _Slot(self, ring_slot)
 
-    def uses(self, *tensors) -> None:
+    def _uses(self, *tensors) -> None:
         for t in tensors:
-            self.tensors[t.uid] = t
+            self._tensors[t.uid] = t
 
-    def wrote(self, t: Tensor) -> None:
-        self.effects.append(t)
-        self.written.add(t.uid)
-        self.tensors[t.uid] = t
+    def _wrote(self, t: Tensor) -> None:
+        self._effects.append(t)
+        self._written.add(t.uid)
+        self._tensors[t.uid] = t
 
-    def fill(self, t: Tensor, word: int = 0) -> None:
-        self.barrier()
+    def _fill(self, t: Tensor, word: int = 0) -> None:
+        self._barrier()
         _vkCmdFillBuffer(self.cmd, t.buffer, 0, t.nbytes, word)
-        self.uses(t)
+        self._uses(t)
 
-    def copy(self, src: Tensor, dst: Tensor) -> None:
-        self.barrier()
+    def _copy(self, src: Tensor, dst: Tensor) -> None:
+        self._barrier()
         region = vk.VkBufferCopy(srcOffset=0, dstOffset=0, size=src.nbytes)
         _vkCmdCopyBuffer(self.cmd, src.buffer, dst.buffer, 1, region.ref)
-        self.uses(src, dst)
+        self._uses(src, dst)
 
-    def use_concat(self, c, k, key, parts, nbytes: int) -> None:
+    def _use_concat(self, c, k, key, parts, nbytes: int) -> None:
         """A concat entry the commands bind: pinned (never evicted while the
         capture lives) and refreshed before each replay."""
         res = self._res
@@ -349,31 +349,31 @@ class Capture:
             return
         c.pins += 1
         res.concats.append(c)
-        self.uses(*[t for t, _ in parts])
+        self._uses(*[t for t, _ in parts])
 
         def refresh():
             if k._concat_for(key, parts, nbytes, 'capture.replay') is not c:
                 raise AssertionError('a pinned concat entry was replaced')
-        self.hooks.append(refresh)
+        self._hooks.append(refresh)
 
-    def concat_fill(self, c, parts) -> None:
+    def _concat_fill(self, c, parts) -> None:
         """A concat refill the block's own writes made necessary: recorded in
         place, so it runs after them on every replay."""
-        self.barrier()
+        self._barrier()
         region = vk.VkBufferCopy(srcOffset=0)
         for t, off in parts:
             region.dstOffset, region.size = off, t.nbytes
             _vkCmdCopyBuffer(self.cmd, t.buffer, c.buf, 1, region.ref)
 
-    def check(self, key, prepare, verify) -> None:
+    def _check(self, key, prepare, verify) -> None:
         """Once per key: ``prepare()`` before each replay, outside the device
         lock (it may transfer), then ``verify()`` under it: False to prepare
         again, or it raises when the recording no longer fits."""
         if key not in self._check_keys:
             self._check_keys.add(key)
-            self.checks.append((prepare, verify))
+            self._checks.append((prepare, verify))
 
-    def use_scratch(self, *scratch) -> None:
+    def _use_scratch(self, *scratch) -> None:
         res = self._res
         for s in scratch:
             if not any(e is s for e in res.scratch):

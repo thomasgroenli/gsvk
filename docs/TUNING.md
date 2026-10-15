@@ -1,7 +1,7 @@
 # gsvk — tuning notes, driver quirks, and vendor matrix
 
 **Reference sections:** §4 (extensions a device needs), §5 (every
-`GS_VK_TUNED_*` knob, its default and range) and §6 (devices tested). The
+`GSVK_*` knob, its default and range) and §6 (devices tested). The
 rest is the lab notebook behind the defaults: each rule in `gsvk/knobs.py`
 points at its section here.
 
@@ -24,7 +24,7 @@ same names in `gsvk/knobs.py`, `probe_subgroup_caps` →
 `Kernel._subgroup_props` (the scatter's build choice in
 `Kernel.__init__`), `alloc_host_visible_ubo` → `Device.create_host_visible`,
 `slot->meta_ubo_mapped` → `RingSlot.meta_view`. `do_profile_pass` (the
-`GS_VK_TUNED_PERF` counter profile) went with apply.
+`GSVK_PERF` counter profile) went with apply.
 
 ## 1. Hardware-tuned defaults
 
@@ -48,7 +48,7 @@ Default from `tile_k_value(ndim, grouped_scatter, n_channels, samples_per_cell)`
 TILE_K samples are adjacent, so a subgroup covers TILE_K × its size
 consecutive samples. The host uses the actual subgroup size.
 
-Override via `GS_VK_TUNED_TILE_K`.
+Override via `GSVK_TILE_K`.
 
 Measurements:
 
@@ -64,7 +64,7 @@ because SPIR-V's life-range analysis isn't as tight as nvcc's. K=1 keeps
 state small. Ada laptop measured the same — the SPIR-V compiler is the
 binding constraint, not the regfile size. Desktop Ada (RTX 4090 / L40S)
 not measured; the existing K=1 default is the safe bet there too unless
-a sweep proves otherwise. Override via `GS_VK_TUNED_TILE_K=1|2|4|8` to
+a sweep proves otherwise. Override via `GSVK_TILE_K=1|2|4|8` to
 re-sweep on new hardware.
 
 **The adjoint's grouped scatter (gsvk).** With CLUSTER_ADD on in the
@@ -157,7 +157,7 @@ adjoint at 96 was 20% faster in 1D and 11–12% faster in 3D/4D; 1D forward
 was 4% faster. At WG 96 the adjoint pipelines spill 4–7 KB to shared
 memory and still measured faster.
 
-Override via `GS_VK_TUNED_WG_SIZE`.
+Override via `GSVK_WG_SIZE`.
 
 History: an earlier version returned 512 for ndim=2 (measured ~4% faster
 than WG=64 on Ampere at the time, when meta lived in an SSBO). Migrating
@@ -169,7 +169,7 @@ moves, but the rule below stands.
 
 **Lesson worth keeping in mind:** when changing host plumbing that affects
 per-WG resource use (push constants vs UBO, push descriptors vs allocated
-DS, SMEM tier, etc.), re-sweep `GS_VK_TUNED_WG_SIZE` before trusting the
+DS, SMEM tier, etc.), re-sweep `GSVK_WG_SIZE` before trusting the
 previous default. Empirically-tuned scalars are fragile to plumbing
 changes.
 
@@ -191,7 +191,7 @@ Caveats:
 
 **Disabled by default.** `smem_floats_for_call(...)` returns 1 (the
 shader's "cache disabled" size; 0 would be a zero-length array) unless
-`GS_VK_TUNED_SMEM_CAP` is set to a non-zero tier ∈ {1024, 2048, 4096,
+`GSVK_SMEM_CAP` is set to a non-zero tier ∈ {1024, 2048, 4096,
 8192}.
 
 Measurements (Quadro T2000, 48 KB max per-WG SMEM):
@@ -201,7 +201,7 @@ Measurements (Quadro T2000, 48 KB max per-WG SMEM):
 - Re-confirmed on Ampere (RTX A6000): SMEM hurts at all tiers tested.
 
 LDS is left in the shader for workloads with very large `n_intervals`
-where coefs L1-thrash — sweep `GS_VK_TUNED_SMEM_CAP=4096|8192` against your
+where coefs L1-thrash — sweep `GSVK_SMEM_CAP=4096|8192` against your
 real workload before enabling.
 
 ### 1.4 `max_workgroups()` — dispatched WG count cap
@@ -209,7 +209,7 @@ real workload before enabling.
 Apply dispatches the natural count, one chunk per workgroup, up to the
 device's `maxComputeWorkGroupCount[0]` (2³¹−1 on NVIDIA, 65535 on
 llvmpipe): `group_x = min(natural_wgs, max_workgroups(device_max))`.
-`GS_VK_TUNED_MAX_WGS` caps it lower. The grid-stride loop covers the rest
+`GSVK_MAX_WGS` caps it lower. The grid-stride loop covers the rest
 on devices with a small limit. The adjoint's residency rule (below) caps it
 further from the measured working set.
 
@@ -310,8 +310,8 @@ adjoint runs fewer workgroups per SM:
 - It needs the SM count (`VK_NV_shader_sm_builtins`, 82 on the RTX 3090, 84
   on the A6000) and the L2 size, which Vulkan does not report:
   `knobs.L2_BYTES_BY_NAME` holds the measured devices (6 MiB on GA102), and
-  `GS_VK_TUNED_L2_BYTES` gives it elsewhere. Without either, the natural
-  grid. `GS_VK_TUNED_RESIDENCY` sets workgroups per SM for both directions.
+  `GSVK_L2_BYTES` gives it elsewhere. Without either, the natural
+  grid. `GSVK_RESIDENCY` sets workgroups per SM for both directions.
 
 RTX 3090, against main a10a582 + 9533376 (96 MiB rule), adjoint time,
 interleaved in-process A/B: sorted 16–32 channels at 1–4 samples per cell
@@ -363,7 +363,7 @@ does for timeouts up to about 500 µs).
 - Elsewhere, including CPU devices, gsvk polls from Python for up to
   64 µs.
 
-`GS_VK_TUNED_SPIN_US` and `GS_VK_TUNED_WAIT_MODE` override (§5).
+`GSVK_SPIN_US` and `GSVK_WAIT_MODE` override (§5).
 
 ### 1.6 Pipeline variant cache — growing array
 
@@ -607,7 +607,7 @@ On llvmpipe, register-only 16 beats 8 (the adjoint at 8 was 13% slower
 in 3D). It is 44–51% faster than the old tiers forward and 8–16% faster
 for the adjoint.
 
-`GS_VK_TUNED_MAX_CACHED_CH` forces one tier. `GS_VK_TUNED_MAX_REGISTER_CH`
+`GSVK_MAX_CACHED_CH` forces one tier. `GSVK_MAX_REGISTER_CH`
 sets the register part; it defaults to the whole chunk.
 
 **Coalesced write-back (`COALESCE_DUAL`, spec constant 13).** Each lane
@@ -635,7 +635,7 @@ store:
 | 64 | −18% | −37% | −22% | −5% |
 
 It is off on CPU devices: llvmpipe was 5–40% slower in the audit's
-prototype. `GS_VK_TUNED_COALESCE_DUAL=0/1` overrides.
+prototype. `GSVK_COALESCE_DUAL=0/1` overrides.
 
 **Channel chunks across the grid (`gl_WorkGroupID.y`).** Each workgroup
 used to walk all `ceil(n_channels / MAX_CACHED_CH)` chunks serially.
@@ -644,7 +644,7 @@ spreads the chunks round-robin over a y dimension:
 `y = min(chunks, RESIDENT_WG_TARGET / group_x)`, where the target is 1024
 (`knobs.chunk_split`). The tail chunk goes to the y it would come next
 to. Large n keeps y = 1. It is off on CPU devices;
-`GS_VK_TUNED_CHUNK_SPLIT` caps y, and 1 disables it.
+`GSVK_CHUNK_SPLIT` caps y, and 1 disables it.
 
 RTX 3090, GPU minimum against y = 1, for n = 4096 / 16384 / 65536 samples:
 
@@ -690,7 +690,7 @@ brackets):
 1D splits dim 0 only: −13..−23% up to 16k samples. At 32k–64k threads
 every split is slower (2D +30% at CS 8, 4D +141% at CS 16), which is
 where the picker turns it off. 16 channels behave alike.
-`GS_VK_TUNED_COMBO_SPLIT` sets CS (1 disables). It is off on CPU devices.
+`GSVK_COMBO_SPLIT` sets CS (1 disables). It is off on CPU devices.
 
 ### 1.10 Adjoint layout: sort-only
 
@@ -778,10 +778,10 @@ but the other feature bits are device-optional; modern discrete GPUs
 have them all.
 
 **Knobs:**
-- `GS_VK_TUNED_CA_MAX_NCH` (integer ≥ 0): threshold below which
+- `GSVK_CA_MAX_NCH` (integer ≥ 0): threshold below which
   CLUSTER_ADD = 1 is selected. Default 256. Set to 0 to disable
   globally; set very large to force on for every config.
-- `GS_VK_TUNED_FORCE_NO_SUBGROUP=1`: artificially fail the subgroup
+- `GSVK_FORCE_NO_SUBGROUP=1`: artificially fail the subgroup
   probe even on capable hardware. Lets us exercise the fallback path
   on any device for testing.
 
@@ -910,7 +910,7 @@ every tile shape for the grouped module.
 The plain module's per-atomic probe is `subgroupMin(i) == subgroupMax(i)`.
 Without shuffle it has no masked way to fetch the leader's address, so
 CLUSTER_ADD stays off for it on NVIDIA (by vendor ID). It is the CPU
-default, and a GPU loads it only with `GS_VK_TUNED_GROUP_REDUCE=0`.
+default, and a GPU loads it only with `GSVK_GROUP_REDUCE=0`.
 Skipped samples (NaN rows, the buffer tail) carry defined values
 everywhere, because undefined ones changed results between identical calls.
 
@@ -1022,8 +1022,8 @@ before that (48, 32) had been set at TILE_K 2.
 - `rank`: the default otherwise. The count pass keeps its per-sample
   atomic but stores the returned rank, so the indices pass writes
   `sample_indices[offsets[b] + rank[sn]]` with no atomics.
-- `atomic`: the original pair, kept as `GS_VK_TUNED_HIST_MODE=atomic`.
-  `GS_VK_TUNED_HIST_MODE` forces any of the three.
+- `atomic`: the original pair, kept as `GSVK_HIST_MODE=atomic`.
+  `GSVK_HIST_MODE` forces any of the three.
 
 **Scan.** With one scan tile (B ≤ 4096) the reduce and scan passes are
 skipped: their only output was `partials[0] = 0`, now a 4-byte fill.
@@ -1129,7 +1129,7 @@ across L2 banks; the CAS retry loop serializes every contended write
 through a compare-exchange retry, which is what the GPU treats it as.
 3D is the worst case (high collision: `num_combos=64` scatters per
 sample into only `intvls^3 = 4096` cells), 5× there is real
-serialization. Forced via `GS_VK_TUNED_FORCE_CAS=1`.
+serialization. Forced via `GSVK_FORCE_CAS=1`.
 
 ### 2.3 Vec4-chunk channel I/O — generalizes the vec4 fast path
 
@@ -1397,7 +1397,7 @@ Adjoint, best of TILE_K 1 / 2 against the same before, RTX 3090, 1e6 sorted samp
 
 Default knobs, interleaved in-process A/B, both orders: 1D–8D within ±1.5% (one 1D adjoint run read +2.8%, its reverse −0.3%); 12D (3 active dims) forward −14%, adjoint −3%.
 
-One regression: 16D with 8 active order-2 dims (256 combos), CLUSTER_ADD off, 4 ch, adjoint +7%. SASS is shorter (2698 against 3586 instructions, spill stores 4 against 21) and needs 64 registers instead of 80. More workgroups are then resident, and the per-lane atomics contend. At equal residency (`GS_VK_TUNED_MAX_WGS` = 82 SMs × 8) it is 4% faster. See §1.4 for the residency rule this points to.
+One regression: 16D with 8 active order-2 dims (256 combos), CLUSTER_ADD off, 4 ch, adjoint +7%. SASS is shorter (2698 against 3586 instructions, spill stores 4 against 21) and needs 64 registers instead of 80. More workgroups are then resident, and the per-lane atomics contend. At equal residency (`GSVK_MAX_WGS` = 82 SMs × 8) it is 4% faster. See §1.4 for the residency rule this points to.
 
 ### 2.7 Encoded coordinates as (frac, interval) pairs — gsvk
 
@@ -1544,12 +1544,12 @@ just take turns instead of running concurrently.
 
 *Update — Ada / NVIDIA Windows driver 581.80:* the historical
 DEVICE_LOST symptom **was not reproduced** on RTX 4070 Laptop with
-RING_SIZE-deep async submission under `GS_VK_TUNED_ASYNC=1`. All four
+RING_SIZE-deep async submission under `GSVK_ASYNC=1`. All four
 bench configs (ndim 1–4, including 4D adj with heaviest atomic
 scatter) ran to completion with no DEVICE_LOST and no validation-layer
 synchronization warnings during in-flight dispatches. The workaround
 should be considered Turing/legacy-specific; the sync model is kept as
-default for robustness but `GS_VK_TUNED_ASYNC=1` is safe to opt into
+default for robustness but `GSVK_ASYNC=1` is safe to opt into
 on Ada+.
 
 ### 3.2 NVIDIA SPIR-V quirks (Linux + Windows)
@@ -1608,7 +1608,7 @@ down.
 The extension is not exposed by NVIDIA Linux drivers below ~565, and
 driver 595.91 (RTX 3090 / A6000, Linux) does not expose it either. Driver
 550 exposes 218 extensions on RTX 3090, **none** containing "performance"
-or "profile" in the name. gsvk's counter profile (`GS_VK_TUNED_PERF`)
+or "profile" in the name. gsvk's counter profile (`GSVK_PERF`)
 profiled apply only and went with it (CORE.md §7.5); SASS from the driver
 cache is the deterministic check now (§9.8).
 
@@ -1628,33 +1628,33 @@ cache is the deterministic check now (§9.8).
 
 | Env var | Default | Range | Effect |
 |---|---|---|---|
-| `GS_VK_TUNED_TILE_K` | from `tile_k_value(ndim, grouped_scatter, n_channels)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
-| `GS_VK_TUNED_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
-| `GS_VK_TUNED_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
-| `GS_VK_TUNED_MAX_WGS` | the device's `maxComputeWorkGroupCount[0]` | ≥ 1 | Cap on dispatched WG count below the natural count (the grid-stride loop handles the rest). See §1.4 |
-| `GS_VK_TUNED_RESIDENCY` | the adjoint's working-set rule where the SM count and L2 size are known; the natural grid otherwise and for the forward | ≥ 0 | *New in gsvk.* Workgroups per SM, grid x × y, both directions; `0` the natural grid. A capped grid takes its chunks from the queue. See §1.4 |
-| `GS_VK_TUNED_L2_BYTES` | `knobs.L2_BYTES_BY_NAME` (6 MiB on GA102), else unknown | bytes | *New in gsvk.* The L2 size the adjoint's residency rule compares the working set with; unknown leaves the natural grid. See §1.4 |
-| `GS_VK_TUNED_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |
-| `GS_VK_TUNED_CACHE_DIR` | unset | directory path | Persist the per-device `VkPipelineCache` blob across runs. File name `gs_vk_pipeline_cache_v<vendor>_d<device>_dv<driver>.bin` under the given dir. Saves ~5 ms × first-call-per-variant of cold-start SPIR-V → SASS compile after the first run. Driver validates and silently rejects stale blobs on load |
-| `GS_VK_TUNED_ASYNC` | on (gsvk; the C kernel defaults to off) | `0` disables | Kernel calls submit and return; the next reuse of a ring slot waits on its prior signal. Every submission waits on the previous one's timeline value, so outputs are safe to read without `wait_idle` (a read waits for the work before it). `0` waits after every call, as the C kernel does. Wall-clock loops measure throughput under async and per-call latency under `0`; `bench/bench_interp.py --mode sync async` reports both next to GPU time. The C kernel kept sync as the default because of the §3.1 DEVICE_LOST reports, which came from a failing card, not a driver bug |
-| `GS_VK_TUNED_SPIN_US` | 500 (timed wait) / 64 (poll) | ≥ 0 | *New in gsvk.* How long a host wait spins before blocking. Where the driver spins inside a timed `vkWaitSemaphores` (probed per device; NVIDIA does for timeouts up to ~500 µs) the wait is one timed call with the GIL released, and waits expected to run longer than the spin sleep first. Elsewhere gsvk polls from Python, holding the GIL between polls |
-| `GS_VK_TUNED_WAIT_MODE` | auto | `timed`, `poll` | *New in gsvk.* Overrides the per-device probe that picks the wait strategy above |
-| `GS_VK_TUNED_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |
-| `GS_VK_TUNED_MAX_CACHED_CH` | tiered by `knobs.channel_tier`: 4 for ≤ 4 channels, else 8 (GPU, ndim ≤ 2 or ≤ 8 channels) or 16 | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
-| `GS_VK_TUNED_MAX_REGISTER_CH` | `MAX_CACHED_CH` (register-only) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
-| `GS_VK_TUNED_TRANSFER_QUEUE` | off | `1` enables | *New in gsvk.* `Tensor.write` / `numpy` on a transfer-only queue family (the copy engines) when the device has one; tensors are then shared CONCURRENT between the two families. It pays when other work time-slices the compute queue: on a contended RTX 3090, a 4 KB write went from 3.3 ms median to 0.05 ms and 16 MB from 4.2 to 2.2 ms. On an idle GPU, small transfers cost about 23 µs more (the cross-queue semaphore). `zero` / `copy_` stay on the compute queue, where they run 10–20× faster. Read at device creation |
-| `GS_VK_TUNED_UMA` | off | `1` enables | *New in gsvk.* Where the first device-local memory type is also host-visible and coherent (in practice CPU drivers; ANV, RADV and MoltenVK list a device-local-only type first), map tensors and `write` / `numpy` them in place instead of through staging copies. Each call first drains queued work, and every recording then ends with a barrier to the host. llvmpipe: 4 KB write / read 31 / 38 → 3 µs, 16 MB 1.86 / 1.95 → 0.83 / 0.95 ms. Needs the pool; read at device creation |
-| `GS_VK_TUNED_POOL` | on | `0` disables | *New in gsvk.* Caching tensor allocator (`gsvk/_pool.py`): sub-allocation up to 1 MiB, cached size classes above; `0` gives each tensor its own `vkAllocateMemory`. Read when the device is created |
-| `GS_VK_TUNED_HIST_MODE` | `smem` for small dense B, else `rank` | `smem`, `rank`, `atomic` | *New in gsvk.* Histogram count / indices strategy. See §1.12 |
-| `GS_VK_TUNED_COMBO_SPLIT` | aim for 32k forward threads at small n on GPUs, 1 on CPU | power of two ≤ 64 | *New in gsvk.* Invocations per sample in the forward combo loop (dims 0 and 1); 1 disables. See §1.9 |
-| `GS_VK_TUNED_DIM0_CACHE` | on for the forward at ndim ≥ 2; adjoint up to 8-channel chunks | `0` disables, `1` forces on | *New in gsvk.* Evaluate dim 0's factors once per sample into registers instead of once per outer combo iteration (spec constant 17). See §2.5 |
-| `GS_VK_TUNED_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
-| `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
-| `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
-| `GS_VK_TUNED_CA_MAX_CHANGE` | 0.79 with the grouped module (1 / subgroup size past 32 lanes), 1/32 with the plain one | ≥ 0, a float | *New in gsvk.* Change rate (`gsvk.order_stats`) up to which the default turns CLUSTER_ADD on; 1 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
-| `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped scatter module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
-| `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
-| `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Behave as a device without `VK_KHR_push_descriptor`: every kernel raises `UnsupportedError`. |
+| `GSVK_TILE_K` | from `tile_k_value(ndim, grouped_scatter, n_channels)` | 1..16 | Force a specific TILE_K, overriding the ndim heuristic |
+| `GSVK_WG_SIZE` | from `wg_size_value(ndim)` | 1..1024 | Force a specific workgroup size |
+| `GSVK_SMEM_CAP` | 0 (disabled) | 0, 1024, 2048, 4096, 8192 | Enable LDS cache for kv+coefs at the given tier |
+| `GSVK_MAX_WGS` | the device's `maxComputeWorkGroupCount[0]` | ≥ 1 | Cap on dispatched WG count below the natural count (the grid-stride loop handles the rest). See §1.4 |
+| `GSVK_RESIDENCY` | the adjoint's working-set rule where the SM count and L2 size are known; the natural grid otherwise and for the forward | ≥ 0 | *New in gsvk.* Workgroups per SM, grid x × y, both directions; `0` the natural grid. A capped grid takes its chunks from the queue. See §1.4 |
+| `GSVK_L2_BYTES` | `knobs.L2_BYTES_BY_NAME` (6 MiB on GA102), else unknown | bytes | *New in gsvk.* The L2 size the adjoint's residency rule compares the working set with; unknown leaves the natural grid. See §1.4 |
+| `GSVK_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |
+| `GSVK_CACHE_DIR` | unset | directory path | Persist the per-device `VkPipelineCache` blob across runs. File name `gsvk_pipeline_cache_v<vendor>_d<device>_dv<driver>.bin` under the given dir. Saves ~5 ms × first-call-per-variant of cold-start SPIR-V → SASS compile after the first run. Driver validates and silently rejects stale blobs on load |
+| `GSVK_ASYNC` | on (gsvk; the C kernel defaults to off) | `0` disables | Kernel calls submit and return; the next reuse of a ring slot waits on its prior signal. Every submission waits on the previous one's timeline value, so outputs are safe to read without `wait_idle` (a read waits for the work before it). `0` waits after every call, as the C kernel does. Wall-clock loops measure throughput under async and per-call latency under `0`; `bench/bench_interp.py --mode sync async` reports both next to GPU time. The C kernel kept sync as the default because of the §3.1 DEVICE_LOST reports, which came from a failing card, not a driver bug |
+| `GSVK_SPIN_US` | 500 (timed wait) / 64 (poll) | ≥ 0 | *New in gsvk.* How long a host wait spins before blocking. Where the driver spins inside a timed `vkWaitSemaphores` (probed per device; NVIDIA does for timeouts up to ~500 µs) the wait is one timed call with the GIL released, and waits expected to run longer than the spin sleep first. Elsewhere gsvk polls from Python, holding the GIL between polls |
+| `GSVK_WAIT_MODE` | auto | `timed`, `poll` | *New in gsvk.* Overrides the per-device probe that picks the wait strategy above |
+| `GSVK_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |
+| `GSVK_MAX_CACHED_CH` | tiered by `knobs.channel_tier`: 4 for ≤ 4 channels, else 8 (GPU, ndim ≤ 2 or ≤ 8 channels) or 16 | 1..256 | Channel-chunk size for the per-thread register cache (`acc[TILE_K][MAX_CACHED_CH]`). Lower → more chunks per sample but more occupancy; higher → fewer chunks but risk of register-spill / occupancy drop. Setting it forces one tier for every `n_channels`. See §1.9 |
+| `GSVK_MAX_REGISTER_CH` | `MAX_CACHED_CH` (register-only) | 0..64 | Register tier of the layered acc/dv cache; the rest of each chunk lives in shared memory. 0 = pure SMEM, `MAX_CACHED_CH` = pure registers. See §1.9 |
+| `GSVK_TRANSFER_QUEUE` | off | `1` enables | *New in gsvk.* `Tensor.write` / `numpy` on a transfer-only queue family (the copy engines) when the device has one; tensors are then shared CONCURRENT between the two families. It pays when other work time-slices the compute queue: on a contended RTX 3090, a 4 KB write went from 3.3 ms median to 0.05 ms and 16 MB from 4.2 to 2.2 ms. On an idle GPU, small transfers cost about 23 µs more (the cross-queue semaphore). `zero` / `copy_from` stay on the compute queue, where they run 10–20× faster. Read at device creation |
+| `GSVK_UMA` | off | `1` enables | *New in gsvk.* Where the first device-local memory type is also host-visible and coherent (in practice CPU drivers; ANV, RADV and MoltenVK list a device-local-only type first), map tensors and `write` / `numpy` them in place instead of through staging copies. Each call first drains queued work, and every recording then ends with a barrier to the host. llvmpipe: 4 KB write / read 31 / 38 → 3 µs, 16 MB 1.86 / 1.95 → 0.83 / 0.95 ms. Needs the pool; read at device creation |
+| `GSVK_POOL` | on | `0` disables | *New in gsvk.* Caching tensor allocator (`gsvk/_pool.py`): sub-allocation up to 1 MiB, cached size classes above; `0` gives each tensor its own `vkAllocateMemory`. Read when the device is created |
+| `GSVK_HIST_MODE` | `smem` for small dense B, else `rank` | `smem`, `rank`, `atomic` | *New in gsvk.* Histogram count / indices strategy. See §1.12 |
+| `GSVK_COMBO_SPLIT` | aim for 32k forward threads at small n on GPUs, 1 on CPU | power of two ≤ 64 | *New in gsvk.* Invocations per sample in the forward combo loop (dims 0 and 1); 1 disables. See §1.9 |
+| `GSVK_DIM0_CACHE` | on for the forward at ndim ≥ 2; adjoint up to 8-channel chunks | `0` disables, `1` forces on | *New in gsvk.* Evaluate dim 0's factors once per sample into registers instead of once per outer combo iteration (spec constant 17). See §2.5 |
+| `GSVK_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
+| `GSVK_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
+| `GSVK_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
+| `GSVK_CA_MAX_CHANGE` | 0.79 with the grouped module (1 / subgroup size past 32 lanes), 1/32 with the plain one | ≥ 0, a float | *New in gsvk.* Change rate (`gsvk.order_stats`) up to which the default turns CLUSTER_ADD on; 1 turns it on everywhere (`n_channels ≤ 256`). `GSVK_CA_MAX_NCH` takes precedence. See §1.11 |
+| `GSVK_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped scatter module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
+| `GSVK_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
+| `GSVK_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Behave as a device without `VK_KHR_push_descriptor`: every kernel raises `UnsupportedError`. |
 
 ## 6. Test matrix
 
@@ -1770,7 +1770,7 @@ cache is the deterministic check now (§9.8).
       (the sparse floor above).
     - **Open:** both rules were fitted on uniform data at ≥ 0.5 per cell.
       A change has to hold against §1.4's 136-configuration sweep and
-      §1.11's calibration. `GS_VK_TUNED_RESIDENCY` is no workaround: it
+      §1.11's calibration. `GSVK_RESIDENCY` is no workaround: it
       sets both directions, and the gather goes from 14.7 to 26.5 ms.
   - The WG and channel-tier defaults were measured at 1–4 dims only.
 
@@ -1805,7 +1805,7 @@ Two things to note about the GPU-time table:
 
 **Wall time per call on the A6000 at 4 channels, µs**: a loop of calls on one input, drained at the end.
 - **Default** is sync for pristine and async for final; this is what an unconfigured caller sees.
-- **Sync** is `GS_VK_TUNED_ASYNC=0` on the final tree: the latency of one blocking call.
+- **Sync** is `GSVK_ASYNC=0` on the final tree: the latency of one blocking call.
 
 | | pristine sync → final async (default) | pristine sync → final sync | pristine async → final async |
 |---|---|---|---|

@@ -165,9 +165,9 @@ class Spaces(unittest.TestCase):
         a = gsvk.Space1D(KV6, np.ones((1, 1, 1)))
         gsvk.Space([a] * gsvk.MAX_NDIM)
         for n in (0, gsvk.MAX_NDIM + 1):
-            with self.subTest(ndim=n), self.assertRaises(gsvk.NdimError):
+            with self.subTest(ndim=n), self.assertRaises(gsvk.ShapeError):
                 gsvk.Space([a] * n)
-        with self.assertRaises(TypeError):
+        with self.assertRaises(gsvk.InvalidError):
             gsvk.Space([a, np.ones((1, 1, 1))])
 
 

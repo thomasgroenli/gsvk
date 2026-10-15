@@ -114,11 +114,11 @@ class Validation(unittest.TestCase):
         gsvk.interpolate([self.b], self.x, self.p, self.d, accumulate=True)
 
     def test_empty_tpb(self):
-        with self.assertRaises(gsvk.NdimError):
+        with self.assertRaises(gsvk.ShapeError):
             gsvk.interpolate([], self.x, self.p, self.d, accumulate=True)
 
     def test_primal_rank(self):
-        with self.assertRaises(gsvk.NdimError):
+        with self.assertRaises(gsvk.ShapeError):
             gsvk.interpolate([self.b], self.x, self.dev.zeros((4,)), self.d, accumulate=True)
 
     def test_sample_count_mismatch(self):
@@ -151,7 +151,7 @@ class Validation(unittest.TestCase):
 
     def test_too_many_dims(self):
         tpb = [self.b] * (gsvk.MAX_NDIM + 1)
-        with self.assertRaises(gsvk.NdimError):
+        with self.assertRaises(gsvk.ShapeError):
             gsvk.interpolate(tpb, self.x, self.p, self.d, accumulate=True)
 
     def orders_call(self, orders):
@@ -217,7 +217,7 @@ class Randomized(unittest.TestCase):
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X = self.dev.tensor(x)
         for split in ('1', '2', '3'):
-            with self.subTest(split=split), knob_env(self.dev, {'GS_VK_TUNED_CHUNK_SPLIT': split}):
+            with self.subTest(split=split), knob_env(self.dev, {'GSVK_CHUNK_SPLIT': split}):
                 for accumulate in (True, False):
                     D = self.dev.tensor(dual)
                     gsvk.interpolate(tpb, X, self.dev.tensor(primal), D, accumulate=accumulate)
@@ -243,7 +243,7 @@ class Randomized(unittest.TestCase):
         want = expected(coefs, strides, tables, x, primal, dual, True)
         want_sorted = expected(coefs, strides, tables, x[order], primal, dual[order], True)
         for ca, sms, srt in itertools.product(('0', '1'), (5, 1), (False, True)):
-            env = {'GS_VK_TUNED_L2_BYTES': '1', 'GS_VK_TUNED_CA_MAX_NCH': '0' if ca == '0' else '100'}
+            env = {'GSVK_L2_BYTES': '1', 'GSVK_CA_MAX_NCH': '0' if ca == '0' else '100'}
             xs, ds = (x[order], dual[order]) if srt else (x, dual)
             with self.subTest(cluster_add=ca, sms=sms, sorted=srt), knob_env(self.dev, env), \
                     mock.patch.object(self.dev, 'sm_count', sms):
@@ -256,7 +256,7 @@ class Randomized(unittest.TestCase):
 
     def test_queue(self):
         """The chunk queue in both directions: grids capped below the chunks
-        (GS_VK_TUNED_RESIDENCY over a stand-in SM count) take every chunk
+        (GSVK_RESIDENCY over a stand-in SM count) take every chunk
         from it, one counter per grid row; exact with channel chunks over y
         and NaN rows."""
         for extents, order, nch in (([40], 4, 4), ([9, 7], 3, 40), ([6, 5, 4], 4, 5)):
@@ -265,7 +265,7 @@ class Randomized(unittest.TestCase):
             tpb, X = upload_tpb(self.dev, coefs, strides, tables), self.dev.tensor(x)
             for adjoint, sms in itertools.product((False, True), (1, 7)):
                 with self.subTest(extents=extents, adjoint=adjoint, sms=sms), \
-                        knob_env(self.dev, {'GS_VK_TUNED_RESIDENCY': '1'}), \
+                        knob_env(self.dev, {'GSVK_RESIDENCY': '1'}), \
                         mock.patch.object(self.dev, 'sm_count', sms):
                     want = expected(coefs, strides, tables, x, primal, dual, adjoint)
                     out = self.dev.tensor(primal if adjoint else dual)
@@ -292,7 +292,7 @@ class Randomized(unittest.TestCase):
             want = expected(coefs, strides, tables, x, primal, dual, False)
             for split in ('1', '2', '4', '8', '16'):
                 with self.subTest(ndim=len(extents), split=split), \
-                        knob_env(self.dev, {'GS_VK_TUNED_COMBO_SPLIT': split}):
+                        knob_env(self.dev, {'GSVK_COMBO_SPLIT': split}):
                     for accumulate in (True, False):
                         D = self.dev.tensor(dual)
                         gsvk.interpolate(tpb, X, P, D, accumulate=accumulate)
@@ -315,7 +315,7 @@ class Randomized(unittest.TestCase):
             X = self.dev.tensor(x)
             for cache in ('0', '1'):
                 with self.subTest(ndim=len(extents), cache=cache), \
-                        knob_env(self.dev, {'GS_VK_TUNED_DIM0_CACHE': cache}):
+                        knob_env(self.dev, {'GSVK_DIM0_CACHE': cache}):
                     for adjoint in (False, True):
                         if adjoint:
                             out = self.dev.zeros(primal.shape)
@@ -581,13 +581,13 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6], 3, 200, 2)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        before = self.dev.last_signal
+        before = self.dev._last_signal
         oom = int(vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
         with mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 gsvk.interpolate(tpb, X, P, D, accumulate=True)   # submitted now if the GPU is idle,
                 gsvk.flush(self.dev)       # else deferred until this flush
-        self.assertEqual(self.dev.last_signal, before)
+        self.assertEqual(self.dev._last_signal, before)
         gsvk.interpolate(tpb, X, P, D, accumulate=True)  # would wait forever on the lost value
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), want), TOL)
@@ -613,7 +613,7 @@ class RecordingCache(unittest.TestCase):
             return 0
         with mock.patch.object(gsvk.knobs, 'async_dispatch', return_value=True), \
                 mock.patch.object(dev, '_raw_counter', nothing_done), \
-                mock.patch.object(type(dev), 'completed_value', return_value=0):
+                mock.patch.object(type(dev), '_completed_value', return_value=0):
             yield
 
     def test_deferred_submissions_flush(self):
@@ -636,13 +636,13 @@ class RecordingCache(unittest.TestCase):
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
         gdev = importlib.import_module('gsvk.device')
-        before = self.dev.last_signal
+        before = self.dev._last_signal
         oom = int(vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
         with self._busy_gpu(), mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 for _ in range(gdev.BATCH_MAX):
                     gsvk.interpolate(tpb, X, P, D, accumulate=True)
-        self.assertEqual(self.dev.last_signal, before)
+        self.assertEqual(self.dev._last_signal, before)
         self.assertEqual(self.dev._b_n, 0)
         gsvk.interpolate(tpb, X, P, D, accumulate=True)
         want = expected(coefs, strides, tables, x, primal, dual, False)

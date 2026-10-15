@@ -217,7 +217,7 @@ class Kernel:
                 self._enc_index[name] = {}
 
         # Timestamp query pool: 2 per gather / scatter recording slot.
-        # §5 (GS_VK_TUNED_DEBUG).
+        # §5 (GSVK_DEBUG).
         self.ts_period_ns = float(props.limits.timestampPeriod)
         self.query_pool = vk.VkQueryPool()
         self.ts_supported = False
@@ -238,7 +238,7 @@ class Kernel:
         self.gpu_times = collections.deque(maxlen=1 << 16)  # (adjoint, ndim, n, slot, gpu_ns)
 
         self._concat: collections.OrderedDict = collections.OrderedDict()
-        self._concat_cmds = [dev.allocate_command_buffer(self.cmd_pool)
+        self._concat_cmds = [dev._allocate_command_buffer(self.cmd_pool)
                              for _ in range(CONCAT_ENTRIES)]
         self._concat_ids = itertools.count(1)
 
@@ -291,22 +291,22 @@ class Kernel:
         dev = self.dev
         cap = getattr(dev._tls, 'capture', None)
         if cap is not None:
-            cap.uses(*uses)
-            return cap.slot_like(ring[0]), False
+            cap._uses(*uses)
+            return cap._slot_like(ring[0]), False
         self._tick += 1
         slot = index.get(key)
         if slot is not None:
-            if slot.signal_value > dev.completed and (
+            if slot.signal_value > dev._completed and (
                     not slot.simultaneous or slot.ts_pending is not None):
                 slot.wait(f'{op}: slot reuse')
-            if slot.ts_pending is not None and slot.signal_value <= dev.completed:
+            if slot.ts_pending is not None and slot.signal_value <= dev._completed:
                 self._read_ts(slot)
             slot.last_use = self._tick
             return slot, True
         victim = None
-        for done in (dev.completed, None):
+        for done in (dev._completed, None):
             if done is None:
-                done = dev.completed_value()
+                done = dev._completed_value()
             for s in ring:
                 if s.signal_value <= done and (victim is None or s.last_use < victim.last_use):
                     victim = s
@@ -324,12 +324,12 @@ class Kernel:
     def _capture_cmd(self):
         """A command buffer for a new capture: a dropped capture's, once the
         GPU is past its last run, or a new one."""
-        done = self.dev.completed
+        done = self.dev._completed
         for i, (cmd, signal) in enumerate(self._capture_spares):
             if signal <= done:
                 del self._capture_spares[i]
                 return cmd
-        return self.dev.allocate_command_buffer(self.cmd_pool)
+        return self.dev._allocate_command_buffer(self.cmd_pool)
 
     @staticmethod
     def _forget(slot: RingSlot, index: dict) -> None:
@@ -380,17 +380,17 @@ class Kernel:
         versions = tuple([t.version for t, _ in parts])
         cap = getattr(self.dev._tls, 'capture', None)
         if cap is not None:
-            cap.use_concat(c, self, key, parts, nbytes)
-            if c.versions != versions and any(t.uid in cap.written for t, _ in parts):
+            cap._use_concat(c, self, key, parts, nbytes)
+            if c.versions != versions and any(t.uid in cap._written for t, _ in parts):
                 # The block wrote a source: the refill must follow that write.
-                cap.concat_fill(c, parts)
+                cap._concat_fill(c, parts)
                 c.versions = versions
                 return c
         if c.versions != versions:
             dev = self.dev
-            if c.signal > dev.completed and not c.simultaneous:
-                dev.wait_value(c.signal, f'{op}: concat refill')
-            c.signal = dev.enqueue(c.cmd_handle, f'{op}: concat fill', check_idle=False)
+            if c.signal > dev._completed and not c.simultaneous:
+                dev._wait_value(c.signal, f'{op}: concat refill')
+            c.signal = dev._enqueue(c.cmd_handle, f'{op}: concat fill', check_idle=False)
             c.versions = versions
         return c
 
@@ -402,17 +402,17 @@ class Kernel:
             if len(self._concat) >= CONCAT_ENTRIES else None
         if victim is not None:
             old = self._concat.pop(victim)
-            if old.signal > dev.completed:  # its fill cmd buffer is reused below
-                dev.wait_value(old.signal, f'{op}: concat evict')
-            dev.retire_buffer(old.buf, old.mem)
+            if old.signal > dev._completed:  # its fill cmd buffer is reused below
+                dev._wait_value(old.signal, f'{op}: concat evict')
+            dev._retire_buffer(old.buf, old.mem)
             cmd = old.cmd
         elif self._concat_cmds:
             cmd = self._concat_cmds.pop()
         else:
-            cmd = dev.allocate_command_buffer(self.cmd_pool)
+            cmd = dev._allocate_command_buffer(self.cmd_pool)
         c = _Concat()
         c.id = next(self._concat_ids)
-        c.buf, c.mem = dev.create_device_local(
+        c.buf, c.mem = dev._create_device_local(
             nbytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         c.cmd, c.cmd_handle = cmd, cmd.value
         flags = _record_flags()
@@ -423,7 +423,7 @@ class Kernel:
         for t, off in parts:
             region.dstOffset, region.size = off, t.nbytes
             _vkCmdCopyBuffer(cmd, t.buffer, c.buf, 1, rref)
-        _end(cmd, f'{op}: concat', self.dev.uma)
+        _end(cmd, f'{op}: concat', self.dev._uma)
         c.versions, c.signal, c.simultaneous, c.pins = None, 0, flags == _SIMULTANEOUS, 0
         self._concat[key] = c
         return c
@@ -459,7 +459,7 @@ class Kernel:
 
     def _finish(self, slot: RingSlot, name: str, key, flags: int, op: str) -> None:
         """End a new encode-family recording and cache it under ``key``."""
-        slot.end(op, self.dev.uma)
+        slot.end(op, self.dev._uma)
         self._commit(slot, self._enc_index[name], key, flags)
 
     def encode(self, axes, x_world: Tensor, x_encoded: Tensor) -> None:
@@ -548,7 +548,7 @@ class Kernel:
                                     (x_encoded, sample_indices, bucket_offsets))
         cap = getattr(self.dev._tls, 'capture', None)
         if cap is not None:
-            cap.use_scratch(partials, slots)
+            cap._use_scratch(partials, slots)
         _bump(sample_indices)
         _bump(bucket_offsets)
         if hit:
@@ -781,10 +781,10 @@ class Kernel:
             slot = RingSlot(dev, self.cmd_pool, ORDER_META_INTS, 5, 0)
             slot.preset(_ENCODE_BINDINGS, 4)
             nbytes = 4 * ORDER_RESULT_INTS
-            self._order_result = dev.create_device_local(
+            self._order_result = dev._create_device_local(
                 nbytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                 | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-            self._order_readback = dev.create_host_visible(
+            self._order_readback = dev._create_host_visible(
                 nbytes, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, *_READBACK_FLAGS)
             self._order_slot = slot
         return self._order_slot, self._order_readback[2][:4 * ORDER_RESULT_INTS].view(np.int32)
@@ -822,7 +822,7 @@ class Kernel:
     def collect_timestamps(self) -> None:
         """Read the timestamps of every retired gather or scatter still
         holding them."""
-        done = self.dev.completed_value()
+        done = self.dev._completed_value()
         ring = self.prog.ring if self.prog is not None else []
         for s in sorted(ring, key=lambda s: s.signal_value):
             if s.ts_pending is not None and s.signal_value <= done:
@@ -830,7 +830,7 @@ class Kernel:
 
     def release(self) -> None:
         d = self.dev.device
-        self.dev.flush('release')
+        self.dev._flush('release')
         vk.vkDeviceWaitIdle(d)
         self.released = True
         for cap in list(self._captures):    # their command buffers go with the pool
@@ -840,15 +840,15 @@ class Kernel:
             for s in ring:
                 s.destroy()
         for c in self._concat.values():
-            self.dev.destroy_buffer(c.buf, c.mem)
+            self.dev._destroy_buffer(c.buf, c.mem)
         self._concat.clear()
         for sc in (self.hist_cursors, self.hist_rank, self.hist_partials, *self.order_maps,
                    self.order_tables, self.chunk_queue):
             sc.destroy()
         if self._order_slot is not None:
             self._order_slot.destroy()
-            self.dev.destroy_buffer(*self._order_result)
-            self.dev.destroy_buffer(*self._order_readback[:2])
+            self.dev._destroy_buffer(*self._order_result)
+            self.dev._destroy_buffer(*self._order_readback[:2])
         if self.prog is not None:
             self.prog.release()
         if self.map is not None:
@@ -871,10 +871,10 @@ class Kernel:
 
 def kernel_for(dev: Device) -> Kernel:
     """The device's kernel cache, built on first use."""
-    k = dev.kernel
+    k = dev._kernel
     if k is None:
         with dev._lock:
-            if dev.kernel is None:
-                dev.kernel = Kernel(dev)
-            k = dev.kernel
+            if dev._kernel is None:
+                dev._kernel = Kernel(dev)
+            k = dev._kernel
     return k

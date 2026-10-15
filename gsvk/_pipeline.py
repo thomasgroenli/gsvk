@@ -201,7 +201,7 @@ class PipelineSlot:
 
 def pipeline_stats_fns(dev: Device):
     """The VK_KHR_pipeline_executable_properties entry points, or None."""
-    if not dev.has_pipeline_stats:
+    if not dev._has_pipeline_stats:
         return None
     fns = (device_command(dev.device, 'vkGetPipelineExecutablePropertiesKHR'),
            device_command(dev.device, 'vkGetPipelineExecutableStatisticsKHR'))
@@ -209,12 +209,12 @@ def pipeline_stats_fns(dev: Device):
 
 
 # ---------------------------------------------------------------------------
-# On-disk pipeline cache (GS_VK_TUNED_CACHE_DIR). §5.
+# On-disk pipeline cache (GSVK_CACHE_DIR). §5.
 # ---------------------------------------------------------------------------
 
 def _pipeline_cache_path(dev: Device, directory: str) -> str:
     p = dev.props
-    return os.path.join(directory, f'gs_vk_pipeline_cache_v{int(p.vendorID)}'
+    return os.path.join(directory, f'gsvk_pipeline_cache_v{int(p.vendorID)}'
                                    f'_d{int(p.deviceID)}_dv{int(p.driverVersion)}.bin')
 
 

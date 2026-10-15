@@ -64,14 +64,14 @@ CASES = (
     (2, 30, 3, 4, 'sparse'),
     (1, 30, 4, 7, 'wrap'),
 )
-FORCE_CA = {'GS_VK_TUNED_CA_MAX_CHANGE': '1', 'GS_VK_TUNED_GROUP_REDUCE': '1'}
+FORCE_CA = {'GSVK_CA_MAX_CHANGE': '1', 'GSVK_GROUP_REDUCE': '1'}
 # Knob shapes beyond the defaults: TILE_K 2 at WG 128 (the largest tile
 # CLUSTER_ADD is trusted with) and past it (TILE_K 3-5, WG 256), where NVIDIA
 # miscompiles the scatter and the host turns CLUSTER_ADD off; register tiers
 # of 0 (shared memory only), 5 (not a multiple of 4), 8 and 16 (several
 # four-channel trees); the compare-and-swap scatter.
-M, R, T, W = ('GS_VK_TUNED_MAX_CACHED_CH', 'GS_VK_TUNED_MAX_REGISTER_CH',
-              'GS_VK_TUNED_TILE_K', 'GS_VK_TUNED_WG_SIZE')
+M, R, T, W = ('GSVK_MAX_CACHED_CH', 'GSVK_MAX_REGISTER_CH',
+              'GSVK_TILE_K', 'GSVK_WG_SIZE')
 KNOB_GRID = (
     {W: '128', T: '2', M: '16', R: '4'},
     {W: '256', T: '2', M: '16', R: '4'},
@@ -81,7 +81,7 @@ KNOB_GRID = (
     {T: '3', M: '16', R: '8'},
     {M: '16', R: '16'},
     {M: '16', R: '0'},
-    {'GS_VK_TUNED_FORCE_CAS': '1'},
+    {'GSVK_FORCE_CAS': '1'},
 )
 
 
@@ -147,7 +147,7 @@ class GroupedAdjoint(unittest.TestCase):
     def test_module_default(self):
         """The grouped module is a GPU default; CPU devices keep the plain one."""
         with mock.patch.dict(os.environ):
-            os.environ.pop('GS_VK_TUNED_GROUP_REDUCE', None)
+            os.environ.pop('GSVK_GROUP_REDUCE', None)
             reset_knobs()
             self.assertTrue(knobs.group_reduce('discrete'))
             self.assertFalse(knobs.group_reduce('cpu'))
@@ -155,14 +155,14 @@ class GroupedAdjoint(unittest.TestCase):
 
     def test_partial_subgroups(self):
         """48 lanes: on 32-lane devices the second subgroup is half full."""
-        self.check({'GS_VK_TUNED_WG_SIZE': '48'})
+        self.check({'GSVK_WG_SIZE': '48'})
 
     def test_full_subgroups(self):
         """SG_FULL is on for whole subgroups of at least 8 lanes. Forced on
         over partial ones (WG 48 and 20 on 32-lane devices), the shader's
         own check scatters them per lane and stays exact."""
         for wg in (96, 48, 20):
-            env = {**FORCE_CA, 'GS_VK_TUNED_WG_SIZE': str(wg)}
+            env = {**FORCE_CA, 'GSVK_WG_SIZE': str(wg)}
             for forced in (False, True):
                 with self.subTest(wg=wg, forced=forced), knob_env(self.dev, env), \
                         mock.patch.object(knobs, 'full_subgroups',
@@ -178,7 +178,7 @@ class GroupedAdjoint(unittest.TestCase):
                         self.assertEqual(dict(zip(PROG_SPEC_FIELDS, s))['sg_full'], want)
 
     def test_plain_module(self):
-        k = self.check({'GS_VK_TUNED_GROUP_REDUCE': '0'})
+        k = self.check({'GSVK_GROUP_REDUCE': '0'})
         self.assertFalse(k.scatter_spv_name.endswith('_grp'), k.scatter_spv_name)
 
     def test_boundary_group_across_slots(self):
@@ -190,7 +190,7 @@ class GroupedAdjoint(unittest.TestCase):
         coefs = [rng.standard_normal((ext, order, order)).astype(np.float32)]
         tables = [np.arange(order, dtype=np.int32)[None]]
         for wg in ('96', '64', '128', '48'):
-            env = {**FORCE_CA, 'GS_VK_TUNED_WG_SIZE': wg, 'GS_VK_TUNED_TILE_K': '2'}
+            env = {**FORCE_CA, 'GSVK_WG_SIZE': wg, 'GSVK_TILE_K': '2'}
             with self.subTest(wg=wg), knob_env(self.dev, env):
                 lanes = gsvk.kernel.kernel_for(self.dev).subgroup_size
                 w = int(wg)
@@ -228,7 +228,7 @@ class GroupedAdjoint(unittest.TestCase):
                              sorted_problem(rng, ndim, ext, order, nch, n, layout=layout)))
         for env in ({}, {M: '16', R: '4'}):
             for group in ('1', '0'):
-                with knob_env(self.dev, {**FORCE_CA, **env, 'GS_VK_TUNED_GROUP_REDUCE': group}):
+                with knob_env(self.dev, {**FORCE_CA, **env, 'GSVK_GROUP_REDUCE': group}):
                     for case, (coefs, strides, tables, x, primal, dual) in problems:
                         with self.subTest(env=env, group=group, case=case):
                             tpb = upload_tpb(self.dev, coefs, strides, tables)
@@ -289,7 +289,7 @@ class GroupedAdjoint(unittest.TestCase):
         want = expected(coefs, strides, tables, x, primal, dual, True)
         for tk in ('1', '2'):
             for group in ('1', '0'):
-                env = {**FORCE_CA, 'GS_VK_TUNED_TILE_K': tk, 'GS_VK_TUNED_GROUP_REDUCE': group}
+                env = {**FORCE_CA, 'GSVK_TILE_K': tk, 'GSVK_GROUP_REDUCE': group}
                 with self.subTest(tile_k=tk, group=group), knob_env(self.dev, env):
                     tpb = upload_tpb(self.dev, coefs, strides, tables)
                     p = self.dev.zeros(primal.shape)
@@ -302,7 +302,7 @@ class GroupedAdjoint(unittest.TestCase):
         cases = [CASES[i] for i in (2, 4, 7, 9, 10)]
         for env in KNOB_GRID:
             for group in ('1', '0'):
-                self.check({**env, 'GS_VK_TUNED_GROUP_REDUCE': group}, cases)
+                self.check({**env, 'GSVK_GROUP_REDUCE': group}, cases)
 
     def test_knob_grid_dim0_cache(self):
         """The dim-0 factor cache forced on at the largest trusted tile
@@ -312,8 +312,8 @@ class GroupedAdjoint(unittest.TestCase):
         cases = [CASES[i] for i in (2, 4, 7, 9, 10)]
         for env in ({W: '128', T: '2', M: '16', R: '4'}, {W: '128', T: '2', M: '8', R: '8'}):
             for group in ('1', '0'):
-                self.check({**env, 'GS_VK_TUNED_GROUP_REDUCE': group,
-                            'GS_VK_TUNED_DIM0_CACHE': '1'}, cases)
+                self.check({**env, 'GSVK_GROUP_REDUCE': group,
+                            'GSVK_DIM0_CACHE': '1'}, cases)
 
 
 _WORKER = '''
@@ -332,7 +332,7 @@ run()
 if os.environ.get('PARTIAL'):   # 20 lanes: a partial last subgroup at 8 and 16 lanes
     from tests.common import knob_env
     from tests.test_subgroups import FORCE_CA
-    with knob_env(dev, {**FORCE_CA, 'GS_VK_TUNED_WG_SIZE': '20'}):
+    with knob_env(dev, {**FORCE_CA, 'GSVK_WG_SIZE': '20'}):
         run('wg20')
 from unittest import mock   # SG_FULL forced on: 4 lanes are too narrow for it
 from gsvk import knobs

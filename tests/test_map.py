@@ -21,7 +21,7 @@ def host(m: gsvk.Map, ins, kvals=()):
     ins = [np.asarray(a, np.float64).reshape(-1) for a in ins]
     n = len(ins[0]) if ins else 0
     X = np.stack(ins, 1) if ins else np.zeros((n, 0))
-    r = m.tape.run(n=n, ldp=X, ldk=list(kvals))
+    r = m._tape.run(n=n, ldp=X, ldk=list(kvals))
     return r.get('sts', np.zeros((n, 0))), r.get('stg', np.zeros((n, 1)))[:, 0]
 
 
@@ -376,7 +376,7 @@ class MapKernel(unittest.TestCase):
         m = gsvk.Map(lambda a, b, k: ([*every_op(a, b, k), a], a * b), k=('w', 'v', 's'), sum='s')
         base = _load_spv('map')
         for slots_in, slots_out in (((0, 1), (2, 3, 4)), ((0, 1), (1, 0, 2)), ((0, 0), (0, 1, 2))):
-            spv = _spirv.splice_map(base, m.tape.instrs, m.tape.literals, slots_in, slots_out)
+            spv = _spirv.splice_map(base, m._tape.instrs, m._tape.literals, slots_in, slots_out)
             with tempfile.NamedTemporaryFile(suffix='.spv') as f:
                 f.write(spv)
                 f.flush()
@@ -401,7 +401,7 @@ class MapNoPushDescriptor(unittest.TestCase):
             except gsvk.UnsupportedError as e:
                 print('UNSUPPORTED', e)
         '''
-        r = run_isolated(code.format(repo=str(REPO)), {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'})
+        r = run_isolated(code.format(repo=str(REPO)), {'GSVK_FORCE_NO_PUSH_DESCRIPTOR': '1'})
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertIn('UNSUPPORTED', r.stdout)
 

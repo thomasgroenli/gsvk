@@ -317,7 +317,7 @@ class Problem:
             s.hist.append(f'nd{self.ndim} coef_zero d={d}')
         elif k < 0.6:
             src = self.alt[d]
-            b.pieces.copy_(src)
+            b.pieces.copy_from(src)
             M[b.pieces.uid] = M[src.uid].copy()
             s.hist.append(f'nd{self.ndim} coef_copy d={d}')
         elif k < 0.7:
@@ -350,7 +350,7 @@ class Problem:
         s = self.s
         pool = self.D if s.rng.random() < 0.6 else self.Pa + self.P
         a, b = s.rng.choice(len(pool), 2, replace=False)
-        pool[b].copy_(pool[a])
+        pool[b].copy_from(pool[a])
         s.M[pool[b].uid] = s.M[pool[a].uid].copy()
 
     def op_write(self):

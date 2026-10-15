@@ -193,7 +193,7 @@ def knob_env(dev, env: dict[str, str]):
             try:
                 yield
             finally:
-                gsvk.release(dev)   # also saves a GS_VK_TUNED_CACHE_DIR blob
+                gsvk.release(dev)   # also saves a GSVK_CACHE_DIR blob
     finally:
         reset_knobs()           # even when the body raised: no knob leaks out
 

@@ -190,7 +190,7 @@ dynamically.
 
 - **SM count:** `VK_NV_shader_sm_builtins`. Without it, the natural grid.
 - **L2 size:** Vulkan reports none. `knobs.L2_BYTES_BY_NAME` lists the
-  measured devices (RTX 3090 and A6000: 6 MiB), and `GS_VK_TUNED_L2_BYTES`
+  measured devices (RTX 3090 and A6000: 6 MiB), and `GSVK_L2_BYTES`
   gives it elsewhere. Unknown means the natural grid.
 - **Resident workgroups per SM at full occupancy:** 1152 threads assumed (12
   of the adjoint's 96-lane workgroups at 48–56 registers). It sets the last
@@ -272,9 +272,9 @@ statistics avoids the wait; positions move little between iterations.
   `CA_MIN_SAMPLES_PER_CELL_LARGE` (16), with `knobs.residency_cap`.
 - Samples per cell as the input to CLUSTER_ADD (TILE_K and RUNS still use
   it, §4.1).
-- `GS_VK_TUNED_RESIDENCY_CAP` and `GS_VK_TUNED_CA_MIN_SPC`, replaced by
-  `GS_VK_TUNED_RESIDENCY` (workgroups per SM, both directions; 0 the natural
-  grid) and `GS_VK_TUNED_CA_MAX_CHANGE` (the change-rate threshold).
+- `GSVK_RESIDENCY_CAP` and `GSVK_CA_MIN_SPC`, replaced by
+  `GSVK_RESIDENCY` (workgroups per SM, both directions; 0 the natural
+  grid) and `GSVK_CA_MAX_CHANGE` (the change-rate threshold).
 
 ## 7. Validation
 

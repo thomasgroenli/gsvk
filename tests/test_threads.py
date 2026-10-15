@@ -82,7 +82,7 @@ class SharedDevice(unittest.TestCase):
         self.run_threads()
 
     def test_sync(self):
-        with knob_env(self.dev, {'GS_VK_TUNED_ASYNC': '0'}):
+        with knob_env(self.dev, {'GSVK_ASYNC': '0'}):
             self.run_threads()
 
 
@@ -96,7 +96,7 @@ class WaitsReleaseTheLock(unittest.TestCase):
         """Run ``call`` in a thread whose first timeline wait parks until the
         main thread has checked the device lock."""
         dev = self.dev
-        real = type(dev).wait_value
+        real = type(dev)._wait_value
         parked, go = threading.Event(), threading.Event()
         worker = {}
 
@@ -110,7 +110,7 @@ class WaitsReleaseTheLock(unittest.TestCase):
             worker['id'] = threading.get_ident()
             call()
 
-        with mock.patch.object(type(dev), 'wait_value', wait_value):
+        with mock.patch.object(type(dev), '_wait_value', wait_value):
             t = threading.Thread(target=target)
             t.start()
             self.assertTrue(parked.wait(10), 'the call never waited')
@@ -138,14 +138,14 @@ class Close(unittest.TestCase):
             import numpy as np, gsvk
             from tests.common import device_under_test
             dev = device_under_test()
-            real = type(dev).wait_value
+            real = type(dev)._wait_value
             parked = threading.Event()
             def slow(self_, value, op, **kw):
                 if threading.current_thread().name == 'w' and not parked.is_set():
                     parked.set()
                     time.sleep(0.3)
                 return real(self_, value, op, **kw)
-            type(dev).wait_value = slow
+            type(dev)._wait_value = slow
             t = dev.tensor(np.arange(10, dtype=np.float32))
             w = threading.Thread(target=lambda: gsvk.wait_idle(dev), name='w')
             w.start()

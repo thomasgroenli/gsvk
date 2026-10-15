@@ -34,7 +34,7 @@ for _ in range(steps):                     # Gauss-Newton steps
   tensor when they run. Python values (`at=` slots, `accumulate`) are fixed
   when recorded.
 - **What can be captured:** `Map`, `Gather`, `Scatter`; `encode`,
-  `histogram`, `permute` and `SortPlan`; `Tensor.zero` and `copy_`.
+  `histogram`, `permute` and `SortPlan`; `Tensor.zero` and `copy_from`.
 - **A library's calls inside a block** keep their own state through the
   replay hooks (§2): `dev.current_capture` is the block's capture.
   rowsolve's `Fit` relinearises that way.

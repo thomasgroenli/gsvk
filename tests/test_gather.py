@@ -14,7 +14,7 @@ import numpy as np
 import gsvk
 from gsvk import ops
 from gsvk import reference as ref
-from gsvk.errors import InvalidError, NdimError, ShapeError
+from gsvk.errors import InvalidError, ShapeError
 from tests.cases import CASES, grouped, make_case, scalars
 from tests.common import device_under_test, rel_err, run_isolated, transfer_lock_order
 
@@ -515,10 +515,10 @@ class Validation(unittest.TestCase):
         with self.assertRaisesRegex(ShapeError, 'multiple'):
             g(c.tpbs, c.x, dev.zeros((9, 7, 3)), [out], **ok)
         n33 = gsvk.MAX_NDIM + 1
-        with self.assertRaisesRegex(NdimError, f'{n33} dims, at most'):
+        with self.assertRaisesRegex(ShapeError, f'{n33} dims, at most'):
             g([[c.tpbs[0][0]] * n33], dev.zeros((c.n, n33), gsvk.ENCODED),
               dev.zeros((1,) * n33 + (2,)), [out], **ok)
-        with self.assertRaisesRegex(NdimError, 'dims'):
+        with self.assertRaisesRegex(ShapeError, 'dims'):
             g([c.tpbs[0][:1]], c.x, P, [out], **ok)
         bad = [[c.tpbs[0][0], gsvk.Basis1D(c.tpbs[0][1].pieces, 1,
                                            dev.tensor(np.arange(3, dtype=np.int32)[None]))]]
@@ -628,7 +628,7 @@ class Knobs(unittest.TestCase):
 
     def test_knob_grid(self):
         from tests.common import REPO
-        T = 'GS_VK_TUNED_'
+        T = 'GSVK_'
         grid = [                                    # (knobs, the paths they must take)
             ({}, ()),
             ({T + 'TILE_K': '1'}, ()),
@@ -768,15 +768,15 @@ class Abi(unittest.TestCase):
                          components=1, k=('w',))
         sq = gsvk.Scatter(lambda sv, p, k: [sv[0], sv[1]], components=1, k=('w',),
                           tap=lambda G, w, k: [k.w * (G[0] * w[0] + G[1] * w[1]) ** 2])
-        used = {i[0] for t in (g.tape, s.tape, s.tap_tape, sq.tap_tape) for i in t.instrs}
+        used = {i[0] for t in (g._tape, s._tape, s._tap_tape, sq._tap_tape) for i in t.instrs}
         arith = {v for v in _trace._ARITH.values()}
         self.assertEqual(arith - used, set())                      # every op is exercised
         mods = {'gather': _spirv.splice(_load_spv('gather'),
-                                        gather=(g.tape.instrs, g.tape.literals))}
+                                        gather=(g._tape.instrs, g._tape.literals))}
         for name, prog in (('scatter', s), ('square', sq)):
             mods[name] = _spirv.splice(_load_spv('scatter_af_grp'),
-                                       scatter=(prog.tape.instrs, prog.tape.literals),
-                                       tap=(prog.tap_tape.instrs, prog.tap_tape.literals))
+                                       scatter=(prog._tape.instrs, prog._tape.literals),
+                                       tap=(prog._tap_tape.instrs, prog._tap_tape.literals))
         val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
         if not os.path.exists(val):
             self.skipTest('spirv-val not found')
@@ -854,7 +854,7 @@ class NoPushDescriptor(unittest.TestCase):
                 print('UNSUPPORTED', e)
         '''
         from tests.common import REPO
-        r = run_isolated(code.format(repo=str(REPO)), {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'})
+        r = run_isolated(code.format(repo=str(REPO)), {'GSVK_FORCE_NO_PUSH_DESCRIPTOR': '1'})
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertIn('UNSUPPORTED', r.stdout)
 

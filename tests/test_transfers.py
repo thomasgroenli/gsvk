@@ -180,7 +180,7 @@ class Prolongation(unittest.TestCase):
         for name, (c, f) in cases.items():
             with self.subTest(case=name), self.assertRaises(gsvk.InvalidError):
                 gsvk.prolongation(c, f)
-        with self.assertRaises(TypeError):
+        with self.assertRaises(gsvk.InvalidError):
             gsvk.prolongation(np.eye(3), np.eye(3))
 
     def test_dead_rows(self):
@@ -270,7 +270,7 @@ class Projection(unittest.TestCase):
         b = np.sort(self.rng.uniform(0.0, 6.0, 9))
         with self.assertRaises(gsvk.InvalidError):
             gsvk.projection(gsvk.bspline(KV(b), 4), gsvk.bspline(KV(b).right_pad_inf(1), 4))
-        with self.assertRaises(TypeError):
+        with self.assertRaises(gsvk.InvalidError):
             gsvk.projection(np.eye(3), np.eye(3))
 
 
@@ -416,7 +416,7 @@ class Krons(unittest.TestCase):
         B = dev.zeros((3, 2, 1))
         with self.assertRaises(gsvk.InvalidError):
             same.apply(B, B.view((3, 2, 1)))
-        with self.assertRaises(TypeError):
+        with self.assertRaises(gsvk.InvalidError):
             gsvk.Kron([np.eye(3)])
         with self.assertRaises(gsvk.ShapeError):
             gsvk.Kron([])

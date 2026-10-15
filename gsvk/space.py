@@ -21,7 +21,7 @@ import numpy as np
 
 from .basis import Axis, Basis1D
 from .device import Device, Tensor
-from .errors import InvalidError, NdimError, ShapeError
+from .errors import InvalidError, ShapeError
 from ._reference_builders import _derivative_order, unreached
 from .knot_vector import KnotVector
 from .validate import MAX_NDIM
@@ -374,9 +374,9 @@ class Space:
         dims = tuple(dims)
         for s in dims:
             if not isinstance(s, Space1D):
-                raise TypeError(f'Space: dims must be Space1D, got {type(s).__name__}')
+                raise InvalidError(f'Space: dims must be Space1D, got {type(s).__name__}')
         if not 1 <= len(dims) <= MAX_NDIM:
-            raise NdimError(f'Space: {len(dims)} dims, expected 1 to MAX_NDIM={MAX_NDIM}')
+            raise ShapeError(f'Space: {len(dims)} dims, expected 1 to MAX_NDIM={MAX_NDIM}')
         object.__setattr__(self, 'dims', dims)
 
     def __setattr__(self, name, value):
@@ -405,7 +405,7 @@ class Space:
     def __rmatmul__(self, x):
         from .spline import SpaceMatrix
         if not isinstance(x, Tensor):
-            raise TypeError('x @ A: x must be a gsvk.Tensor of world positions (a space has no '
+            raise InvalidError('x @ A: x must be a gsvk.Tensor of world positions (a space has no '
                             f'device), got {type(x).__name__}; or evaluate once with '
                             'x @ (A @ c)')
         return SpaceMatrix(self, x)

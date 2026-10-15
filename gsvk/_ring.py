@@ -114,7 +114,7 @@ class _Scratch:
         self.pins -= 1
         if not self.pins and self.parked and not self.dev.closed:
             for buf, mem in self.parked:
-                self.dev.retire_buffer(buf, mem)
+                self.dev._retire_buffer(buf, mem)
             self.parked.clear()
 
     def ensure(self, need: int) -> None:
@@ -124,18 +124,18 @@ class _Scratch:
             if self.pins:   # a capture replays commands that bind it
                 self.parked.append((self.buf, self.mem))
             else:
-                self.dev.retire_buffer(self.buf, self.mem)
+                self.dev._retire_buffer(self.buf, self.mem)
         cap = _align_up(need, self.GRANULE)
-        self.buf, self.mem = self.dev.create_device_local(
+        self.buf, self.mem = self.dev._create_device_local(
             cap, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
         self.capacity = cap
         self.generation += 1
 
     def destroy(self) -> None:
         if self.capacity:
-            self.dev.destroy_buffer(self.buf, self.mem)
+            self.dev._destroy_buffer(self.buf, self.mem)
         for buf, mem in self.parked:
-            self.dev.destroy_buffer(buf, mem)
+            self.dev._destroy_buffer(buf, mem)
         self.parked.clear()
         self.buf, self.mem, self.capacity = vk.VkBuffer(), vk.VkDeviceMemory(), 0
 
@@ -190,11 +190,11 @@ class RingSlot(_Writes):
         self.key = None                         # identity of the recording; None = empty
         self.last_use = 0                       # LRU tick
         self.simultaneous = False               # recorded with SIMULTANEOUS_USE
-        self.cmd = dev.allocate_command_buffer(pool)
-        self.cmd_handle = self.cmd.value   # raw handle for Device.enqueue
+        self.cmd = dev._allocate_command_buffer(pool)
+        self.cmd_handle = self.cmd.value   # raw handle for Device._enqueue
         self.signal_value = 0                   # 0 = never submitted
         self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
-        self.meta_ubo, self.meta_mem, raw, _ = dev.create_host_visible(
+        self.meta_ubo, self.meta_mem, raw, _ = dev._create_host_visible(
             4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
         self.meta_view = raw[:4 * meta_ints].view(np.int32)
         self.meta_bytes = 4 * meta_ints
@@ -211,7 +211,7 @@ class RingSlot(_Writes):
         _end(self.cmd, op, host)
 
     def submit(self, op: str, wait: bool) -> int:
-        """Queue this slot's cmd buffer on the device (Device.enqueue) and
+        """Queue this slot's cmd buffer on the device (Device._enqueue) and
         return its timeline value; with ``wait`` (sync mode), block until it
         completes. The wait stays under the device lock: with two threads
         in sync mode, waiting outside it measured -0..-26% for 30-40 us calls
@@ -219,17 +219,17 @@ class RingSlot(_Writes):
         it joins is refused, the device restores this slot's previous
         signal value."""
         dev = self.dev
-        s = dev.enqueue(self.cmd_handle, op, undo=(self, self.signal_value), check_idle=not wait)
+        s = dev._enqueue(self.cmd_handle, op, undo=(self, self.signal_value), check_idle=not wait)
         self.signal_value = s
         if wait:
-            dev.wait_value(s, op)
+            dev._wait_value(s, op)
         return s
 
     def wait(self, op: str) -> None:
-        self.dev.wait_value(self.signal_value, op)
+        self.dev._wait_value(self.signal_value, op)
 
     def destroy(self) -> None:
-        self.dev.destroy_buffer(self.meta_ubo, self.meta_mem)
+        self.dev._destroy_buffer(self.meta_ubo, self.meta_mem)
 
 
 def _last_use(s) -> int:

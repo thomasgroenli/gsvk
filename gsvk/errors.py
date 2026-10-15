@@ -1,9 +1,5 @@
-"""Exception types.
-
-These replace the C ABI's ``NTM_ERR_*`` status codes: validators raise
-the subclass matching the status the C validator would have returned,
-so the failure class is still checkable.
-"""
+"""Exception types. Every error gsvk raises on purpose is a GsError; the
+argument errors are also ValueErrors, as Python's own."""
 
 from __future__ import annotations
 
@@ -13,24 +9,22 @@ class GsError(Exception):
 
 
 class InvalidError(GsError, ValueError):
-    """NTM_ERR_INVALID — an argument is out of range."""
-
-
-class NdimError(GsError, ValueError):
-    """NTM_ERR_NDIM — a tensor has the wrong rank."""
+    """An argument is invalid: of the wrong type, out of range, or in a
+    state the call cannot use (freed, read-only, inside a capture)."""
 
 
 class ShapeError(GsError, ValueError):
-    """NTM_ERR_SHAPE — tensor shapes don't agree."""
+    """A tensor's shape, rank or dtype layout does not fit the call, or
+    tensors' shapes do not agree."""
 
 
 class DeviceMismatchError(GsError, ValueError):
-    """NTM_ERR_DEVICE_MISMATCH — tensors live on different devices."""
+    """Tensors of one call live on different devices."""
 
 
 class UnsupportedError(GsError, NotImplementedError):
-    """The device lacks a feature an operation needs (e.g. push descriptors
-    for encode / histogram / permute); gsvk.reference has host fallbacks."""
+    """The device lacks a feature an operation needs (e.g. push descriptors,
+    which every kernel needs); gsvk.reference has host versions."""
 
 
 class VulkanError(GsError, RuntimeError):

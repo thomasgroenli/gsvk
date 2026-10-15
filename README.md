@@ -274,24 +274,54 @@ with dev.capture() as cg:                             # one CG solve
 cg.replay()                                           # the same calls, one submit
 ```
 
-The `GS_VK_TUNED_*` environment variables override the tuning defaults
+The `GSVK_*` environment variables override the tuning defaults
 and a few runtime behaviours (async dispatch, the tensor pool, the
 transfer queue). [docs/TUNING.md](docs/TUNING.md) §5 has the table, and
 the rest of it the measurements behind each default and the driver-quirk
 notes.
+
+## Devices, tensors and errors
+
+- **Devices.** `gsvk.devices()` lists `(index, name, type)`; `gsvk.device(i)`
+  opens one (`$GSVK_DEVICE` without an argument). A `Device` has `index`,
+  `name`, `type`, `props` (its `VkPhysicalDeviceProperties`), `sm_count`,
+  `max_ssbo_bytes`, the features `has_atomic_float`, `has_push_descriptor`
+  and `nan_preserve32`, `driver_info()`, and for interop its Vulkan handles
+  `instance`, `phys`, `device`, `queue` and `queue_family` (gsvk owns them).
+- **Tensors.** `dev.tensor(array)`, `dev.empty(shape, dtype)` and
+  `dev.zeros(shape, dtype)` make device-local, row-major tensors of float32,
+  int32 or `gsvk.ENCODED`. A `Tensor` has `shape`, `dtype`, `ndim`,
+  `nbytes`, `strides`, `device`, `uid` (never reused) and `version` (counts
+  the writes to it), and:
+  - `numpy()` and `write(array)`: host transfers;
+  - `zero()`, `fill(value)` and `copy_from(src)`: on the device, and
+    recorded inside a capture;
+  - `view(shape)`: the same allocation with another shape;
+  - `free()`, `alive`, `aliases(other)`;
+  - `read_only`: set it, and every kernel and transfer refuses to write it;
+  - `buffer`: its `VkBuffer`, for interop.
+- **Execution.** `dev.capture()`, `dev.capturing`, `dev.current_capture`;
+  `dev.flush()` and `dev.wait_idle()`, or `gsvk.flush()` and
+  `gsvk.wait_idle()` for every device; `dev.trim()` returns pooled memory,
+  `gsvk.release()` the kernel caches, `dev.close()` and `gsvk.shutdown()`
+  the devices.
+- **Errors.** Everything gsvk raises on purpose is a `gsvk.GsError`:
+  `InvalidError` (an argument, also a `ValueError`), `ShapeError` (shapes,
+  ranks and layouts), `DeviceMismatchError`, `UnsupportedError` (a feature
+  the device lacks) and `VulkanError`.
 
 ## Threads and multiple GPUs
 
 - **One device, several threads.** Calls from any thread are safe. Each
   device serializes its host-side work under one lock, and the GPU runs
   everything in submission order on one timeline.
-- **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`, `fill_`,
-  `copy_`) and `wait_idle` wait outside the device lock, so a large
+- **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`, `fill`,
+  `copy_from`) and `wait_idle` wait outside the device lock, so a large
   `numpy()` in one thread does not stall another thread's kernel calls. On
   an RTX 3090, an async loop of interpolation calls (then `gsvk.apply`)
   went from 25–28k to 56–60k calls/s next to a thread reading 16 MB in a
   loop.
-- **Sync mode.** With `GS_VK_TUNED_ASYNC=0`, kernel calls wait under the
+- **Sync mode.** With `GSVK_ASYNC=0`, kernel calls wait under the
   lock. With two threads, waiting outside it measured 0–26% slower for
   30–40 µs calls, and neither reliably better nor worse for longer ones.
 - **Freeing tensors.** Dropping or freeing a tensor never waits for the
@@ -307,7 +337,7 @@ notes.
 ## Runtime behaviour
 
 - **Asynchronous by default, no `stream` argument.** Kernel calls return once
-  their work is submitted. `GS_VK_TUNED_ASYNC=0` waits for the GPU after
+  their work is submitted. `GSVK_ASYNC=0` waits for the GPU after
   every call. Reads need no `wait_idle()` in either mode (next bullet). A
   GPU error such as device loss surfaces at the next call that waits rather
   than at the call that caused it.
@@ -329,13 +359,13 @@ notes.
   cached by size class, up to 256 MiB. Memory is reused once the GPU is done
   with the old tensor, so `dev.empty()` can hold stale data from earlier
   tensors in the same process. `dev.trim()` returns cached memory to the
-  driver, and `GS_VK_TUNED_POOL=0` allocates per tensor as before.
+  driver, and `GSVK_POOL=0` allocates per tensor as before.
 - **Dispatch-size check.** Encode-family dispatches that would exceed
   `maxComputeWorkGroupCount[0]` raise instead of submitting.
 - **Device requirements.** Vulkan 1.2 with timeline semaphores, std430
   uniform buffers and `VK_KHR_push_descriptor`, which every kernel needs
   (without it they raise `UnsupportedError`;
-  `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` behaves as such a device). Float
+  `GSVK_FORCE_NO_PUSH_DESCRIPTOR` behaves as such a device). Float
   atomics and subgroup operations are used where present (TUNING §4).
 
 ## Layout
@@ -365,7 +395,7 @@ gsvk/_mapkernel.py map pipelines, partials and recordings per device
 gsvk/_spirv.py     programs written into the gather, scatter and map modules as straight-line SPIR-V
 gsvk/ops.py        the program language's functions
 gsvk/capture.py    Capture: calls recorded into one command buffer and replayed (docs/CAPTURE.md)
-gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
+gsvk/knobs.py      GSVK_* env knobs and the default pickers
 gsvk/validate.py   input validation of the encode family and of tpbs
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
 gsvk/reference.py  float64 oracles, one per kernel, on the kernel's own arguments; the builder oracles

@@ -38,7 +38,7 @@ def dirty_empty():
 
     def empty(self, shape, dtype=np.float32):
         t = real(self, shape, dtype)
-        return t.fill_(123.0) if np.dtype(dtype) == np.float32 else t
+        return t.fill(123.0) if np.dtype(dtype) == np.float32 else t
 
     with mock.patch.object(gsvk.Device, 'empty', empty):
         yield
@@ -99,7 +99,7 @@ class Notation(unittest.TestCase):
         self.assertEqual(got.shape, (*self.A.shape, 3))
         self.assertLess(rel_err(got.numpy(), want), TOL)
         self.assertIs(M.T.T, M)
-        out = self.dev.empty(got.shape).fill_(7.0)    # overwritten, not added to
+        out = self.dev.empty(got.shape).fill(7.0)    # overwritten, not added to
         M.T.apply(R, out, accumulate=False)
         self.assertLess(rel_err(out.numpy(), want), TOL)
         M.T.apply(R, out)
@@ -109,7 +109,7 @@ class Notation(unittest.TestCase):
         M = self.X @ self.A
         want = reference_forward(self.A, M.x_encoded.numpy(), self.c)
         masked = np.isnan(want).any(axis=1)
-        d = self.dev.empty((len(self.x), 2)).fill_(1.0)
+        d = self.dev.empty((len(self.x), 2)).fill(1.0)
         M.apply(self.C, d)
         got = d.numpy()
         self.assertLess(rel_err(got[~masked], want[~masked] + 1), TOL)
@@ -144,9 +144,9 @@ class Notation(unittest.TestCase):
 
     def test_validation(self):
         A = self.A
-        with self.assertRaises(TypeError):
+        with self.assertRaises(gsvk.InvalidError):
             self.x @ A                                 # a space has no device
-        with self.assertRaises(TypeError):
+        with self.assertRaises(gsvk.InvalidError):
             A @ self.c                                 # coefficients must be a Tensor
         with self.assertRaises(gsvk.ShapeError):
             A @ self.dev.tensor(self.c[..., 0])        # no channel axis
@@ -184,19 +184,19 @@ class Fill(unittest.TestCase):
 
     def test_fill(self):
         dev = device_under_test()
-        t = dev.empty((5, 3)).fill_(math.nan)
+        t = dev.empty((5, 3)).fill(math.nan)
         self.assertTrue(np.isnan(t.numpy()).all())
-        i = dev.empty((4,), np.int32).fill_(-7)
+        i = dev.empty((4,), np.int32).fill(-7)
         np.testing.assert_array_equal(i.numpy(), -7)
         with self.assertRaises(gsvk.InvalidError):
-            dev.empty((2, 1), gsvk.ENCODED).fill_(0)
+            dev.empty((2, 1), gsvk.ENCODED).fill(0)
         with self.assertRaises(gsvk.InvalidError):
             ro = dev.zeros((3,))
             ro.read_only = True
-            ro.fill_(1)                                # read-only
+            ro.fill(1)                                # read-only
         with dev.capture():
             u = dev.empty((3,))
-            u.fill_(1.5)
+            u.fill(1.5)
         np.testing.assert_array_equal(u.numpy(), 1.5)
 
 

@@ -1,4 +1,4 @@
-"""Runtime tuning knobs (``GS_VK_TUNED_*`` environment variables).
+"""Runtime tuning knobs (``GSVK_*`` environment variables).
 
 Each knob is read once on first use and cached for the process.
 Defaults, ranges and the measurements behind them: docs/TUNING.md (§
@@ -8,7 +8,16 @@ numbers below).
 from __future__ import annotations
 
 import os
+import warnings
 from functools import cache
+
+#: The knobs' former prefix (the C tuned kernel's); a variable with it is
+#: no longer read, and importing gsvk warns once that it is ignored.
+_FORMER_PREFIX = 'GS_VK_TUNED_'
+_former = sorted(k for k in os.environ if k.startswith(_FORMER_PREFIX))
+if _former:
+    warnings.warn(f'gsvk ignores {", ".join(_former)}: the knobs are GSVK_* now '
+                  f'(e.g. GSVK_{_former[0][len(_FORMER_PREFIX):]})', stacklevel=2)
 
 
 def _int_env(name: str) -> int | None:
@@ -37,66 +46,66 @@ def _clamp(v: int, lo: int, hi: int) -> int:
 
 @cache
 def debug_enabled() -> bool:
-    """GS_VK_TUNED_DEBUG: print per-call GPU time from timestamp queries."""
-    return 'GS_VK_TUNED_DEBUG' in os.environ
+    """GSVK_DEBUG: print per-call GPU time from timestamp queries."""
+    return 'GSVK_DEBUG' in os.environ
 
 
 @cache
 def async_dispatch() -> bool:
     """Kernel calls submit and return, waiting only at slot reuse, host reads
-    and wait_idle (on by default); GS_VK_TUNED_ASYNC=0 waits after every
+    and wait_idle (on by default); GSVK_ASYNC=0 waits after every
     call. Reads stay correct either way: every submission waits
     on the previous one's timeline value. §5."""
-    v = _int_env('GS_VK_TUNED_ASYNC')
+    v = _int_env('GSVK_ASYNC')
     return v is None or v > 0
 
 
 @cache
 def spin_us() -> int | None:
-    """GS_VK_TUNED_SPIN_US: how long a host wait spins before blocking (µs).
+    """GSVK_SPIN_US: how long a host wait spins before blocking (µs).
     Unset: 500 where the driver spins inside a timed vkWaitSemaphores, 64
     where gsvk polls from Python (holding the GIL between polls; set 0 when
     several threads share the process). §1.5."""
-    v = _int_env('GS_VK_TUNED_SPIN_US')
+    v = _int_env('GSVK_SPIN_US')
     return None if v is None else max(0, v)
 
 
 @cache
 def wait_mode() -> str:
-    """GS_VK_TUNED_WAIT_MODE=timed|poll overrides the per-device probe of
+    """GSVK_WAIT_MODE=timed|poll overrides the per-device probe of
     whether a short timed vkWaitSemaphores spins in the driver. §1.5."""
-    v = os.environ.get('GS_VK_TUNED_WAIT_MODE', 'auto').strip().lower()
+    v = os.environ.get('GSVK_WAIT_MODE', 'auto').strip().lower()
     return v if v in ('timed', 'poll') else 'auto'
 
 
 @cache
 def transfer_queue() -> bool:
-    """GS_VK_TUNED_TRANSFER_QUEUE=1: Tensor.write / numpy on a transfer-only
+    """GSVK_TRANSFER_QUEUE=1: Tensor.write / numpy on a transfer-only
     queue family (the copy engines) when the device has one. Off by default:
     it pays when other work time-slices the compute queue. Read at device
     creation."""
-    return os.environ.get('GS_VK_TUNED_TRANSFER_QUEUE', '0').strip() not in ('', '0')
+    return os.environ.get('GSVK_TRANSFER_QUEUE', '0').strip() not in ('', '0')
 
 
 @cache
 def uma_direct() -> bool:
-    """GS_VK_TUNED_UMA=1: where device-local memory is also host-visible and
+    """GSVK_UMA=1: where device-local memory is also host-visible and
     coherent (the first device-local type; in practice CPU drivers such as
     llvmpipe), map tensors and write / read them directly instead of through
     staging copies. Needs the memory pool. Read at device creation."""
-    return os.environ.get('GS_VK_TUNED_UMA', '0').strip() not in ('', '0')
+    return os.environ.get('GSVK_UMA', '0').strip() not in ('', '0')
 
 
 @cache
 def memory_pool() -> bool:
     """Tensors come from the caching sub-allocator (gsvk._pool);
-    GS_VK_TUNED_POOL=0 allocates each tensor separately."""
-    return os.environ.get('GS_VK_TUNED_POOL', '1').strip() != '0'
+    GSVK_POOL=0 allocates each tensor separately."""
+    return os.environ.get('GSVK_POOL', '1').strip() != '0'
 
 
 @cache
 def _tile_k_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_TILE_K')
+    v = _int_env('GSVK_TILE_K')
     return None if v is None else _clamp(v, 1, 16)
 
 
@@ -139,13 +148,13 @@ def tile_k_value(ndim: int, grouped_scatter: bool = False, n_channels: int = 0,
 
 @cache
 def _max_wgs_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_MAX_WGS')
+    v = _int_env('GSVK_MAX_WGS')
     return None if v is None else max(1, v)
 
 
 def max_workgroups(device_max: int) -> int:
     """Most gather / scatter workgroups along x: the device's
-    maxComputeWorkGroupCount[0], or GS_VK_TUNED_MAX_WGS below it. Callers
+    maxComputeWorkGroupCount[0], or GSVK_MAX_WGS below it. Callers
     dispatch the natural count (one chunk per workgroup) up to this, and the
     grid-stride loop covers the rest. Striding hands a workgroup chunks a
     grid apart, so the resident workgroups split across distant samples: a
@@ -157,7 +166,7 @@ def max_workgroups(device_max: int) -> int:
 
 @cache
 def _smem_cap() -> int:
-    v = _int_env('GS_VK_TUNED_SMEM_CAP')
+    v = _int_env('GSVK_SMEM_CAP')
     return 0 if v is None else max(0, v)
 
 
@@ -182,7 +191,7 @@ def smem_floats_for_call(total_coefs_floats: int, device_max_smem_floats: int) -
 
 @cache
 def _wg_size_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_WG_SIZE')
+    v = _int_env('GSVK_WG_SIZE')
     return None if v is None else _clamp(v, 1, 1024)
 
 
@@ -205,13 +214,13 @@ def wg_size_value(ndim: int, adjoint: bool = False, register_only: bool = True) 
 
 @cache
 def _max_cached_ch_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_MAX_CACHED_CH')
+    v = _int_env('GSVK_MAX_CACHED_CH')
     return None if v is None else _clamp(v, 1, 256)
 
 
 @cache
 def _max_register_ch_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_MAX_REGISTER_CH')
+    v = _int_env('GSVK_MAX_REGISTER_CH')
     return None if v is None else _clamp(v, 0, 64)
 
 
@@ -226,7 +235,7 @@ def channel_tier(n_channels: int, ndim: int, cpu: bool = False) -> tuple[int, in
     8 for ndim <= 2 or <= 8 channels, 16 above. Adjoint: 8 ch -24..-47%,
     16 ch -30..-54%, 32-64 ch -72..-85%. Forward: 5-61% faster. On
     llvmpipe 16 is best (forward -44..-51%, adjoint -8..-16%).
-    GS_VK_TUNED_MAX_CACHED_CH / _MAX_REGISTER_CH override; the register
+    GSVK_MAX_CACHED_CH / _MAX_REGISTER_CH override; the register
     tier defaults to the whole chunk."""
     mcc = _max_cached_ch_env()
     if mcc is None:
@@ -244,7 +253,7 @@ def channel_tier(n_channels: int, ndim: int, cpu: bool = False) -> tuple[int, in
 
 @cache
 def _histogram_mode_env() -> str | None:
-    v = os.environ.get('GS_VK_TUNED_HIST_MODE', '').strip().lower()
+    v = os.environ.get('GSVK_HIST_MODE', '').strip().lower()
     return v if v in ('rank', 'smem', 'atomic') else None
 
 
@@ -260,7 +269,7 @@ def histogram_mode(B: int, n_samples: int, smem_floats_per_wg: int) -> str:
     'rank'   the count pass records each sample's rank in its bucket, so
              the indices pass writes sample_indices without atomics;
     'atomic' the original count + cursor atomics.
-    GS_VK_TUNED_HIST_MODE forces one (smem falls back to rank when B does
+    GSVK_HIST_MODE forces one (smem falls back to rank when B does
     not fit shared memory)."""
     fits = B <= min(HIST_SMEM_MAX_B, smem_floats_per_wg)
     env = _histogram_mode_env()
@@ -271,7 +280,7 @@ def histogram_mode(B: int, n_samples: int, smem_floats_per_wg: int) -> str:
 
 @cache
 def _chunk_split_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_CHUNK_SPLIT')
+    v = _int_env('GSVK_CHUNK_SPLIT')
     return None if v is None else _clamp(v, 1, 65535)
 
 
@@ -283,7 +292,7 @@ def chunk_split(n_channels: int, max_cached_ch: int, group_x: int, cpu: bool = F
     chunk loop). Fills about RESIDENT_WG_TARGET workgroups (RTX 3090: 82 SMs
     x 16 resident blocks = 1312) when the samples alone dispatch fewer, so
     only small-n, many-channel calls split. Off on CPU devices.
-    GS_VK_TUNED_CHUNK_SPLIT caps y (1 disables). §1.9."""
+    GSVK_CHUNK_SPLIT caps y (1 disables). §1.9."""
     n_chunks = -(-n_channels // max_cached_ch)
     env = _chunk_split_env()
     if env is not None:
@@ -297,7 +306,7 @@ def chunk_split(n_channels: int, max_cached_ch: int, group_x: int, cpu: bool = F
 
 @cache
 def _combo_split_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_COMBO_SPLIT')
+    v = _int_env('GSVK_COMBO_SPLIT')
     return None if v is None else _clamp(v, 1, 64)
 
 
@@ -315,7 +324,7 @@ def combo_split(ndim: int, adjoint: bool, n_samples: int, orders, tile_k: int, w
     workgroup. RTX 3090, 4 ch, vs no split: 1k-4k samples 2D -48..-57%,
     3D -50..-65%, 4D -61..-78%; 16k -18..-31%; 1D (dim 0 only) -13..-23%;
     it turns off by 32k-64k threads, where splitting is up to 4x slower.
-    Forward, register-only tiers, GPUs. GS_VK_TUNED_COMBO_SPLIT sets the
+    Forward, register-only tiers, GPUs. GSVK_COMBO_SPLIT sets the
     total (1 disables). §1.9."""
     if adjoint or max_register_ch < max_cached_ch:
         return 1, 1
@@ -341,7 +350,7 @@ def combo_split(ndim: int, adjoint: bool, n_samples: int, orders, tile_k: int, w
 
 @cache
 def _coalesce_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_COALESCE_DUAL')
+    v = _int_env('GSVK_COALESCE_DUAL')
     return None if v is None else int(v != 0)
 
 
@@ -355,7 +364,7 @@ def coalesce_dual(n_channels: int, ndim: int, adjoint: bool, max_cached_ch: int,
     tiers only. On from COALESCE_MIN_CH channels on GPUs: RTX 3090, 1e6
     sorted samples, 16 / 32 / 64 ch, 1D -28/-43/-18%, 2D -23/-44/-37%,
     3D -14/-23/-22%, 4D -3/-6/-5%; +1..4% at 4-8 ch. Off on CPU devices
-    (llvmpipe 5-40% slower in the audit). GS_VK_TUNED_COALESCE_DUAL=0/1
+    (llvmpipe 5-40% slower in the audit). GSVK_COALESCE_DUAL=0/1
     overrides. §1.9."""
     if adjoint or max_register_ch < max_cached_ch:
         return 0
@@ -367,7 +376,7 @@ def coalesce_dual(n_channels: int, ndim: int, adjoint: bool, max_cached_ch: int,
 
 @cache
 def _dim0_cache_env() -> int | None:
-    return _int_env('GS_VK_TUNED_DIM0_CACHE')
+    return _int_env('GSVK_DIM0_CACHE')
 
 
 DIM0_CACHE_MAX = 16     # MUST equal DIM0_CACHE_MAX in walk_common.glsl
@@ -383,7 +392,7 @@ def dim0_cache(ndim: int, order0: int, combo_split0: int, tile_k: int, adjoint: 
     samples. RTX 3090, 1e6 sorted samples, order 4: forward -16..-37% at
     1-32 channels. The adjoint gains -5..-16% up to 8-channel chunks; with
     16-channel chunks (3D / 4D from 16 channels) it spills and loses
-    3-5%, so it is off there. GS_VK_TUNED_DIM0_CACHE=0 disables, 1 forces
+    3-5%, so it is off there. GSVK_DIM0_CACHE=0 disables, 1 forces
     it on. §2.5."""
     env = _dim0_cache_env()
     if ndim < 2 or env == 0:
@@ -396,12 +405,12 @@ def dim0_cache(ndim: int, order0: int, combo_split0: int, tile_k: int, adjoint: 
 
 @cache
 def _cluster_add_threshold() -> int | None:
-    v = _int_env('GS_VK_TUNED_CA_MAX_NCH')
+    v = _int_env('GSVK_CA_MAX_NCH')
     return None if v is None else max(0, v)
 
 
 def cluster_add_env_decision(n_channels: int) -> int | None:
-    """Forced CLUSTER_ADD from GS_VK_TUNED_CA_MAX_NCH, or None if unset. §1.11."""
+    """Forced CLUSTER_ADD from GSVK_CA_MAX_NCH, or None if unset. §1.11."""
     thr = _cluster_add_threshold()
     if thr is None:
         return None
@@ -426,7 +435,7 @@ CA_MAX_CHANGE_RATE_PLAIN = 1 / 32
 
 @cache
 def _ca_max_change_env() -> float | None:
-    v = _float_env('GS_VK_TUNED_CA_MAX_CHANGE')
+    v = _float_env('GSVK_CA_MAX_CHANGE')
     return None if v is None else max(0.0, v)
 
 
@@ -436,7 +445,7 @@ def cluster_add_default(n_channels: int, change_rate: float, grouped: bool = Fal
     (gsvk.order_stats): on up to CA_MAX_CHANGE_RATE with the grouped module
     (subgroups wider than 32 lanes need a subgroup's worth of samples per
     run, 1 / subgroup_size) or CA_MAX_CHANGE_RATE_PLAIN with the plain one,
-    n_channels <= 256. GS_VK_TUNED_CA_MAX_CHANGE overrides the threshold (1:
+    n_channels <= 256. GSVK_CA_MAX_CHANGE overrides the threshold (1:
     always on). §1.11."""
     if n_channels > 256:
         return 0
@@ -460,7 +469,7 @@ def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int, grouped: 
 
 
 #: L2 cache sizes by device name (substring), for adjoint_residency: Vulkan
-#: reports none. Only devices the rule was measured on; GS_VK_TUNED_L2_BYTES
+#: reports none. Only devices the rule was measured on; GSVK_L2_BYTES
 #: gives the size elsewhere, and without one the adjoint keeps the natural
 #: grid. §1.4.
 L2_BYTES_BY_NAME = (('GeForce RTX 3090', 6 << 20), ('RTX A6000', 6 << 20))
@@ -477,7 +486,7 @@ PER_LANE_MAX_WGS_PER_SM = 3
 
 @cache
 def _l2_bytes_env() -> int | None:
-    v = _int_env('GS_VK_TUNED_L2_BYTES')
+    v = _int_env('GSVK_L2_BYTES')
     return None if v is None else max(0, v)
 
 
@@ -494,7 +503,7 @@ def l2_bytes(device_name: str) -> int:
 
 @cache
 def _residency_env() -> int | None:
-    return _int_env('GS_VK_TUNED_RESIDENCY')
+    return _int_env('GSVK_RESIDENCY')
 
 
 def residency_steps(wg_size: int) -> tuple:
@@ -505,7 +514,7 @@ def residency_steps(wg_size: int) -> tuple:
 
 
 def residency_override() -> int | None:
-    """GS_VK_TUNED_RESIDENCY: workgroups per SM for both directions (0: the
+    """GSVK_RESIDENCY: workgroups per SM for both directions (0: the
     natural grid), or None for the defaults."""
     env = _residency_env()
     return None if env is None else max(0, env)
@@ -533,7 +542,7 @@ def adjoint_residency(working_set, stencil: int, l2: int, per_lane: bool) -> int
     cell, sorted, block-shuffled, coarse-sorted and random orders), against
     the best of 1-12 per SM and the natural grid: median 1.00, 90th
     percentile 1.10, worst 1.47 (block-shuffled input, where the window's
-    union of blocks overstates the reuse at stake). GS_VK_TUNED_RESIDENCY
+    union of blocks overstates the reuse at stake). GSVK_RESIDENCY
     overrides: N workgroups per SM, 0 the natural grid (returned as 0)."""
     env = residency_override()
     if env is not None:
@@ -575,7 +584,7 @@ def cluster_add_allowed(grouped: bool, vendor_id: int) -> bool:
 
 @cache
 def _group_reduce_env() -> bool | None:
-    v = _int_env('GS_VK_TUNED_GROUP_REDUCE')
+    v = _int_env('GSVK_GROUP_REDUCE')
     return None if v is None else v != 0
 
 
@@ -584,35 +593,35 @@ def group_reduce(device_type: str) -> bool:
     it. Default: GPUs only. On llvmpipe its shuffles are slow at widths
     other than the native one (Zen 2, 3D adjoint: -41% at 8 lanes, +28% at
     4, +78% at 16), so CPU devices keep the per-atomic probe.
-    GS_VK_TUNED_GROUP_REDUCE=1 / 0 forces it on / off. §1.11."""
+    GSVK_GROUP_REDUCE=1 / 0 forces it on / off. §1.11."""
     env = _group_reduce_env()
     return (device_type != 'cpu') if env is None else env
 
 
 @cache
 def force_no_subgroup() -> bool:
-    """GS_VK_TUNED_FORCE_NO_SUBGROUP: fail the subgroup probe (tests the
+    """GSVK_FORCE_NO_SUBGROUP: fail the subgroup probe (tests the
     CLUSTER_ADD=0 fallback on capable hardware)."""
-    return 'GS_VK_TUNED_FORCE_NO_SUBGROUP' in os.environ
+    return 'GSVK_FORCE_NO_SUBGROUP' in os.environ
 
 
 @cache
 def force_cas() -> bool:
-    """GS_VK_TUNED_FORCE_CAS: use the atomicCompSwap adjoint even when
+    """GSVK_FORCE_CAS: use the atomicCompSwap adjoint even when
     VK_EXT_shader_atomic_float is available. §2.2.1."""
-    return 'GS_VK_TUNED_FORCE_CAS' in os.environ
+    return 'GSVK_FORCE_CAS' in os.environ
 
 
 @cache
 def force_no_push_descriptor() -> bool:
-    """GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR: behave as a device without
+    """GSVK_FORCE_NO_PUSH_DESCRIPTOR: behave as a device without
     VK_KHR_push_descriptor (every kernel unsupported), on
     hardware that has the extension."""
-    return 'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR' in os.environ
+    return 'GSVK_FORCE_NO_PUSH_DESCRIPTOR' in os.environ
 
 
 def pipeline_cache_dir() -> str | None:
-    """GS_VK_TUNED_CACHE_DIR: persist VkPipelineCache blobs. Re-read on every
+    """GSVK_CACHE_DIR: persist VkPipelineCache blobs. Re-read on every
     call, so it can be cleared before release."""
-    d = os.environ.get('GS_VK_TUNED_CACHE_DIR')
+    d = os.environ.get('GSVK_CACHE_DIR')
     return d or None

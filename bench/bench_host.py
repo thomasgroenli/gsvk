@@ -33,8 +33,8 @@ PERIODS = (1, 2, 3, 5, 9)
 def _stub_submit(self, op, wait):
     # Claim a timeline value as submit() would, then give it back so later
     # real waits (tensor transfers, wait_idle) never wait on it.
-    self.dev.next_signal()
-    self.dev.last_signal -= 1
+    self.dev._next_signal()
+    self.dev._last_signal -= 1
 
 
 def time_us(fn, n, repeats):

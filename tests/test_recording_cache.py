@@ -80,14 +80,14 @@ class RecordingCacheHits(unittest.TestCase):
         only when a source tensor is written (used to run on every call)."""
         dev = self.dev
         fills = []
-        real = type(dev).enqueue
+        real = type(dev)._enqueue
 
         def spy(self_, cmd, op, *a, **kw):
             if op.endswith('concat fill'):
                 fills.append(op)
             return real(self_, cmd, op, *a, **kw)
         coefs, strides, tables, x, primal, dual = self.problem
-        with mock.patch.object(type(dev), 'enqueue', spy):
+        with mock.patch.object(type(dev), '_enqueue', spy):
             self.run_n(6)
             self.assertEqual(len(fills), 1)
             new = coefs[0] * 2

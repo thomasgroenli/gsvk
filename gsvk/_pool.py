@@ -76,7 +76,7 @@ class DevicePool:
     def create(self, nbytes: int):
         """(VkBuffer, PoolAlloc) for a tensor of ``nbytes`` bytes."""
         d = self.dev.device
-        bci = self.dev.buffer_info(nbytes, self.usage, shared=True)
+        bci = self.dev._buffer_info(nbytes, self.usage, shared=True)
         buf = vk.VkBuffer()
         check(vk.vkCreateBuffer(d, bci.ref, None, buf.ref), 'vkCreateBuffer')
         try:
@@ -195,7 +195,7 @@ class DevicePool:
     # ---- driver calls -----------------------------------------------------------
 
     def _allocate(self, size: int, bits: int):
-        t = self.dev.find_memory_type(bits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+        t = self.dev._find_memory_type(bits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
         mai = vk.VkMemoryAllocateInfo(sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                                       allocationSize=size, memoryTypeIndex=t)
         mem = vk.VkDeviceMemory()

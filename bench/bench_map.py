@@ -46,13 +46,13 @@ def main() -> int:
 
     def timeit(f, reps):
         f()
-        dev.read(S)
+        S.numpy()
         best = float('inf')
         for _ in range(args.repeats):
             t = time.perf_counter()
             for _ in range(reps):
                 f()
-            dev.read(S)
+            S.numpy()
             best = min(best, (time.perf_counter() - t) / reps)
         return best
 

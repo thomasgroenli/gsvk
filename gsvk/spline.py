@@ -24,7 +24,7 @@ import numpy as np
 
 from .device import Tensor
 from .encoded import ENCODED
-from .errors import ShapeError
+from .errors import InvalidError, ShapeError
 from .identity import interpolate, spread
 from .kernel import encode
 from .space import Space
@@ -34,7 +34,7 @@ __all__ = ['SpaceMatrix', 'Spline']
 
 def _positions(space: Space, x, what: str) -> Tensor:
     if not isinstance(x, Tensor):
-        raise TypeError(f'{what}: x must be a gsvk.Tensor of world positions, got '
+        raise InvalidError(f'{what}: x must be a gsvk.Tensor of world positions, got '
                         f'{type(x).__name__}')
     if x.dtype != np.float32 or x.ndim != 2 or x.shape[1] != space.ndim:
         raise ShapeError(f'{what}: x must be float32 (n, {space.ndim}), got {x.dtype} '
@@ -44,7 +44,7 @@ def _positions(space: Space, x, what: str) -> Tensor:
 
 def _coefficients(space: Space, c, what: str) -> Tensor:
     if not isinstance(c, Tensor):
-        raise TypeError(f'{what}: coefficients must be a gsvk.Tensor, got {type(c).__name__}')
+        raise InvalidError(f'{what}: coefficients must be a gsvk.Tensor, got {type(c).__name__}')
     if c.dtype != np.float32 or c.ndim != space.ndim + 1 or c.shape[:-1] != space.shape:
         raise ShapeError(f'{what}: coefficients must be float32 (*{space.shape}, n_ch), got '
                          f'{c.dtype} {c.shape}')
@@ -54,7 +54,7 @@ def _coefficients(space: Space, c, what: str) -> Tensor:
 def _evaluate(tpb, x_encoded: Tensor, c: Tensor) -> Tensor:
     """f(x) into a new tensor; NaN where the position is masked."""
     out = c.device.empty((x_encoded.shape[0], c.shape[-1]))
-    out.fill_(math.nan)
+    out.fill(math.nan)
     interpolate(tpb, x_encoded, c, out)
     return out
 

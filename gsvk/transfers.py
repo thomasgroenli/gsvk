@@ -220,7 +220,7 @@ def prolongation(coarse: Space1D, fine: Space1D) -> AxisMatrix:
     if isinstance(coarse, Space) and isinstance(fine, Space):
         return Kron([prolongation(c, f) for c, f in _pairs(coarse, fine, 'prolongation')])
     if not isinstance(coarse, Space1D) or not isinstance(fine, Space1D):
-        raise TypeError('prolongation: two Space1D (or two Space, for a Kron)')
+        raise InvalidError('prolongation: two Space1D (or two Space, for a Kron)')
     kc, kf = coarse.kv, fine.kv
     _check_refines(kc, kf)
     bc, bf = np.asarray(kc.base), np.asarray(kf.base)
@@ -309,7 +309,7 @@ def projection(src: Space1D, dst: Space1D) -> AxisMatrix:
     if isinstance(src, Space) and isinstance(dst, Space):
         return Kron([projection(a, b) for a, b in _pairs(src, dst, 'projection')])
     if not isinstance(src, Space1D) or not isinstance(dst, Space1D):
-        raise TypeError('projection: two Space1D (or two Space, for a Kron)')
+        raise InvalidError('projection: two Space1D (or two Space, for a Kron)')
     ks, kd = src.kv, dst.kv
     if ks.base[0] != kd.base[0] or ks.base[-1] != kd.base[-1]:
         raise InvalidError(f'projection: the knot vectors end differently '
@@ -507,7 +507,7 @@ class Kron:
             raise ShapeError(f'Kron: 1 to MAX_NDIM={MAX_NDIM} axes, got {len(mats)}')
         for m in mats:
             if m is not None and not isinstance(m, AxisMatrix):
-                raise TypeError(f'Kron: AxisMatrix or None per axis, got {type(m).__name__}')
+                raise InvalidError(f'Kron: AxisMatrix or None per axis, got {type(m).__name__}')
         self.mats = tuple(mats)
         self._t = None
         self._plans = {}
@@ -525,7 +525,7 @@ class Kron:
 
     def _plan(self, src: Tensor) -> _Plan:
         if not isinstance(src, Tensor):
-            raise TypeError(f'Kron: src must be a gsvk.Tensor, got {type(src).__name__}')
+            raise InvalidError(f'Kron: src must be a gsvk.Tensor, got {type(src).__name__}')
         if src.dtype != np.float32 or src.ndim != self.ndim + 1:
             raise ShapeError(f'Kron: src must be float32 (*shape_in, n_ch) with '
                              f'{self.ndim} axes, got {src.dtype} {src.shape}')

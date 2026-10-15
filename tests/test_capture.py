@@ -83,7 +83,7 @@ def body(w):
     gsvk.histogram(w.axes, w.xe, w.si, w.bo)
     gsvk.permute(w.xe, w.xs, w.si)
     w.c.zero()
-    w.c.copy_(w.da)
+    w.c.copy_from(w.da)
 
 
 FLOATS = ('P', 'r', 'r2', 'sq', 'g', 'dg', 'pb', 'da', 'c')

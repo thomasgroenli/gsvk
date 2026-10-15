@@ -13,7 +13,7 @@ and turns a knob re-sweep into a deterministic spill check.
 
     python scripts/pipeline_stats.py --device 1                 # ndim 1-4, 4 channels
     python scripts/pipeline_stats.py --device 1 --channels 4 32 --spc 1 256
-    python scripts/pipeline_stats.py --device 1 --env GS_VK_TUNED_WG_SIZE=128
+    python scripts/pipeline_stats.py --device 1 --env GSVK_WG_SIZE=128
 """
 
 from __future__ import annotations
@@ -39,15 +39,15 @@ def main():
     ap.add_argument('--spc', type=float, nargs='+', default=[256.0],
                     help='samples per cell (sets the extent; TILE_K and RUNS read it)')
     ap.add_argument('--env', action='append', default=[], metavar='KEY=VALUE',
-                    help='a GS_VK_TUNED_* knob for every variant (repeatable)')
+                    help='a GSVK_* knob for every variant (repeatable)')
     args = ap.parse_args()
     # Knobs are read once per process: set them before gsvk loads. The
     # scatter's CLUSTER_ADD and residency default to measuring the samples'
     # order, a dispatch: fix them here (CLUSTER_ADD on up to 256 channels,
     # the natural grid) unless given.
-    os.environ['GS_VK_TUNED_DEBUG'] = '1'              # pipelines capture statistics
-    os.environ.setdefault('GS_VK_TUNED_CA_MAX_NCH', '256')
-    os.environ.setdefault('GS_VK_TUNED_RESIDENCY', '0')
+    os.environ['GSVK_DEBUG'] = '1'              # pipelines capture statistics
+    os.environ.setdefault('GSVK_CA_MAX_NCH', '256')
+    os.environ.setdefault('GSVK_RESIDENCY', '0')
     for kv in args.env:
         k, _, v = kv.partition('=')
         os.environ[k] = v
@@ -66,7 +66,7 @@ def main():
         sys.exit(f'{dev.name}: VK_KHR_pipeline_executable_properties not available')
     rng = np.random.default_rng(0)
     print(f'{dev}  driver={dev.driver_info}  scatter build={pk.scatter_spv_name}  '
-          f'env={ {e: os.environ[e] for e in os.environ if e.startswith("GS_VK_TUNED_")} }')
+          f'env={ {e: os.environ[e] for e in os.environ if e.startswith("GSVK_")} }')
     print(f'  {"config":24s} {"variant":44s} ' + '  '.join(f'{c:>18s}' for c in COLUMNS))
     x = None
     for ch, nd, spc, adjoint in itertools.product(args.channels, args.ndim, args.spc,

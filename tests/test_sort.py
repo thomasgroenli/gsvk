@@ -247,7 +247,7 @@ class Histogram(unittest.TestCase):
         for mode in ('smem', 'rank', 'atomic'):
             for B, n in cases:
                 with self.subTest(mode=mode, B=B, n=n), \
-                        knob_env(self.dev, {'GS_VK_TUNED_HIST_MODE': mode}):
+                        knob_env(self.dev, {'GSVK_HIST_MODE': mode}):
                     kv = np.arange(B + 1, dtype=np.float32)
                     x = self.rng.uniform(0, B, (n, 1)).astype(np.float32)
                     x[::97] = np.nan
@@ -314,6 +314,27 @@ class Permute(unittest.TestCase):
         with self.assertRaises(gsvk.InvalidError):
             gsvk.permute(t, t, self.dev.zeros((4,), np.int32))
 
+    def test_read_only_outputs(self):
+        """encode, histogram and permute refuse a read-only output, as every
+        kernel does."""
+        d = self.dev
+        axes = [gsvk.upload_axis(d, np.arange(5, dtype=np.float32))]
+        x_world, x_enc = d.zeros((4, 1)), d.zeros((4, 1), gsvk.ENCODED)
+        si, bo = d.zeros((4,), np.int32), d.zeros((gsvk.bucket_count(axes) + 1,), np.int32)
+        for t in (x_enc, si, bo):
+            t.read_only = True
+            with self.subTest(shape=t.shape), self.assertRaisesRegex(gsvk.InvalidError,
+                                                                     'read-only'):
+                if t is x_enc:
+                    gsvk.encode(axes, x_world, x_enc)
+                else:
+                    gsvk.histogram(axes, x_enc, si, bo)
+            t.read_only = False
+        dst = d.zeros((4, 1), gsvk.ENCODED)
+        dst.read_only = True
+        with self.assertRaisesRegex(gsvk.InvalidError, 'read-only'):
+            gsvk.permute(x_enc, dst, si)
+
 
     def test_rejects(self):
         d = self.dev
@@ -323,10 +344,10 @@ class Permute(unittest.TestCase):
         cases = {   # error class as the other validators: rank, shape, anything else
             'float sample_indices': (gsvk.InvalidError, d.zeros((4, 2)), d.zeros((4, 2)),
                                      d.zeros((4,))),
-            'rank-0 src': (gsvk.NdimError, d.zeros(()), d.zeros(()), si),
+            'rank-0 src': (gsvk.ShapeError, d.zeros(()), d.zeros(()), si),
             'narrow dst': (gsvk.ShapeError, d.zeros((4, 4)), d.zeros((4, 1)), si),
             'dst dtype': (gsvk.InvalidError, d.zeros((4, 2)), d.zeros((4, 2), np.int32), si),
-            'rank-2 sample_indices': (gsvk.NdimError, d.zeros((4, 2)), d.zeros((4, 2)),
+            'rank-2 sample_indices': (gsvk.ShapeError, d.zeros((4, 2)), d.zeros((4, 2)),
                                       d.zeros((4, 1), np.int32)),
             'short sample_indices': (gsvk.ShapeError, d.zeros((4, 2)), d.zeros((4, 2)),
                                      d.zeros((3,), np.int32)),

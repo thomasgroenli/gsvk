@@ -115,7 +115,7 @@ def provenance(dev, args) -> dict:
     except (OSError, subprocess.SubprocessError):
         git = ''
     return {'device': repr(dev), 'driver': dev.driver_info, 'git': git,
-            'env': {k: v for k, v in os.environ.items() if k.startswith('GS_VK_TUNED_')},
+            'env': {k: v for k, v in os.environ.items() if k.startswith('GSVK_')},
             'args': vars(args)}
 
 
@@ -182,7 +182,7 @@ class Problem:
 
 def set_mode(dev, mode: str) -> None:
     dev.wait_idle()
-    os.environ['GS_VK_TUNED_ASYNC'] = '1' if mode == 'async' else '0'
+    os.environ['GSVK_ASYNC'] = '1' if mode == 'async' else '0'
     knobs.async_dispatch.cache_clear()
 
 

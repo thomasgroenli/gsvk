@@ -8,9 +8,9 @@ import math
 import numpy as np
 
 from .basis import bucket_count
-from .device import Tensor
+from .device import Tensor, _writable
 from .encoded import ENCODED
-from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
+from .errors import DeviceMismatchError, InvalidError, ShapeError
 
 #: Per-call ndim cap; sizes the per-dim arrays in the shader meta UBOs
 #: and the per-dim spec words (TUNING §1.7).
@@ -65,14 +65,14 @@ def _fits_total(tensors, device, what: str) -> None:
 
 def validate_axes(axes):
     if not axes:
-        raise NdimError('axes: empty')
+        raise ShapeError('axes: empty')
     if len(axes) > MAX_NDIM:
-        raise NdimError(f'axes: {len(axes)} > MAX_NDIM={MAX_NDIM}')
+        raise ShapeError(f'axes: {len(axes)} > MAX_NDIM={MAX_NDIM}')
     device = None
     for d, a in enumerate(axes):
         kv = _tensor(a.kv, f'axes[{d}].kv')
         if kv.ndim != 1:
-            raise NdimError(f'axes[{d}].kv: ndim {kv.ndim} != 1')
+            raise ShapeError(f'axes[{d}].kv: ndim {kv.ndim} != 1')
         if kv.shape[0] < 2:
             raise InvalidError(f'axes[{d}].kv: needs >= 2 knots')
         _dtype(kv, _F32, f'axes[{d}].kv')
@@ -84,14 +84,14 @@ def validate_axes(axes):
 
 def validate_tpb(tpb):
     if not tpb:
-        raise NdimError('tpb: empty')
+        raise ShapeError('tpb: empty')
     if len(tpb) > MAX_NDIM:
-        raise NdimError(f'tpb: {len(tpb)} > MAX_NDIM={MAX_NDIM}')
+        raise ShapeError(f'tpb: {len(tpb)} > MAX_NDIM={MAX_NDIM}')
     device = None
     for d, b in enumerate(tpb):
         c = _tensor(b.pieces, f'tpb[{d}].pieces')
         if c.ndim != 3:
-            raise NdimError(f'tpb[{d}].pieces: ndim {c.ndim} != 3')
+            raise ShapeError(f'tpb[{d}].pieces: ndim {c.ndim} != 3')
         if c.shape[0] < 1:
             raise InvalidError(f'tpb[{d}].pieces: coef_period < 1')
         _dtype(c, _F32, f'tpb[{d}].pieces')
@@ -101,7 +101,7 @@ def validate_tpb(tpb):
             continue
         tb = _tensor(b.table, f'tpb[{d}].table')
         if tb.ndim != 2:
-            raise NdimError(f'tpb[{d}].table: ndim {tb.ndim} != 2')
+            raise ShapeError(f'tpb[{d}].table: ndim {tb.ndim} != 2')
         if tb.shape[0] < 1:
             raise InvalidError(f'tpb[{d}].table: period < 1')
         if tb.shape[1] != c.shape[1]:
@@ -122,9 +122,9 @@ def _validate_encode_inputs_detailed(axes, x_world, x_encoded):
     _tensor(x_world, 'x_world')
     _tensor(x_encoded, 'x_encoded')
     if x_world.ndim != 2:
-        raise NdimError(f'x_world: ndim {x_world.ndim} != 2')
+        raise ShapeError(f'x_world: ndim {x_world.ndim} != 2')
     if x_encoded.ndim != 2:
-        raise NdimError(f'x_encoded: ndim {x_encoded.ndim} != 2')
+        raise ShapeError(f'x_encoded: ndim {x_encoded.ndim} != 2')
     if x_world.shape != x_encoded.shape:
         raise ShapeError(f'x_world {x_world.shape} != x_encoded {x_encoded.shape}')
     if x_world.shape[1] != len(axes):
@@ -133,6 +133,7 @@ def _validate_encode_inputs_detailed(axes, x_world, x_encoded):
         _on(t, device, what)
         _dtype(t, dt, what)
         _fits(t, device, what)
+    _writable(x_encoded, 'encode')
     return device
 
 
@@ -142,11 +143,11 @@ def _validate_histogram_inputs_detailed(axes, x_encoded, sample_indices, bucket_
                     (bucket_offsets, 'bucket_offsets')):
         _tensor(t, what)
     if x_encoded.ndim != 2:
-        raise NdimError(f'x_encoded: ndim {x_encoded.ndim} != 2')
+        raise ShapeError(f'x_encoded: ndim {x_encoded.ndim} != 2')
     if sample_indices.ndim != 1:
-        raise NdimError(f'sample_indices: ndim {sample_indices.ndim} != 1')
+        raise ShapeError(f'sample_indices: ndim {sample_indices.ndim} != 1')
     if bucket_offsets.ndim != 1:
-        raise NdimError(f'bucket_offsets: ndim {bucket_offsets.ndim} != 1')
+        raise ShapeError(f'bucket_offsets: ndim {bucket_offsets.ndim} != 1')
     if x_encoded.shape[1] != len(axes):
         raise ShapeError(f'x_encoded width {x_encoded.shape[1]} != n_axes {len(axes)}')
     # Oversized sample_indices is allowed (buffer reuse across n_samples).
@@ -168,6 +169,8 @@ def _validate_histogram_inputs_detailed(axes, x_encoded, sample_indices, bucket_
     for t, what in ((x_encoded, 'x_encoded'), (sample_indices, 'sample_indices'),
                     (bucket_offsets, 'bucket_offsets')):
         _fits(t, device, what)
+    _writable(sample_indices, 'histogram')
+    _writable(bucket_offsets, 'histogram')
     return device
 
 
@@ -179,13 +182,13 @@ def validate_permute_inputs(src, dst, sample_indices):
     if dst.device is not device or sample_indices.device is not device:
         raise DeviceMismatchError('permute: tensors on different devices')
     if src.ndim < 1:
-        raise NdimError('permute: src needs ndim >= 1')
+        raise ShapeError('permute: src needs ndim >= 1')
     if dst.shape != src.shape:
         raise ShapeError(f'permute: dst {dst.shape} != src {src.shape}')
     if dst.dtype != src.dtype:
         raise InvalidError(f'permute: dst dtype {dst.dtype} != src dtype {src.dtype}')
     if sample_indices.ndim != 1:
-        raise NdimError(f'permute: sample_indices ndim {sample_indices.ndim} != 1')
+        raise ShapeError(f'permute: sample_indices ndim {sample_indices.ndim} != 1')
     if sample_indices.dtype != _I32:
         raise InvalidError(f'permute: sample_indices dtype {sample_indices.dtype}, expected int32')
     if sample_indices.shape[0] < src.shape[0]:
@@ -195,9 +198,7 @@ def validate_permute_inputs(src, dst, sample_indices):
         raise InvalidError('permute: src and dst alias')
     if dst is sample_indices or dst.buffer.value == sample_indices.buffer.value:
         raise InvalidError('permute: dst and sample_indices alias')
-    if dst.read_only:
-        raise InvalidError('permute: dst is read-only (shared: an identity table or a '
-                           'gsvk.Space upload)')
+    _writable(dst, 'permute')
     for t, what in ((src, 'src'), (dst, 'dst'), (sample_indices, 'sample_indices')):
         _fits(t, device, f'permute: {what}')
     lanes = src.nbytes // (4 * src.shape[0]) if src.shape[0] else 0
@@ -247,6 +248,7 @@ def validate_encode_inputs(axes, x_world, x_encoded):
                     and x_world.device is dev and x_encoded.device is dev
                     and x_world.dtype is _F32 and x_encoded.dtype is _ENC
                     and x_world._finalizer.alive and x_encoded._finalizer.alive
+                    and not x_encoded.read_only
                     and x_world.nbytes <= lim and x_encoded.nbytes <= lim):
                 return dev
     except Exception:
@@ -267,7 +269,7 @@ def validate_histogram_inputs(axes, x_encoded, sample_indices, bucket_offsets):
                         and xe.device is dev and si.device is dev and bo.device is dev
                         and xe.dtype is _ENC and si.dtype is _I32 and bo.dtype is _I32
                         and xe._finalizer.alive and si._finalizer.alive
-                        and bo._finalizer.alive
+                        and bo._finalizer.alive and not (si.read_only or bo.read_only)
                         and xe.nbytes <= lim and si.nbytes <= lim and bo.nbytes <= lim):
                     b = bucket_count(axes)
                     if b > 0 and bs[0] == b + 1:

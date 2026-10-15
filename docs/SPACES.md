@@ -272,7 +272,7 @@ encoded positions in the caller's order, and both directions run unsorted:
 - **Masked samples.** A position that encode masks (NaN, or ±∞ on a periodic
   axis) reads NaN in `M @ c` and `x @ f`, and adds
   nothing to `M.T @ r`. `@` fills its new output with NaN
-  (`Tensor.fill_`, a `vkCmdFillBuffer`) and gathers with
+  (`Tensor.fill`, a `vkCmdFillBuffer`) and gathers with
   `masked='keep'`, which writes every unmasked row. `M.apply` keeps the
   same rule: a masked row keeps what it held. Both directions run the
   identity programs, gsvk.Gather and gsvk.Scatter with one tpb and K = 1.

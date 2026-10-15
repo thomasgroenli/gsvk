@@ -143,7 +143,7 @@ class OrderStats(unittest.TestCase):
         extents, orders = (8, 6, 5), (4, 4, 1)
         iv = row_major_sort(self.rng.integers(0, 8, (700, 3)) % np.array(extents), extents)
         _, st, tb = self.basis(extents, orders, [1, -1, 1], [1, 3, 1])
-        with knob_env(self.dev, {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
+        with knob_env(self.dev, {'GSVK_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
             self.assertIsNone(gsvk.kernel.kernel_for(self.dev).push_descriptor)
             tpb = upload_tpb(self.dev, [np.ones((e, o, 1), np.float32)
                                         for e, o in zip(extents, orders)], st, tb)
@@ -214,7 +214,7 @@ class OrderStats(unittest.TestCase):
                 gsvk.order_stats(tpb, X, (8,), windows)
         with self.assertRaises(gsvk.ShapeError):
             gsvk.order_stats(tpb, X, (), (4,))
-        with self.assertRaises(gsvk.NdimError):
+        with self.assertRaises(gsvk.ShapeError):
             gsvk.order_stats(tpb * 2, X, (8, 8), (4,))
         with self.assertRaises(gsvk.InvalidError):
             gsvk.order_stats(tpb, self.dev.zeros((10, 1)), (8,), (4,))

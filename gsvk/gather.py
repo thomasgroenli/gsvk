@@ -106,7 +106,7 @@ from ._trace import _ARITH, MAX_G, OP_LDA, OP_LDE, Graph, Sym, Tape
 from .basis import table_of
 from .device import Tensor, _bump, _writable
 from .encoded import ENCODED
-from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
+from .errors import DeviceMismatchError, InvalidError, ShapeError
 from .validate import MAX_NDIM, validate_tpb
 
 __all__ = ['Gather', 'Scatter']
@@ -342,25 +342,25 @@ class Gather:
         if len(self.jet) > PROG_MAX_JET:
             raise InvalidError(f'gather program: a jet of {len(self.jet)} (tpb, component) '
                                f'entries, at most {PROG_MAX_JET}')
-        self.ops = sorted({j for j, _ in self.jet})
+        self._ops = sorted({j for j, _ in self.jet})
         self.in_cols = _in_cols(nodes, live, self.n_in)
         self.widths = [len(v) for v in groups]
         leafmap = {('E',) + e: (OP_LDE, i) for i, e in enumerate(self.jet)}
-        self.tape = Tape(g, outs, 'gather', leafmap)
+        self._tape = Tape(g, outs, 'gather', leafmap)
         #: The (input, column) pairs the program reads: the kernel loads them
         #: into P (gsvk/_spirv.py prog_inputs) before the walk where it can.
-        self.pre = _spirv.input_slots(self.tape.instrs)
+        self._pre = _spirv.input_slots(self._tape.instrs)
         self._uid = next(_uids)
         self._slots = weakref.WeakKeyDictionary()   # ProgKernel -> its pipeline slot
 
     def __repr__(self):
         return (f'<gsvk.Gather K={self.K} jet {len(self.jet)}, {self.n_in} in, '
-                f'out {self.widths}, k={list(self.names)}: {len(self.tape.instrs)} instructions>')
+                f'out {self.widths}, k={list(self.names)}: {len(self._tape.instrs)} instructions>')
 
     def _slot(self, pk):
         s = self._slots.get(pk)
         if s is None:
-            s = self._slots[pk] = pk.program('gather', gather=(self.tape.instrs, self.tape.literals))
+            s = self._slots[pk] = pk.program('gather', gather=(self._tape.instrs, self._tape.literals))
         return s
 
     def __call__(self, tpbs, x, primal, outs, ins=(), k=None, at=None, shared=(),
@@ -450,35 +450,35 @@ class Scatter:
         self.in_cols = _in_cols(g.nodes, _live(g.nodes, [o[2] for o in gouts]), self.n_in)
         dn = [_node(tg, v, f'tap program: component {c}') for c, v in enumerate(Dv)]
         tlive = _live(tg.nodes, dn)
-        self.ops = sorted({tg.nodes[i][1] for i in tlive if tg.nodes[i][0] == 'w'})
-        if not self.ops:
+        self._ops = sorted({tg.nodes[i][1] for i in tlive if tg.nodes[i][0] == 'w'})
+        if not self._ops:
             raise InvalidError('tap program: the values read no w[j] (no tpb is scattered '
                                'through)')
         self.linear = _linear_in_w(tg.nodes, dn)
         touts = [('sts', c, i) for c, i in enumerate(dn) if tg.litval(i) != 0.0]
-        self.n_g = len(vals)
-        self.tape = Tape(g, gouts, 'scatter')
-        opmap = {j: i for i, j in enumerate(self.ops)}
-        self.tap_tape = Tape(tg, touts, 'tap', {('w', j): (OP_LDA, opmap[j]) for j in self.ops})
+        self._n_g = len(vals)
+        self._tape = Tape(g, gouts, 'scatter')
+        opmap = {j: i for i, j in enumerate(self._ops)}
+        self._tap_tape = Tape(tg, touts, 'tap', {('w', j): (OP_LDA, opmap[j]) for j in self._ops})
         # The default tap through one tpb scatters per channel: the sum of
         # its G entries times the tap's weight (both channel tiers). G's keys
         # (tpb, component) are then the kernel's jet table.
-        self.tap_linear = tap is None and len(self.ops) == 1
-        self.jet = keys if self.tap_linear else []
+        self._tap_linear = tap is None and len(self._ops) == 1
+        self.jet = keys if self._tap_linear else []
         self._uid = next(_uids)
         self._slots = weakref.WeakKeyDictionary()
 
     def __repr__(self):
-        return (f'<gsvk.Scatter K={self.K} G {self.n_g}, tpbs {self.ops}, {self.n_in} in, '
+        return (f'<gsvk.Scatter K={self.K} G {self._n_g}, tpbs {self._ops}, {self.n_in} in, '
                 f'k={list(self.names)}, {"linear" if self.linear else "nonlinear"} tap: '
-                f'{len(self.tape.instrs)} + {len(self.tap_tape.instrs)} instructions>')
+                f'{len(self._tape.instrs)} + {len(self._tap_tape.instrs)} instructions>')
 
     def _slot(self, pk):
         s = self._slots.get(pk)
         if s is None:
             s = self._slots[pk] = pk.program(
-                'scatter', scatter=(self.tape.instrs, self.tape.literals),
-                tap=(self.tap_tape.instrs, self.tap_tape.literals))
+                'scatter', scatter=(self._tape.instrs, self._tape.literals),
+                tap=(self._tap_tape.instrs, self._tap_tape.literals))
         return s
 
     def __call__(self, tpbs, x, out, ins=(), k=None, at=None, accumulate=True,
@@ -494,7 +494,7 @@ class Scatter:
             if not self.linear:
                 # Which dims can map two taps of a sample to one coefficient:
                 # read from the tables (a transfer: outside the device lock).
-                tables = _merge_tables(tpbs, out, self.ops)
+                tables = _merge_tables(tpbs, out, self._ops)
                 for t in tables:
                     t.read()
             done = _call(self, 'scatter', tpbs, x, out, [], ins, k, at, shared, accumulate,
@@ -521,19 +521,19 @@ def _check_tpbs(prog, tpbs, ndim: int, dev, op: str) -> list:
     if isinstance(tpbs, (str, bytes)) or not hasattr(tpbs, '__iter__'):
         raise InvalidError(f'{op}: tpbs is a list of tpbs (each a list of Basis1D per dim)')
     tpbs = [list(t) for t in tpbs]
-    need = max(prog.ops) + 1
+    need = max(prog._ops) + 1
     if len(tpbs) < need:
         raise InvalidError(f'{op}: {len(tpbs)} tpbs, the program reads tpb {need - 1}')
-    for j in prog.ops:
+    for j in prog._ops:
         tpb = tpbs[j]
         if validate_tpb(tpb) is not dev:
             raise DeviceMismatchError(f'{op}: tpbs[{j}] is not on the primal\'s device')
         if len(tpb) != ndim:
-            raise NdimError(f'{op}: tpbs[{j}]: {len(tpb)} dims, the primal has {ndim}')
-    j0 = prog.ops[0]
+            raise ShapeError(f'{op}: tpbs[{j}]: {len(tpb)} dims, the primal has {ndim}')
+    j0 = prog._ops[0]
     for d in range(ndim):
         b0 = tpbs[j0][d]
-        for j in prog.ops:
+        for j in prog._ops:
             b = tpbs[j][d]
             if b.pieces.shape[:2] != b0.pieces.shape[:2]:
                 raise ShapeError(f'{op}: tpbs[{j}][{d}]: (coef_period, order) '
@@ -581,7 +581,7 @@ class _TableRead:
         elif not isinstance(t, Tensor) or not t.alive:
             return
         else:
-            rows = np.mod(t.device.read(t, _capture_ok=True).astype(np.int64), self.ext)
+            rows = np.mod(t.device._read(t, _capture_ok=True).astype(np.int64), self.ext)
             clash = any(len(set(r)) < len(r) for r in rows)
         if len(_TableRead._cache) > 256:
             _TableRead._cache.clear()
@@ -633,7 +633,7 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
     mask_zero = masked != 'keep'
     dev = x.device
     with dev._lock:
-        epoch = dev.free_epoch                  # before the liveness checks
+        epoch = dev._free_epoch                  # before the liveness checks
         for name, t in (('x', x), ('primal' if kind == 'gather' else 'out', field)):
             if not isinstance(t, Tensor):
                 raise InvalidError(f'{op}: {name}: expected gsvk.Tensor, got {type(t).__name__}')
@@ -651,9 +651,9 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
             raise InvalidError(f'{op}: {fname}: dtype {field.dtype}, expected float32')
         ndim = field.ndim - 1
         if ndim < 1:
-            raise NdimError(f'{op}: {fname}: shape {field.shape}, expected (*extents, channels)')
+            raise ShapeError(f'{op}: {fname}: shape {field.shape}, expected (*extents, channels)')
         if ndim > MAX_NDIM:
-            raise NdimError(f'{op}: {ndim} dims, at most {MAX_NDIM}')
+            raise ShapeError(f'{op}: {ndim} dims, at most {MAX_NDIM}')
         C = field.shape[-1]
         if C == 0 or C % prog.K:
             raise ShapeError(f'{op}: {fname} has {C} channels, not a multiple of the '
@@ -725,14 +725,14 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
             clashes = [t.clash() for t in tables]
             if any(c is None for c in clashes) or len(tables) != ndim:
                 return False                         # changed since read: read again
-            perm = _perm(tpbs, prog.ops[0], ndim)
+            perm = _perm(tpbs, prog._ops[0], ndim)
             merge = sum(int(clashes[d]) << i for i, d in enumerate(perm))
         if n == 0:
             return 'zero' if kind == 'scatter' and not accumulate else True
         kern = kernel_for(dev)
         pk = prog_kernel_for(kern)
         key = (prog._uid, kind, tuple(tuple((b.pieces.uid, _table_uid(b), b.stride)
-                                            for b in tpbs[j]) for j in prog.ops),
+                                            for b in tpbs[j]) for j in prog._ops),
                x.uid, field.uid, tuple(t.uid for t in ins), tuple(t.uid for t in outs),
                k.uid if isinstance(k, Tensor) else 0, kmap, bool(accumulate), merge, grouped,
                bool(mask_zero))
@@ -751,7 +751,7 @@ def _call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, tabl
                 pk.calls.clear()
             pk.calls[ck] = [prep, epoch]
         if tables is not None and dev.capturing:
-            dev.current_capture.check(('merge', prog._uid, tuple(t.key()[:1] for t in tables)),
+            dev.current_capture._check(('merge', prog._uid, tuple(t.key()[:1] for t in tables)),
                                       *_merge_check(tables, merge, perm))
         _run(prep, kind, kern, pk, tpbs, x, field, ins, outs, k, accumulate)
     return True
@@ -770,7 +770,7 @@ def _call_key(prog, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked
     return (prog._uid, x.uid, field.uid, 0 if k is None else k.uid, accumulate, masked,
             tuple([t.uid for t in ins]), tuple([t.uid for t in outs]),
             tuple(at.items()) if at else None, tuple(shared) if shared else None,
-            *[(b.pieces.uid, _table_uid(b), b.stride) for j in prog.ops for b in tpbs[j]])
+            *[(b.pieces.uid, _table_uid(b), b.stride) for j in prog._ops for b in tpbs[j]])
 
 
 _SEQ = (list, tuple)
@@ -788,16 +788,16 @@ def _fast(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, mask
             return False                        # (an iterator is read once, by validation)
         ck = _call_key(prog, tpbs, x, field, outs, ins, k, at, shared, accumulate, masked)
         dev = x.device
-        kern = dev.kernel
+        kern = dev._kernel
         ent = kern.prog.calls.get(ck)
     except (AttributeError, TypeError, IndexError, KeyError):
         return False
     if ent is None:
         return False
     with dev._lock:
-        if dev.kernel is not kern:              # released meanwhile
+        if dev._kernel is not kern:              # released meanwhile
             return False
-        epoch = dev.free_epoch
+        epoch = dev._free_epoch
         if ent[1] != epoch:
             if not _alive(prog, tpbs, x, field, outs, ins, k):
                 return False
@@ -815,7 +815,7 @@ def _alive(prog, tpbs, x, field, outs, ins, k) -> bool:
             return False
     if k is not None and not k.alive:
         return False
-    for j in prog.ops:
+    for j in prog._ops:
         for b in tpbs[j]:
             if not (b.pieces.alive and (b.table is None or b.table.alive)):
                 return False
@@ -878,14 +878,14 @@ def _tiers(prog, kind, B: int, ndim: int, cpu: bool) -> tuple:
         cg = max(1, mcc // J)
         rg = cg if reg >= mcc else reg // J
         return cg, rg
-    if prog.tap_linear:
+    if prog._tap_linear:
         mcc, reg = knobs.channel_tier(B * K, ndim, cpu)
         cg = max(1, mcc // K)
         rg = cg if reg >= mcc else reg // K
         return cg * K, rg * K
     env = knobs._max_cached_ch_env()
     cg = max(1, env // K) if env is not None else \
-        max(1, min(B, REG_BUDGET // (prog.n_g + K)))
+        max(1, min(B, REG_BUDGET // (prog._n_g + K)))
     return cg * K, cg * K
 
 
@@ -903,7 +903,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     n = x.shape[0]
     adjoint = kind == 'scatter'
     cpu = dev.type == 'cpu'
-    ops = prog.ops
+    ops = prog._ops
     opmap = {j: i for i, j in enumerate(ops)}
     jet = [(opmap[j], c) for j, c in prog.jet]
     perm = _perm(tpbs, ops[0], ndim)
@@ -1002,8 +1002,8 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
         tk = knobs.tile_k_value(ndim, bool(cluster_add) and pk.group_reduce, C, spc,
                                 2 * k.subgroup_size)
         # The general tap's G and values per register group: K 1 past the budget.
-        if not prog.tap_linear and knobs._tile_k_env() is None \
-                and tk * (mcc // K) * (prog.n_g + K) > REG_BUDGET:
+        if not prog._tap_linear and knobs._tile_k_env() is None \
+                and tk * (mcc // K) * (prog._n_g + K) > REG_BUDGET:
             tk = 1
     else:
         cluster_add = 0
@@ -1015,7 +1015,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     out_cols = B * prog.widths[0] if kind == 'gather' else C
     coalesce = knobs.coalesce_dual(out_cols, ndim, adjoint, mcc, reg, cpu)
     cs0, cs1 = knobs.combo_split(ndim, adjoint, n, orders, tk, wg, mcc, reg, cpu)
-    npre = len(prog.pre) if kind == 'gather' else 0
+    npre = len(prog._pre) if kind == 'gather' else 0
     if kind == 'gather' and (coalesce or cs0 * cs1 > 1):
         # The staging tile holds a row of every group's jet a lane; acc_smem's
         # one float and s_queue_next besides (_check_resources).
@@ -1051,14 +1051,14 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
              coalesce_dual=coalesce, combo_split0=cs0, combo_split1=cs1,
              cluster_add=cluster_add, runs=0, sg_full=0,
              prog_k=K, prog_nops=len(ops), prog_jet=max(J, 1),
-             prog_ng=getattr(prog, 'n_g', 1), prog_nk=len(kmap),
+             prog_ng=getattr(prog, '_n_g', 1), prog_nk=len(kmap),
              prog_nout0=prog.widths[0] if kind == 'gather' else 1,
              prog_nout1=(prog.widths[1] if len(prog.widths) > 1 else 0) if kind == 'gather'
              else 0,
              prog_nin0=(widths + [1, 1, 1])[0], prog_nin1=(widths + [1, 1, 1])[1],
              prog_nin2=(widths + [1, 1, 1])[2], prog_grouped=grouped,
              prog_merge=merge if adjoint else 0,
-             prog_tap_linear=int(adjoint and prog.tap_linear),
+             prog_tap_linear=int(adjoint and prog._tap_linear),
              prog_mask_zero=int(mask_zero), prog_npre=npre,
              **pack_prog_tables(opvar, vdeg, jet))
     if adjoint:
@@ -1095,7 +1095,7 @@ def _check_resources(k, v: dict, unit: int, kind: str) -> None:
                            f'device has {k.max_smem_bytes} (TILE_K={v["tile_k"]}, '
                            f'WG_SIZE={wg}, MAX_CACHED_CH={v["max_cached_ch"]}, '
                            f'MAX_REGISTER_CH={v["max_register_ch"]}); lower the '
-                           'GS_VK_TUNED_* overrides')
+                           'GSVK_* overrides')
 
 
 def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> None:
@@ -1104,7 +1104,7 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
     op = 'Gather' if kind == 'gather' else 'Scatter'
     capturing = getattr(dev._tls, 'capture', None) is not None
     # GPU timestamps around the recording when the kernel takes them
-    # (Kernel.timestamps: GS_VK_TUNED_DEBUG, or a bench).
+    # (Kernel.timestamps: GSVK_DEBUG, or a bench).
     do_ts = k.timestamps and not capturing
     if p.direct is not None:
         j, d, jt, dt = p.direct
@@ -1171,7 +1171,7 @@ def _run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> No
         _vkCmdDispatch(cmd, p.groups[0], p.groups[1], 1)
         if do_ts:
             _vkCmdWriteTimestamp(cmd, _ST_BOTTOM, k.query_pool, ts_lo + 1)
-        slot.end(op, dev.uma)
+        slot.end(op, dev._uma)
         k._commit(slot, pk.index, key, flags)
     if adjoint:
         _bump(field)

@@ -110,7 +110,7 @@ class Pool(unittest.TestCase):
         np.testing.assert_array_equal(t.numpy(), np.arange(10))
 
     def test_disabled(self):
-        """GS_VK_TUNED_POOL=0 (read when the device is created): one
+        """GSVK_POOL=0 (read when the device is created): one
         allocation per tensor, as before the pool."""
         r = run_isolated('''
             import numpy as np, gsvk
@@ -121,7 +121,7 @@ class Pool(unittest.TestCase):
             for t, n in zip(ts, (1, 1000, 300000)):
                 assert (t.numpy() == n).all()
             print('ok')
-        ''', {'GS_VK_TUNED_POOL': '0'})
+        ''', {'GSVK_POOL': '0'})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('ok', r.stdout)
 

@@ -163,7 +163,7 @@ class Map:
             raise InvalidError('Map: the program has no inputs and no outputs')
         if not outs:
             raise InvalidError('map program: no outputs')
-        self.tape = Tape(g, outs, 'map')
+        self._tape = Tape(g, outs, 'map')
         self.n_in, self.n_out, self.names = n_in, len(outputs), names
         self._red = 0 if self.reduce is None else \
             _RED_PAIR if len(self._targets) == 2 else _RED[self.reduce[0]]
@@ -172,7 +172,7 @@ class Map:
     def __repr__(self):
         red = f', {self.reduce[0]}={self.reduce[1]!r}' if self.reduce else ''
         return (f'<gsvk.Map {self.n_in} in, {self.n_out} out, k={list(self.names)}{red}: '
-                f'{len(self.tape.instrs)} instructions>')
+                f'{len(self._tape.instrs)} instructions>')
 
     def __call__(self, outs, ins, k: Tensor | None = None, at: dict | None = None) -> None:
         """outs[m][i] = output m of the program at element i of ins (and the
@@ -260,7 +260,7 @@ class Map:
             slot_, hit = kern._claim(mk.ring, mk.index, key, op,
                                      tensors + ([k] if k is not None else []))
             if not hit:
-                pipe = mk.pipeline(self._uid, self.tape, slots_in, slots_out, self._red)
+                pipe = mk.pipeline(self._uid, self._tape, slots_in, slots_out, self._red)
                 groups = max(1, -(-n // MAP_WG))
                 groups = (min(groups, MAP_RED_GROUPS) if self._red
                           else min(groups, knobs.max_workgroups(kern.max_group_x)))
@@ -280,7 +280,7 @@ class Map:
                 kern.push_descriptor(cmd, _COMPUTE, mk.layout.pll, 0, len(_MAP_BINDINGS),
                                      slot_.writes)
                 _vkCmdDispatch(cmd, groups, 1, 1)
-                slot_.end(op, dev.uma)
+                slot_.end(op, dev._uma)
                 kern._commit(slot_, mk.index, key, flags)
             for t in outs:
                 _bump(t)

@@ -95,8 +95,8 @@ def wait_idle(dev: Device | None = None) -> None:
             continue
         d.wait_idle()  # outside the device lock
         with d._lock:
-            if not d.closed and d.kernel is not None:
-                d.kernel.collect_timestamps()
+            if not d.closed and d._kernel is not None:
+                d._kernel.collect_timestamps()
 
 
 def release(dev: Device | None = None) -> None:
@@ -105,6 +105,6 @@ def release(dev: Device | None = None) -> None:
         if d.closed:
             continue
         with d._lock:
-            if d.kernel is not None:
-                d.kernel.release()
-                d.kernel = None
+            if d._kernel is not None:
+                d._kernel.release()
+                d._kernel = None

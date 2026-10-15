@@ -28,7 +28,7 @@ import numpy as np
 from ._abi import ORDER_MAX_LEVELS
 from .device import Tensor
 from .encoded import ENCODED
-from .errors import DeviceMismatchError, InvalidError, NdimError, ShapeError
+from .errors import DeviceMismatchError, InvalidError, ShapeError
 from .validate import validate_tpb
 
 __all__ = ['OrderStats', 'order_stats', 'window_starts']
@@ -88,7 +88,7 @@ def _check(tpb, x_encoded, primal_shape, windows, starts):
     if x_encoded.dtype != ENCODED:
         raise InvalidError(f'x_encoded: dtype {x_encoded.dtype}, expected gsvk.ENCODED')
     if x_encoded.ndim != 2 or x_encoded.shape[1] != len(tpb):
-        raise NdimError(f'x_encoded: shape {x_encoded.shape}, expected (n_samples, {len(tpb)})')
+        raise ShapeError(f'x_encoded: shape {x_encoded.shape}, expected (n_samples, {len(tpb)})')
     if x_encoded.device is not device:
         raise DeviceMismatchError('x_encoded: not on the basis tables\' device')
     shape = tuple(int(e) for e in primal_shape)

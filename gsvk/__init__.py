@@ -20,8 +20,8 @@ from .device import Device, Tensor, device, devices, shutdown
 from .encoded import ENCODED, pack_encoded, unpack_encoded
 from .knot_vector import KnotVector
 from . import ops, reference
-from .errors import (DeviceMismatchError, GsError, InvalidError, NdimError, ShapeError,
-                     UnsupportedError, VulkanError)
+from .errors import (DeviceMismatchError, GsError, InvalidError, ShapeError, UnsupportedError,
+                     VulkanError)
 from .kernel import encode, flush, histogram, permute, release, wait_idle
 from .ad import Derivatives, jvp, vjp
 from .gather import Gather, Scatter
@@ -46,6 +46,6 @@ __all__ = [
     'shutdown', 'SortPlan', 'Space', 'Space1D', 'SpaceMatrix', 'Spline', 'bspline',
     'ispline', 'AxisMatrix', 'Kron', 'prolongation', 'projection',
     'sort_plan', 'unpack_encoded', 'upload_axis', 'upload_basis', 'wait_idle',
-    'DeviceMismatchError', 'GsError', 'InvalidError', 'NdimError', 'ShapeError',
+    'DeviceMismatchError', 'GsError', 'InvalidError', 'ShapeError',
     'UnsupportedError', 'VulkanError', 'MAX_NDIM', 'ops', 'reference',
 ]

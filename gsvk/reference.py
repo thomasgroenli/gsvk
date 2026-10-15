@@ -29,6 +29,7 @@ from ._reference_builders import (bspline, dx, fd, integral,  # noqa: F401 (the 
                                   integral_transform, ispline)
 from .device import Tensor
 from .encoded import ENCODED
+from .errors import InvalidError
 
 __all__ = ['bspline', 'bucket_keys', 'dx', 'fd', 'gather', 'integral', 'integral_transform',
            'interpolate', 'ispline', 'order_stats', 'scatter', 'spread']
@@ -44,7 +45,7 @@ def _host(a, dtype=np.float64) -> np.ndarray:
 def _encoded(x_encoded):
     x = _host(x_encoded, None)
     if x.dtype != ENCODED:
-        raise TypeError(f'x_encoded: dtype {x.dtype}, expected gsvk.ENCODED '
+        raise InvalidError(f'x_encoded: dtype {x.dtype}, expected gsvk.ENCODED '
                         '(gsvk.pack_encoded converts interval + frac floats)')
     return x
 
@@ -142,8 +143,8 @@ def gather(prog, tpbs, x, primal, outs=None, ins=(), k=None, at=None, shared=(),
     pflat = primal.reshape(-1, C)
     ins = [_host(t) for t in ins]
     kvals = _scalars(prog, k, at)
-    rows, combos = _walk(tpbs, prog.ops, x, primal.shape[:-1])
-    tp = prog.tape
+    rows, combos = _walk(tpbs, prog._ops, x, primal.shape[:-1])
+    tp = prog._tape
     if outs is not None and masked == 'keep':
         out = [_host(t).copy() for t in outs]
     else:
@@ -177,16 +178,16 @@ def scatter(prog, tpbs, x, out, ins=(), k=None, at=None, accumulate: bool = True
     B = C // K
     ins = [_host(t) for t in ins]
     kvals = _scalars(prog, k, at)
-    rows, combos = _walk(tpbs, prog.ops, x, shape[:-1])
+    rows, combos = _walk(tpbs, prog._ops, x, shape[:-1])
     acc = base_out.reshape(-1, C).copy() if accumulate else np.zeros((int(np.prod(shape[:-1])), C))
-    tp, tt = prog.tape, prog.tap_tape
+    tp, tt = prog._tape, prog._tap_tape
     if not prog.linear:
         ncoef = acc.shape[0]
         local = np.arange(len(rows), dtype=np.int64)
         keys = np.concatenate([local * ncoef + prim for prim, _ in combos])
         u, inv = np.unique(keys, return_inverse=True)
         summed = {j: np.bincount(inv, np.concatenate([w[j] for _, w in combos]), len(u))
-                  for j in prog.ops}
+                  for j in prog._ops}
     for b in range(B):
         base = _program_leaf(ins, kvals, rows, b, B, shared)
         G = np.stack(evaluate(tp.g, [o[2] for o in tp.outs], base, len(rows)), 1) \

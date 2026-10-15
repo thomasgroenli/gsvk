@@ -77,7 +77,7 @@ Four things in the kernels exist only to serve those tapes:
 
 | Stays | Why |
 |---|---|
-| Device, tensors (`view`, `fill_`, transfers, pool) | every kernel's substrate |
+| Device, tensors (`view`, `fill`, transfers, pool) | every kernel's substrate |
 | `encode`, `histogram`, `permute`, `sort_plan`, `order_stats` | the positions a gather reads and the order a scatter needs. The sort is row-major (last axis fastest), the primal's own layout |
 | `apply` | gather / scatter through one tpb |
 | **`Gather`, `Scatter`** (new public names, from the fit kernels, with apply's channel model) | programmable gather / scatter through tpbs (§3) |

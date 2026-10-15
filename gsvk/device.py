@@ -5,7 +5,7 @@ timeline semaphore shared by every submission on that queue (tensor
 transfers and kernel dispatches alike). Every submission waits on the
 previous one's signal value, so work on a device runs in submission
 order with full memory dependencies between submissions, in both the
-synchronous and ``GS_VK_TUNED_ASYNC`` modes.
+synchronous and ``GSVK_ASYNC`` modes.
 
 A :class:`Tensor` is a contiguous, row-major, device-local buffer with
 a shape and a dtype: float32, int32 (the shaders alias int32 index
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from .capture import Capture
 
 #: Default spin before a host wait blocks, by how the device is waited on
-#: (overridden by GS_VK_TUNED_SPIN_US). TUNING.md §1.5.
+#: (overridden by GSVK_SPIN_US). TUNING.md §1.5.
 SPIN_TIMED_NS = 500_000   # one timed vkWaitSemaphores: the driver spins, GIL released
 SPIN_POLL_NS = 64_000     # Python poll loop (drivers that sleep in a timed wait)
 #: A wait expected to take this much longer than the spin sleeps first.
@@ -85,18 +85,18 @@ _devices: dict[int, 'Device'] = {}
 
 def _writable(t: 'Tensor', op: str) -> None:
     if t.read_only:
-        raise InvalidError(f'{op}: tensor is read-only (shared: an identity table or a '
-                           'gsvk.Space upload)')
+        raise InvalidError(f'{op}: the tensor is read-only (Tensor.read_only; gsvk.Space '
+                           'uploads and Kron tables are)')
 
 
 def _bump(t: 'Tensor') -> None:
     """A gsvk operation wrote ``t``: bump its version, and log the write in
     this thread's capture, if any, for each replay to repeat
     (gsvk/capture.py)."""
-    t.version += 1
+    t._ver[0] += 1
     cap = getattr(t.device._tls, 'capture', None)
     if cap is not None:
-        cap.wrote(t)
+        cap._wrote(t)
 
 
 def _no_capture(dev: 'Device', op: str) -> None:
@@ -276,15 +276,15 @@ class Device:
         #: also bounds every uint32 element index. See validate._fits.
         self.max_ssbo_bytes = int(self.props.limits.maxStorageBufferRange)
         self.type = _DEVICE_TYPES.get(self.props.deviceType, '?')
-        self.mem_props = vk.VkPhysicalDeviceMemoryProperties()
-        vk.vkGetPhysicalDeviceMemoryProperties(phys, self.mem_props.ref)
+        self._mem_props = vk.VkPhysicalDeviceMemoryProperties()
+        vk.vkGetPhysicalDeviceMemoryProperties(phys, self._mem_props.ref)
         self.queue_family = _pick_queue_family(phys)
         # Optional second queue on the copy engines for write / read
-        # (GS_VK_TUNED_TRANSFER_QUEUE): tensors are then shared CONCURRENT.
-        self.xfer_family = (_pick_transfer_family(phys, self.queue_family)
+        # (GSVK_TRANSFER_QUEUE): tensors are then shared CONCURRENT.
+        self._xfer_family = (_pick_transfer_family(phys, self.queue_family)
                             if knobs.transfer_queue() else None)
-        self._families = ((vk.uint32 * 2)(self.queue_family, self.xfer_family)
-                          if self.xfer_family is not None else None)
+        self._families = ((vk.uint32 * 2)(self.queue_family, self._xfer_family)
+                          if self._xfer_family is not None else None)
 
         # Optional extensions worth opting into: atomic-float scatter, push
         # descriptors.
@@ -296,18 +296,18 @@ class Device:
             'VK_EXT_shader_atomic_float' in exts, af, 'shaderBufferFloat32AtomicAdd')
         self.has_push_descriptor = 'VK_KHR_push_descriptor' in exts
         # Compile-time register / shared-memory / spill counts per pipeline
-        # (GS_VK_TUNED_DEBUG, scripts/pipeline_stats.py). Costs nothing unless
+        # (GSVK_DEBUG, scripts/pipeline_stats.py). Costs nothing unless
         # a pipeline is created with CAPTURE_STATISTICS.
         pe = vk.VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR(
             sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR)
-        self.has_pipeline_stats = self._probe_feature(
+        self._has_pipeline_stats = self._probe_feature(
             'VK_KHR_pipeline_executable_properties' in exts, pe, 'pipelineExecutableInfo')
         self.nan_preserve32 = _nan_preserve32(phys)
 
         # Feature chain: timeline → std430 UBO → (atomic float) → (pipeline
         # executable properties).
         tail = None
-        for enabled, feat in ((self.has_pipeline_stats, pe), (self.has_atomic_float, af)):
+        for enabled, feat in ((self._has_pipeline_stats, pe), (self.has_atomic_float, af)):
             if enabled:
                 feat.pNext = tail
                 tail = void_ptr(feat)
@@ -321,10 +321,10 @@ class Device:
         names = [n for n, on in ((b'VK_EXT_shader_atomic_float', self.has_atomic_float),
                                  (b'VK_KHR_push_descriptor', self.has_push_descriptor),
                                  (b'VK_KHR_pipeline_executable_properties',
-                                  self.has_pipeline_stats)) if on]
+                                  self._has_pipeline_stats)) if on]
         name_arr, _keep = _vk.string_array(names)
         prio = vk.float32(1.0)
-        fams = [self.queue_family] + ([self.xfer_family] if self.xfer_family is not None else [])
+        fams = [self.queue_family] + ([self._xfer_family] if self._xfer_family is not None else [])
         qci = (vk.VkDeviceQueueCreateInfo * len(fams))()
         for i, fam in enumerate(fams):
             qci[i].sType = vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
@@ -344,10 +344,10 @@ class Device:
         self._raw_counter = device_command(self.device, 'vkGetSemaphoreCounterValue', raw=True)
         self.queue = vk.VkQueue()
         vk.vkGetDeviceQueue(self.device, self.queue_family, 0, self.queue.ref)
-        self.xfer_queue = None
-        if self.xfer_family is not None:
-            self.xfer_queue = vk.VkQueue()
-            vk.vkGetDeviceQueue(self.device, self.xfer_family, 0, self.xfer_queue.ref)
+        self._xfer_queue = None
+        if self._xfer_family is not None:
+            self._xfer_queue = vk.VkQueue()
+            vk.vkGetDeviceQueue(self.device, self._xfer_family, 0, self._xfer_queue.ref)
 
         # Shared timeline semaphore; `last_signal` is the most recent value
         # any submission on this device will signal.
@@ -356,10 +356,10 @@ class Device:
             semaphoreType=vk.VK_SEMAPHORE_TYPE_TIMELINE, initialValue=0)
         sci = vk.VkSemaphoreCreateInfo(sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
                                        pNext=void_ptr(stci))
-        self.timeline = vk.VkSemaphore()
-        check(vk.vkCreateSemaphore(self.device, sci.ref, None, self.timeline.ref),
+        self._timeline = vk.VkSemaphore()
+        check(vk.vkCreateSemaphore(self.device, sci.ref, None, self._timeline.ref),
               'vkCreateSemaphore(timeline)')
-        self.last_signal = 0
+        self._last_signal = 0
 
         self._counter = vk.uint64(0)
         # How to wait: one timed vkWaitSemaphores where the driver spins inside
@@ -373,7 +373,7 @@ class Device:
             self._spin_ns = SPIN_TIMED_NS if self._timed_wait else SPIN_POLL_NS
         self._wait_ema = 0.0  # recent wait duration (ns), for long waits
 
-        self.all_commands_stage = vk.uint32(vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
+        self._all_commands_stage = vk.uint32(vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
 
         # Deferred submissions (see enqueue): pre-built SubmitInfos, each with
         # its own command-buffer handle and (wait, signal) timeline values.
@@ -393,13 +393,13 @@ class Device:
             si.sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO
             si.pNext = ptr_to(self._b_tssi, vk.VkTimelineSemaphoreSubmitInfo, i).cast(VOID_P)
             si.waitSemaphoreCount = si.commandBufferCount = si.signalSemaphoreCount = 1
-            si.pWaitSemaphores = si.pSignalSemaphores = self.timeline.ptr
-            si.pWaitDstStageMask = self.all_commands_stage.ptr
+            si.pWaitSemaphores = si.pSignalSemaphores = self._timeline.ptr
+            si.pWaitDstStageMask = self._all_commands_stage.ptr
             si.pCommandBuffers = ptr_to(self._b_cmds, vk.VkCommandBuffer, i)
         self._b_n = 0
         self._b_undo = [None] * n   # (ring slot, previous signal_value) to restore on failure
         self._flushed = 0           # highest timeline value handed to the driver
-        self.completed = 0          # highest timeline value known to have completed
+        self._completed = 0          # highest timeline value known to have completed
         self._counter_ref = self._counter.ref
 
         # Transfer plumbing: one resettable cmd buffer + a growable staging buffer.
@@ -413,18 +413,18 @@ class Device:
               'vkCreateCommandPool(transfer)')
         # Two transfer cmd buffers used in turn, so a zero() / copy_() that
         # does not wait (async) never blocks the next transfer's recording.
-        self._xfer_cmds = [self.allocate_command_buffer(self._xfer_pool) for _ in range(2)]
+        self._xfer_cmds = [self._allocate_command_buffer(self._xfer_pool) for _ in range(2)]
         self._xfer_handles = [c.value for c in self._xfer_cmds]
         self._xfer_sig = [0, 0]   # last timeline value each one signals
         self._xfer_i = 0
         # write / read on the copy-engine queue: its own pool and ring.
         self._xq_pool = None
-        if self.xfer_queue is not None:
-            cpci.queueFamilyIndex = self.xfer_family
+        if self._xfer_queue is not None:
+            cpci.queueFamilyIndex = self._xfer_family
             self._xq_pool = vk.VkCommandPool()
             check(vk.vkCreateCommandPool(self.device, cpci.ref, None, self._xq_pool.ref),
                   'vkCreateCommandPool(transfer queue)')
-            self._xq_cmds = [self.allocate_command_buffer(self._xq_pool) for _ in range(2)]
+            self._xq_cmds = [self._allocate_command_buffer(self._xq_pool) for _ in range(2)]
             self._xq_sig = [0, 0]
             self._xq_i = 0
         # Pre-built transfer structs: only the region and the recorded
@@ -456,16 +456,16 @@ class Device:
         self._gy_lock = threading.RLock()
         #: Bumped (under _gy_lock) whenever a tensor on this device is freed;
         #: cached validations recheck liveness only after it changes.
-        self.free_epoch = 0
-        self.kernel = None  # set lazily by gsvk.kernel
+        self._free_epoch = 0
+        self._kernel = None  # set lazily by gsvk.kernel
         self._identity_tables: dict[int, 'Tensor'] = {}   # order -> basis._identity_table
-        # Tensor memory: a caching sub-allocator (GS_VK_TUNED_POOL=0 gives
+        # Tensor memory: a caching sub-allocator (GSVK_POOL=0 gives
         # every tensor its own allocation, as before). Ranges return to it
         # when the graveyard reaps a tensor.
-        # GS_VK_TUNED_UMA: tensors mapped and written / read in place, where
+        # GSVK_UMA: tensors mapped and written / read in place, where
         # device-local memory is host-visible and coherent (CPU drivers).
-        self.uma = knobs.memory_pool() and knobs.uma_direct() and self._uma_capable()
-        self._pool = (DevicePool(self, _TENSOR_USAGE, mapped=self.uma)
+        self._uma = knobs.memory_pool() and knobs.uma_direct() and self._uma_capable()
+        self._pool = (DevicePool(self, _TENSOR_USAGE, mapped=self._uma)
                       if knobs.memory_pool() else None)
 
     def __repr__(self):
@@ -494,24 +494,24 @@ class Device:
 
     def _uma_capable(self) -> bool:
         """The first device-local memory type is also host-visible and coherent."""
-        mp = self.mem_props
+        mp = self._mem_props
         for i in range(mp.memoryTypeCount):
             f = int(mp.memoryTypes[i].propertyFlags)
             if f & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT:
                 return (f & (_HV | _HC)) == (_HV | _HC)
         return False
 
-    def find_memory_type(self, type_bits: int, *wants: int) -> int:
+    def _find_memory_type(self, type_bits: int, *wants: int) -> int:
         """First memory type in ``type_bits`` having every flag of ``wants[0]``,
         else of ``wants[1]``, and so on (preferred choices first)."""
-        mp = self.mem_props
+        mp = self._mem_props
         for want in wants:
             for i in range(mp.memoryTypeCount):
                 if type_bits & (1 << i) and (int(mp.memoryTypes[i].propertyFlags) & want) == want:
                     return i
         raise InvalidError(f'no memory type with flags {wants[-1]:#x} in mask {type_bits:#x}')
 
-    def buffer_info(self, size: int, usage: int, shared: bool = False):
+    def _buffer_info(self, size: int, usage: int, shared: bool = False):
         """VkBufferCreateInfo; ``shared`` = usable from both queues (tensors,
         with the transfer queue on)."""
         bci = vk.VkBufferCreateInfo(sType=vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -527,13 +527,13 @@ class Device:
         """Create and bind a buffer on the first memory type matching ``flags``
         (see find_memory_type); returns ``(VkBuffer, VkDeviceMemory, the chosen
         memory type's property flags)``."""
-        bci = self.buffer_info(size, usage, shared)
+        bci = self._buffer_info(size, usage, shared)
         buf = vk.VkBuffer()
         check(vk.vkCreateBuffer(self.device, bci.ref, None, buf.ref), 'vkCreateBuffer')
         mr = vk.VkMemoryRequirements()
         vk.vkGetBufferMemoryRequirements(self.device, buf, mr.ref)
         try:
-            type_index = self.find_memory_type(int(mr.memoryTypeBits), *flags)
+            type_index = self._find_memory_type(int(mr.memoryTypeBits), *flags)
             mai = vk.VkMemoryAllocateInfo(
                 sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize=mr.size,
                 memoryTypeIndex=type_index)
@@ -547,14 +547,14 @@ class Device:
             vk.vkFreeMemory(self.device, mem, None)
             vk.vkDestroyBuffer(self.device, buf, None)
             check(r, 'vkBindBufferMemory')
-        return buf, mem, int(self.mem_props.memoryTypes[type_index].propertyFlags)
+        return buf, mem, int(self._mem_props.memoryTypes[type_index].propertyFlags)
 
-    def create_device_local(self, size: int, usage: int, shared: bool = False):
+    def _create_device_local(self, size: int, usage: int, shared: bool = False):
         buf, mem, _ = self._create_buffer(size, usage, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                           shared=shared)
         return buf, mem
 
-    def create_host_visible(self, size: int, usage: int, *flags: int):
+    def _create_host_visible(self, size: int, usage: int, *flags: int):
         """Persistently-mapped host-visible buffer, HOST_COHERENT unless
         ``flags`` says otherwise (see find_memory_type). Returns
         ``(VkBuffer, VkDeviceMemory, np.uint8 view of the mapping, flags)``.
@@ -567,18 +567,18 @@ class Device:
         p = VOID_P()
         r = vk.vkMapMemory(self.device, mem, 0, vk.VK_WHOLE_SIZE, 0, p.ref)
         if r != vk.VK_SUCCESS:
-            self.destroy_buffer(buf, mem)
+            self._destroy_buffer(buf, mem)
             check(r, 'vkMapMemory')
         view = np.ctypeslib.as_array((ctypes.c_uint8 * max(int(size), 4)).from_address(p.value))
         return buf, mem, view, got
 
-    def destroy_buffer(self, buf, mem) -> None:
+    def _destroy_buffer(self, buf, mem) -> None:
         if buf:
             vk.vkDestroyBuffer(self.device, buf, None)
         if mem:
             vk.vkFreeMemory(self.device, mem, None)
 
-    def allocate_command_buffer(self, pool):
+    def _allocate_command_buffer(self, pool):
         cbai = vk.VkCommandBufferAllocateInfo(
             sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool=pool,
             level=vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount=1)
@@ -589,13 +589,13 @@ class Device:
 
     # ---- submission ------------------------------------------------------
 
-    def next_signal(self) -> tuple[int, int]:
+    def _next_signal(self) -> tuple[int, int]:
         """Claim ``(wait_value, signal_value)`` for a new submission."""
-        wait = self.last_signal
-        self.last_signal += 1
-        return wait, self.last_signal
+        wait = self._last_signal
+        self._last_signal += 1
+        return wait, self._last_signal
 
-    def enqueue(self, cmd_handle: int, op: str, undo=None, check_idle: bool = True) -> int:
+    def _enqueue(self, cmd_handle: int, op: str, undo=None, check_idle: bool = True) -> int:
         """Queue a command buffer (raw handle) behind every earlier submission;
         returns the timeline value it will signal. The driver gets it at the
         next flush: a wait on a value not yet flushed, a direct submit, a full
@@ -606,13 +606,13 @@ class Device:
         signal_value), restored if the flush fails."""
         n = self._b_n
         if n == BATCH_MAX:
-            self.flush(op)
+            self._flush(op)
             n = 0
-        w = self.last_signal
-        if w - self.completed >= MAX_INFLIGHT:
+        w = self._last_signal
+        if w - self._completed >= MAX_INFLIGHT:
             self._throttle(w, op)
             n = self._b_n
-        s = self.last_signal = w + 1
+        s = self._last_signal = w + 1
         self._b_cmds[n] = cmd_handle
         v = self._b_vals
         v[2 * n] = w
@@ -620,31 +620,38 @@ class Device:
         self._b_undo[n] = undo
         self._b_n = n + 1
         if n + 1 == BATCH_MAX:
-            self.flush(op)
+            self._flush(op)
         elif n == 0 and check_idle:
-            self._raw_counter(self.device, self.timeline, self._counter_ref)
+            self._raw_counter(self.device, self._timeline, self._counter_ref)
             done = self._counter.value
-            if done > self.completed:
-                self.completed = done
+            if done > self._completed:
+                self._completed = done
             if done >= self._flushed:
-                self.flush(op)
+                self._flush(op)
         return s
 
     def _throttle(self, w: int, op: str) -> None:
         """Keep at most MAX_INFLIGHT submissions ahead of the GPU."""
-        if w - self.completed_value() >= MAX_INFLIGHT:
-            self.wait_value(w - MAX_INFLIGHT + 1, f'{op}: in-flight cap')
+        if w - self._completed_value() >= MAX_INFLIGHT:
+            self._wait_value(w - MAX_INFLIGHT + 1, f'{op}: in-flight cap')
 
-    def flush(self, op: str = 'flush') -> None:
-        """Hand every deferred submission to the driver in one vkQueueSubmit.
-        If the driver refuses, their timeline values are given back."""
+    def flush(self) -> None:
+        """Hand every deferred submission to the driver now, without waiting
+        for it (gsvk.flush)."""
+        with self._lock:
+            self._flush()
+
+    def _flush(self, op: str = 'flush') -> None:
+        """Hand every deferred submission to the driver in one vkQueueSubmit
+        (the device lock held). If the driver refuses, their timeline values
+        are given back."""
         n = self._b_n
         if not n:
             return
         self._b_n = 0
         r = self._raw_submit(self.queue, n, self._b_si, None)
         if r != RAW_SUCCESS:
-            self.last_signal = self._b_vals[0]
+            self._last_signal = self._b_vals[0]
             for i in reversed(range(n)):
                 u = self._b_undo[i]
                 if u is not None:
@@ -652,13 +659,13 @@ class Device:
             check_raw(r, op)
         self._flushed = self._b_vals[2 * n - 1]
 
-    def submit(self, cmd, op: str, wait: bool = True, queue=None) -> int:
+    def _submit(self, cmd, op: str, wait: bool = True, queue=None) -> int:
         """Submit ``cmd`` directly behind every earlier submission (flushing
         deferred ones first) on ``queue`` (default: the compute queue);
         optionally wait. Returns the signalled value. Kernel calls and
         compute-queue transfers use enqueue() instead."""
-        self.flush(op)
-        wait_v, signal_v = self.next_signal()
+        self._flush(op)
+        wait_v, signal_v = self._next_signal()
         wv, sv = vk.uint64(wait_v), vk.uint64(signal_v)
         tssi = vk.VkTimelineSemaphoreSubmitInfo(
             sType=vk.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
@@ -666,35 +673,35 @@ class Device:
             signalSemaphoreValueCount=1, pSignalSemaphoreValues=sv.ptr)
         si = vk.VkSubmitInfo(
             sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, pNext=void_ptr(tssi),
-            waitSemaphoreCount=1, pWaitSemaphores=self.timeline.ptr,
-            pWaitDstStageMask=self.all_commands_stage.ptr,
+            waitSemaphoreCount=1, pWaitSemaphores=self._timeline.ptr,
+            pWaitDstStageMask=self._all_commands_stage.ptr,
             commandBufferCount=1, pCommandBuffers=cmd.ptr,
-            signalSemaphoreCount=1, pSignalSemaphores=self.timeline.ptr)
+            signalSemaphoreCount=1, pSignalSemaphores=self._timeline.ptr)
         r = self._raw_submit(queue or self.queue, 1, si.ref, None)
         if r != RAW_SUCCESS:
             # Not submitted: give the value back, or every later wait on the
             # timeline would block forever on a value nothing will signal.
-            self.last_signal = wait_v
+            self._last_signal = wait_v
             check_raw(r, op)
         self._flushed = signal_v
         if wait:
-            self.wait_value(signal_v, op)
+            self._wait_value(signal_v, op)
         return signal_v
 
-    def completed_value(self) -> int:
+    def _completed_value(self) -> int:
         """Read the timeline counter (also refreshes ``completed``)."""
-        r = self._raw_counter(self.device, self.timeline, self._counter_ref)
+        r = self._raw_counter(self.device, self._timeline, self._counter_ref)
         if r != RAW_SUCCESS:
             check_raw(r, 'vkGetSemaphoreCounterValue')
         done = self._counter.value
-        if done > self.completed:
-            self.completed = done
+        if done > self._completed:
+            self._completed = done
         return done
 
     def _probe_timed_wait(self) -> bool:
         """Does a short timed wait return on time (the driver spins) or late
         (it sleeps)? Waits 20 µs on value 1, which nothing has signalled yet;
-        best of three to ride out a preemption. GS_VK_TUNED_WAIT_MODE overrides."""
+        best of three to ride out a preemption. GSVK_WAIT_MODE overrides."""
         mode = knobs.wait_mode()
         if mode != 'auto':
             return mode == 'timed'
@@ -722,28 +729,28 @@ class Device:
             tl.wv = vk.uint64(0)
             tl.info = vk.VkSemaphoreWaitInfo(
                 sType=vk.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, semaphoreCount=1,
-                pSemaphores=self.timeline.ptr, pValues=tl.wv.ptr)
+                pSemaphores=self._timeline.ptr, pValues=tl.wv.ptr)
             tl.wi = tl.info.ref
             return tl.wv, tl.wi
 
-    def begin_outside(self) -> None:
+    def _begin_outside(self) -> None:
         """Under ``_lock``: this thread is about to wait outside it (close()
         drains such waiters before destroying the semaphore)."""
         with self._outside_cv:
             self._outside += 1
 
-    def wait_outside(self, value: int, op: str) -> None:
+    def _wait_outside(self, value: int, op: str) -> None:
         """After begin_outside() and releasing ``_lock``: wait for a value
         already handed to the driver."""
         try:
-            self.wait_value(value, op, flushed=True)
+            self._wait_value(value, op, flushed=True)
         finally:
             with self._outside_cv:
                 self._outside -= 1
                 if not self._outside:
                     self._outside_cv.notify_all()
 
-    def wait_value(self, value: int, op: str, flushed: bool = False) -> None:
+    def _wait_value(self, value: int, op: str, flushed: bool = False) -> None:
         """Wait for the timeline to reach ``value``: spin up to the budget,
         then block. §1.5. ``value == 0`` is the "never submitted" sentinel.
 
@@ -755,7 +762,7 @@ class Device:
         if value == 0:
             return
         if not flushed and value > self._flushed:
-            self.flush(op)
+            self._flush(op)
         wv, wi = self._wait_ref()
         wv.value = value
         d = self.device
@@ -774,8 +781,8 @@ class Device:
             if r != RAW_SUCCESS:
                 check_raw(r, op)
             dt = _perf_ns() - t0
-            if value > self.completed:
-                self.completed = value
+            if value > self._completed:
+                self._completed = value
             if dt > 20_000:  # a real wait, not an already-signalled value
                 self._wait_ema = dt if ema == 0.0 else 0.75 * ema + 0.25 * dt
         else:
@@ -788,8 +795,8 @@ class Device:
                     check_raw(r, op)
             else:
                 check_raw(wait(d, wi, UINT64_MAX), op)
-            if value > self.completed:
-                self.completed = value
+            if value > self._completed:
+                self._completed = value
         g = self._graveyard
         if g and g[0][0] <= value:
             self._reap(value)
@@ -821,12 +828,12 @@ class Device:
         with self._lock:
             if self.closed:
                 return
-            self.flush(op)
-            v = self.last_signal
-            self.begin_outside()
-        self.wait_outside(v, op)
+            self._flush(op)
+            v = self._last_signal
+            self._begin_outside()
+        self._wait_outside(v, op)
         with self._lock:
-            if self.last_signal == v:
+            if self._last_signal == v:
                 # Nothing submitted since, and nobody is between validation
                 # and submit: every retired buffer can go.
                 self._reap(v + 1)
@@ -849,25 +856,25 @@ class Device:
         """
         if self._lock.acquire(blocking=False):
             try:
-                stamp = self.last_signal
+                stamp = self._last_signal
             finally:
                 self._lock.release()
         else:
-            stamp = self.last_signal + 1
+            stamp = self._last_signal + 1
         with self._gy_lock:
             pair = self._owned.pop(uid, None)
             if pair is None:  # already destroyed by close()
                 return
-            self.free_epoch += 1
+            self._free_epoch += 1
             self._graveyard.append((stamp, *pair))
-            if stamp <= self.last_signal:  # possibly done already: one counter read
-                self._reap(self.completed_value())
+            if stamp <= self._last_signal:  # possibly done already: one counter read
+                self._reap(self._completed_value())
 
-    def retire_buffer(self, buf, mem) -> None:
+    def _retire_buffer(self, buf, mem) -> None:
         """Destroy an internal buffer once every submission made so far has
         completed. Call under ``dev._lock`` (no submission is being prepared)."""
         with self._gy_lock:
-            self._graveyard.append((self.last_signal, buf, mem))
+            self._graveyard.append((self._last_signal, buf, mem))
 
     def _reap(self, upto: int) -> None:
         """Destroy graveyard entries, in order, while their stamp <= upto."""
@@ -882,13 +889,13 @@ class Device:
         if isinstance(mem, PoolAlloc):
             self._pool.release(buf, mem)
         else:
-            self.destroy_buffer(buf, mem)
+            self._destroy_buffer(buf, mem)
 
     def trim(self) -> None:
         """Return the memory pool's cached, unused memory to the driver
         (after reaping whatever the GPU has finished with)."""
         with self._lock:
-            self._reap(self.completed_value())
+            self._reap(self._completed_value())
             if self._pool is not None:
                 self._pool.trim()
 
@@ -900,9 +907,9 @@ class Device:
         st = self._staging
         if st is None or st[2] < min(nbytes, STAGING_CAP):
             if st is not None:
-                self.destroy_buffer(st[0], st[1])
+                self._destroy_buffer(st[0], st[1])
             cap = min(1 << max(12, (nbytes - 1).bit_length()), STAGING_CAP)
-            buf, mem, view, _ = self.create_host_visible(cap, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+            buf, mem, view, _ = self._create_host_visible(cap, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
             st = self._staging = (buf, mem, cap, view)
         return st
 
@@ -912,9 +919,9 @@ class Device:
         st = self._readback
         if st is None or st[2] < min(nbytes, STAGING_CAP):
             if st is not None:
-                self.destroy_buffer(st[0], st[1])
+                self._destroy_buffer(st[0], st[1])
             cap = min(1 << max(12, (nbytes - 1).bit_length()), STAGING_CAP)
-            buf, mem, view, flags = self.create_host_visible(
+            buf, mem, view, flags = self._create_host_visible(
                 cap, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, *_READBACK_FLAGS)
             st = self._readback = (buf, mem, cap, view, flags)
         return st
@@ -923,13 +930,13 @@ class Device:
         """Before touching staging or the transfer cmd buffer: finish a
         transfer whose wait was interrupted, which may still be using both."""
         if self._xfer_pending:
-            self.wait_value(self._xfer_pending, op)
+            self._wait_value(self._xfer_pending, op)
             self._xfer_pending = 0
 
     def _xfer_begin(self, op: str):
         i = self._xfer_i
-        if self._xfer_sig[i] > self.completed:  # still pending: may not be reset yet
-            self.wait_value(self._xfer_sig[i], f'{op}: transfer reuse')
+        if self._xfer_sig[i] > self._completed:  # still pending: may not be reset yet
+            self._wait_value(self._xfer_sig[i], f'{op}: transfer reuse')
         cmd = self._xfer_cmds[i]
         r = _vkResetCommandBuffer(cmd, 0)
         if r is not _VK_SUCCESS:
@@ -945,7 +952,7 @@ class Device:
         (see _xfer_ready): the caller waits for it outside ``_lock``. The
         value is claimed before the call and given back if the driver
         refuses the submit."""
-        if self.uma:  # tensors are read in place: make the writes host-visible
+        if self._uma:  # tensors are read in place: make the writes host-visible
             _vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                                   vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                                   self._x_host_barrier_ref, 0, None, 0, None)
@@ -953,18 +960,18 @@ class Device:
         if r is not _VK_SUCCESS:
             check(r, f'{op}: end')
         i = self._xfer_i
-        s = self.enqueue(self._xfer_handles[i], op, check_idle=not wait)
+        s = self._enqueue(self._xfer_handles[i], op, check_idle=not wait)
         self._xfer_sig[i] = s
         self._xfer_i = i ^ 1
         if wait:
-            self.flush(op)  # joins any deferred kernel work; gives the value back on failure
+            self._flush(op)  # joins any deferred kernel work; gives the value back on failure
             self._xfer_pending = s
         return s
 
     def _copy(self, src, dst, size: int, op: str, src_off: int = 0, dst_off: int = 0,
               to_host: bool = False, wait: bool = True, xq: bool = False) -> int:
         """Record and queue one buffer copy (see _xfer_finish); returns its value."""
-        if xq and self.xfer_queue is not None:
+        if xq and self._xfer_queue is not None:
             return self._xq_copy(src, dst, size, op, src_off, dst_off, to_host)
         cmd = self._xfer_begin(op)
         rg = self._x_region
@@ -982,8 +989,8 @@ class Device:
         else (write / read only: zero and copy_ run 10-20x faster on the
         compute queue). Submitted and recorded as pending; the caller waits."""
         i = self._xq_i
-        if self._xq_sig[i] > self.completed:
-            self.wait_value(self._xq_sig[i], f'{op}: transfer reuse')
+        if self._xq_sig[i] > self._completed:
+            self._wait_value(self._xq_sig[i], f'{op}: transfer reuse')
         cmd = self._xq_cmds[i]
         check(vk.vkResetCommandBuffer(cmd, 0), f'{op}: reset')
         check(vk.vkBeginCommandBuffer(cmd, self._x_cbi_ref), f'{op}: begin')
@@ -995,7 +1002,7 @@ class Device:
                                   vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                                   self._x_host_barrier_ref, 0, None, 0, None)
         check(vk.vkEndCommandBuffer(cmd), f'{op}: end')
-        s = self.submit(cmd, op, wait=False, queue=self.xfer_queue)
+        s = self._submit(cmd, op, wait=False, queue=self._xfer_queue)
         self._xq_sig[i] = s
         self._xq_i = i ^ 1
         self._xfer_pending = s
@@ -1004,10 +1011,10 @@ class Device:
     def _xfer_wait(self, s: int, op: str) -> None:
         """Wait (outside ``_lock``, after begin_outside) for a transfer that
         uses staging or a transfer ring; clears the pending mark."""
-        self.wait_outside(s, op)
+        self._wait_outside(s, op)
         self._xfer_pending = 0
 
-    def write(self, tensor: 'Tensor', array) -> None:
+    def _write(self, tensor: 'Tensor', array) -> None:
         a = array if isinstance(array, np.ndarray) else np.asarray(array, dtype=tensor.dtype)
         if a.ndim == 0:
             a = a.reshape(1)  # np.ascontiguousarray promoted 0-d to (1,); keep that
@@ -1028,19 +1035,19 @@ class Device:
                     return
                 self._xfer_ready(op)
                 if tensor._host is not None:  # UMA: in place, once queued work is done
-                    self.flush(op)
-                    v = self.last_signal
-                    self.begin_outside()
+                    self._flush(op)
+                    v = self._last_signal
+                    self._begin_outside()
                 else:
                     buf, _, cap, view = self._staging_view(n)
                     cap = min(cap, STAGING_CAP)  # chunk size
             if tensor._host is not None:
-                self.wait_outside(v, op)
+                self._wait_outside(v, op)
                 with self._lock:
                     _live(tensor, op)
                     np.copyto(tensor._host.view(tensor.dtype).reshape(tensor.shape), a,
                               casting='unsafe')
-                    tensor.version += 1
+                    tensor._ver[0] += 1
                 return
             # Staging is ours (_xfer_lock): fill it without the device lock.
             if a.dtype == tensor.dtype and a.flags.c_contiguous:
@@ -1057,18 +1064,18 @@ class Device:
                 with self._lock:
                     _live(tensor, op)  # freed by another thread mid-transfer
                     if not off:
-                        tensor.version += 1
+                        tensor._ver[0] += 1
                     s = self._copy(buf, tensor.buffer, k, op, dst_off=off, xq=True)
-                    self.begin_outside()
+                    self._begin_outside()
                 self._xfer_wait(s, op)
 
-    def read(self, tensor: 'Tensor', _capture_ok: bool = False) -> np.ndarray:
+    def _read(self, tensor: 'Tensor', _capture_ok: bool = False) -> np.ndarray:
         """``_capture_ok``: gsvk's own read of contents a capture leaves alone
         (a table the diagonal inspects), allowed inside a capture when the
         capture has not written the tensor."""
         op = 'Tensor.numpy'
         cap = getattr(self._tls, 'capture', None)
-        if cap is not None and not (_capture_ok and tensor.uid not in cap.written):
+        if cap is not None and not (_capture_ok and tensor.uid not in cap._written):
             _no_capture(self, op)
         with self._xfer_lock:
             with self._lock:
@@ -1078,14 +1085,14 @@ class Device:
                     return np.zeros(tensor.shape, tensor.dtype)
                 self._xfer_ready(op)
                 if tensor._host is not None:  # UMA: every recording ends with a host barrier
-                    self.flush(op)
-                    v = self.last_signal
-                    self.begin_outside()
+                    self._flush(op)
+                    v = self._last_signal
+                    self._begin_outside()
                 else:
                     buf, mem, cap, view, flags = self._readback_view(n)
                     cap = min(cap, STAGING_CAP)  # chunk size
             if tensor._host is not None:
-                self.wait_outside(v, op)
+                self._wait_outside(v, op)
                 with self._lock:
                     _live(tensor, op)
                     return tensor._host.view(tensor.dtype).reshape(tensor.shape).copy()
@@ -1095,7 +1102,7 @@ class Device:
                 with self._lock:
                     _live(tensor, op)  # freed by another thread mid-transfer
                     s = self._copy(tensor.buffer, buf, k, op, src_off=off, to_host=True, xq=True)
-                    self.begin_outside()
+                    self._begin_outside()
                 self._xfer_wait(s, op)
                 if not flags & _HC:
                     rng = vk.VkMappedMemoryRange(sType=vk.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
@@ -1105,10 +1112,10 @@ class Device:
                 out[off:off + k] = view[:k]
             return out.view(tensor.dtype).reshape(tensor.shape)
 
-    def fill_zero(self, tensor: 'Tensor') -> None:
-        self.fill(tensor, 0, 'Tensor.zero')
+    def _fill_zero(self, tensor: 'Tensor') -> None:
+        self._fill(tensor, 0, 'Tensor.zero')
 
-    def fill(self, tensor: 'Tensor', word: int, op: str = 'Tensor.fill_') -> None:
+    def _fill(self, tensor: 'Tensor', word: int, op: str = 'Tensor.fill') -> None:
         """Every 32-bit word of ``tensor`` set to ``word`` (vkCmdFillBuffer)."""
         cap = getattr(self._tls, 'capture', None)
         if cap is not None:                     # recorded into the capture
@@ -1116,7 +1123,7 @@ class Device:
                 _live(tensor, op)
                 _writable(tensor, op)
                 if tensor.nbytes:
-                    cap.fill(tensor, word)
+                    cap._fill(tensor, word)
                     _bump(tensor)
             return
         sync = not knobs.async_dispatch()
@@ -1127,21 +1134,21 @@ class Device:
                 if tensor.nbytes == 0:
                     return
                 self._xfer_ready(op)
-                tensor.version += 1
+                tensor._ver[0] += 1
                 cmd = self._xfer_begin(op)
                 _vkCmdFillBuffer(cmd, tensor.buffer, 0, tensor.nbytes, word)
                 # No host-visible result: under async it just queues (the
                 # timeline orders it before everything submitted later).
                 s = self._xfer_finish(cmd, op, wait=sync)
                 if sync:
-                    self.begin_outside()
+                    self._begin_outside()
             if sync:
                 self._xfer_wait(s, op)
 
-    def copy(self, src: 'Tensor', dst: 'Tensor') -> None:
+    def _copy_tensor(self, src: 'Tensor', dst: 'Tensor') -> None:
         if src.nbytes != dst.nbytes:
             raise InvalidError(f'copy: {src.nbytes} bytes into {dst.nbytes}')
-        op = 'Tensor.copy_'
+        op = 'Tensor.copy_from'
         cap = getattr(self._tls, 'capture', None)
         if cap is not None:                     # recorded into the capture
             with self._lock:
@@ -1149,7 +1156,7 @@ class Device:
                 _live(dst, f'{op} dst')
                 _writable(dst, op)
                 if src.nbytes:
-                    cap.copy(src, dst)
+                    cap._copy(src, dst)
                     _bump(dst)
             return
         sync = not knobs.async_dispatch()
@@ -1161,10 +1168,10 @@ class Device:
                 if src.nbytes == 0:
                     return
                 self._xfer_ready(op)
-                dst.version += 1
+                dst._ver[0] += 1
                 s = self._copy(src.buffer, dst.buffer, src.nbytes, op, wait=sync)
                 if sync:
-                    self.begin_outside()
+                    self._begin_outside()
             if sync:
                 self._xfer_wait(s, op)
 
@@ -1203,16 +1210,16 @@ class Device:
         with self._xfer_lock, self._lock:
             if self.closed:
                 return
-            self.flush('Device.close')
+            self._flush('Device.close')
             # Threads waiting outside the lock hold no resources but the
             # timeline semaphore: let them finish before it goes.
             with self._outside_cv:
                 while self._outside:
                     self._outside_cv.wait()
             vk.vkDeviceWaitIdle(self.device)
-            if self.kernel is not None:
-                self.kernel.release()
-                self.kernel = None
+            if self._kernel is not None:
+                self._kernel.release()
+                self._kernel = None
             self._identity_tables.clear()
             for t in list(self._tensors):
                 t.free()
@@ -1220,17 +1227,17 @@ class Device:
                 for buf, mem in self._owned.values():
                     self._release(buf, mem)
                 self._owned.clear()
-                self._reap(self.last_signal + 1)
+                self._reap(self._last_signal + 1)
                 if self._pool is not None:
                     self._pool.destroy()
             for st in (self._staging, self._readback):
                 if st is not None:
-                    self.destroy_buffer(st[0], st[1])
+                    self._destroy_buffer(st[0], st[1])
             self._staging = self._readback = None
             vk.vkDestroyCommandPool(self.device, self._xfer_pool, None)
             if self._xq_pool is not None:
                 vk.vkDestroyCommandPool(self.device, self._xq_pool, None)
-            vk.vkDestroySemaphore(self.device, self.timeline, None)
+            vk.vkDestroySemaphore(self.device, self._timeline, None)
             vk.vkDestroyDevice(self.device, None)
             self.closed = True
 
@@ -1275,15 +1282,15 @@ class Tensor:
         self._host = None   # np.uint8 view of the mapped range (UMA), else None
         if device._pool is not None:
             self.buffer, alloc = device._pool.create(self.nbytes)
-            self.memory = alloc.mem
+            self._memory = alloc.mem
             if alloc.ptr and self.nbytes:
                 self._host = np.ctypeslib.as_array(
                     (ctypes.c_uint8 * self.nbytes).from_address(alloc.ptr))
             device._register(self.uid, self.buffer, alloc)
         else:
-            self.buffer, self.memory = device.create_device_local(self.nbytes, _TENSOR_USAGE,
+            self.buffer, self._memory = device._create_device_local(self.nbytes, _TENSOR_USAGE,
                                                                   shared=True)
-            device._register(self.uid, self.buffer, self.memory)
+            device._register(self.uid, self.buffer, self._memory)
         device._tensors.add(self)
         self._finalizer = weakref.finalize(self, device._retire, self.uid)
 
@@ -1304,10 +1311,6 @@ class Tensor:
     @property
     def version(self) -> int:
         return self._ver[0]
-
-    @version.setter
-    def version(self, v: int) -> None:
-        self._ver[0] = v
 
     def view(self, shape) -> 'Tensor':
         """The same allocation with another shape (same element count and
@@ -1335,7 +1338,7 @@ class Tensor:
         v._base = self._base or self
         v.read_only = self.read_only
         v._host = self._host
-        v.buffer, v.memory = self.buffer, self.memory
+        v.buffer, v._memory = self.buffer, self._memory
         v._finalizer = self._finalizer
         return v
 
@@ -1345,27 +1348,27 @@ class Tensor:
         return f'<gsvk.Tensor {self.shape} {self.dtype} on device {self.device.index}{view}{state}>'
 
     def write(self, array) -> 'Tensor':
-        self.device.write(self, array)
+        self.device._write(self, array)
         return self
 
     def numpy(self) -> np.ndarray:
-        return self.device.read(self)
+        return self.device._read(self)
 
     def zero(self) -> 'Tensor':
-        self.device.fill_zero(self)
+        self.device._fill_zero(self)
         return self
 
-    def fill_(self, value) -> 'Tensor':
+    def fill(self, value) -> 'Tensor':
         """Set every element to ``value`` (a float for a float32 tensor, an
         integer for an int32 one), on the GPU."""
         if self.dtype not in (np.dtype(np.float32), np.dtype(np.int32)):
-            raise InvalidError(f'Tensor.fill_: a {self.dtype} tensor (float32 or int32 only)')
+            raise InvalidError(f'Tensor.fill: a {self.dtype} tensor (float32 or int32 only)')
         word = int(np.asarray(value, self.dtype).reshape(()).view(np.uint32))
-        self.device.fill(self, word)
+        self.device._fill(self, word)
         return self
 
-    def copy_(self, src: 'Tensor') -> 'Tensor':
-        self.device.copy(src, self)
+    def copy_from(self, src: 'Tensor') -> 'Tensor':
+        self.device._copy_tensor(src, self)
         return self
 
     def free(self) -> None:

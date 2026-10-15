@@ -29,11 +29,11 @@ class Tensors(unittest.TestCase):
     def test_readback_uses_cached_memory(self):
         """Reading back from write-combined memory runs at ~0.25 GB/s; the
         readback staging must use a host-cached type whenever one exists."""
-        if getattr(self.dev, 'uma', False):
+        if getattr(self.dev, '_uma', False):
             self.skipTest('UMA tensors skip the staging copies')
         a = np.arange(1000, dtype=np.float32)
         np.testing.assert_array_equal(self.dev.tensor(a).numpy(), a)
-        mp = self.dev.mem_props
+        mp = self.dev._mem_props
         cached = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT
         if any(int(mp.memoryTypes[i].propertyFlags) & cached == cached
                for i in range(mp.memoryTypeCount)):
@@ -42,7 +42,7 @@ class Tensors(unittest.TestCase):
     def test_zero_and_copy(self):
         a = np.random.default_rng(0).standard_normal((100, 3)).astype(np.float32)
         t = self.dev.tensor(a)
-        u = self.dev.empty(a.shape).copy_(t)
+        u = self.dev.empty(a.shape).copy_from(t)
         np.testing.assert_array_equal(u.numpy(), a)
         t.zero()
         self.assertEqual(float(np.abs(t.numpy()).sum()), 0.0)
@@ -72,7 +72,7 @@ class Tensors(unittest.TestCase):
             np.testing.assert_array_equal(t.numpy(), a)
 
     def test_transfer_queue(self):
-        """GS_VK_TUNED_TRANSFER_QUEUE=1 (read at device creation): write /
+        """GSVK_TRANSFER_QUEUE=1 (read at device creation): write /
         numpy on the copy-engine queue stay in timeline order with kernel
         calls and compute-queue transfers, chunked ones included."""
         r = run_isolated('''
@@ -81,7 +81,7 @@ class Tensors(unittest.TestCase):
             from tests.common import device_under_test, random_problem, upload_tpb, expected
             D = importlib.import_module('gsvk.device')
             dev = device_under_test()
-            print('family', dev.xfer_family)
+            print('family', dev._xfer_family)
             rng = np.random.default_rng(0)
             coefs, strides, tables, x, primal, dual = random_problem(rng, [9, 7], 4, 5000, 3)
             tpb = upload_tpb(dev, coefs, strides, tables)
@@ -99,9 +99,42 @@ class Tensors(unittest.TestCase):
             t = dev.tensor(a)
             assert (t.numpy() == a).all()
             print('ok')
-        ''', {'GS_VK_TUNED_TRANSFER_QUEUE': '1'})
+        ''', {'GSVK_TRANSFER_QUEUE': '1'})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('ok', r.stdout)
+
+    def test_shutdown(self):
+        """gsvk.shutdown closes every open device (fresh process); a device
+        opens again afterwards."""
+        r = run_isolated('''
+            import numpy as np, gsvk
+            from tests.common import device_under_test
+            dev = device_under_test()
+            t = dev.tensor(np.arange(4, dtype=np.float32))
+            gsvk.shutdown()
+            assert dev.closed and not t.alive
+            again = gsvk.device(dev.index)
+            assert again is not dev and not again.closed
+            assert (again.tensor(np.ones(3, np.float32)).numpy() == 1).all()
+            print('ok')
+        ''', {})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('ok', r.stdout)
+
+    def test_device_mismatch(self):
+        """Tensors of one call on two devices: DeviceMismatchError, from the
+        kernels and from the encode family."""
+        others = [i for i, *_ in gsvk.devices() if i != self.dev.index]
+        if not others:
+            self.skipTest('one device only')
+        other = gsvk.device(others[0])
+        b = gsvk.upload_basis(self.dev, tent_coefficients(4))
+        x = other.tensor(gsvk.pack_encoded(np.array([[0.5]])))
+        with self.assertRaises(gsvk.DeviceMismatchError):
+            gsvk.interpolate([b], x, self.dev.zeros((4, 1)), other.zeros((1, 1)))
+        with self.assertRaises(gsvk.DeviceMismatchError):
+            gsvk.permute(self.dev.zeros((4, 1)), other.zeros((4, 1)),
+                         self.dev.zeros((4,), np.int32))
 
     def test_identity_tables_close_with_the_device(self):
         """The identity tables the kernels bind for table=None live on their
@@ -126,7 +159,7 @@ class Tensors(unittest.TestCase):
         from gsvk.basis import _identity_table
         t = _identity_table(self.dev, 4)
         for op in (lambda: t.write(np.zeros((1, 4), np.int32)), t.zero,
-                   lambda: t.copy_(self.dev.zeros((1, 4), np.int32))):
+                   lambda: t.copy_from(self.dev.zeros((1, 4), np.int32))):
             with self.assertRaises(gsvk.InvalidError):
                 op()
         np.testing.assert_array_equal(t.numpy(), [[0, 1, 2, 3]])
@@ -174,9 +207,9 @@ class FreedTensors(unittest.TestCase):
                 elif op == 'zero':
                     t.zero()
                 elif op == 'copy_ src':
-                    live.copy_(t)
+                    live.copy_from(t)
                 else:
-                    t.copy_(live)
+                    t.copy_from(live)
 
     def test_handles_dropped(self):
         t = self.dev.zeros((16,))
@@ -272,7 +305,7 @@ class Views(unittest.TestCase):
         gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
         want = ref.interpolate([gsvk.Basis1D(tent_coefficients(16))], x2.numpy(), mid.numpy())
         np.testing.assert_allclose(out.numpy(), want, rtol=1e-6)
-        mid.view((16,)).fill_(1.0)                      # a write the next apply must see
+        mid.view((16,)).fill(1.0)                      # a write the next apply must see
         gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
         np.testing.assert_allclose(out.numpy(), 1.0, rtol=1e-6)
 
@@ -296,14 +329,14 @@ class Views(unittest.TestCase):
         v = table.view((3,))
         self.assertTrue(v.read_only)
         with self.assertRaises(gsvk.InvalidError):
-            v.fill_(1)
+            v.fill(1)
 
     def test_capture(self):
         dev = self.dev
         src = dev.tensor(np.arange(6, dtype=np.float32))
         dst = dev.zeros((2, 3))
         with dev.capture() as cg:
-            dst.view((6,)).copy_(src)
+            dst.view((6,)).copy_from(src)
         np.testing.assert_array_equal(dst.numpy(), np.arange(6).reshape(2, 3))
         src.write(np.full(6, 4.0, np.float32))
         cg.replay()
@@ -338,30 +371,30 @@ class FailurePaths(unittest.TestCase):
 
     def test_failed_transfer_submit_gives_back_its_timeline_value(self):
         t = self.dev.tensor(np.arange(8, dtype=np.float32))
-        before = self.dev.last_signal
+        before = self.dev._last_signal
         oom = int(vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
         with mock.patch.object(self.dev, '_raw_submit', return_value=oom):
             with self.assertRaises(gsvk.VulkanError):
                 t.zero()
-        self.assertEqual(self.dev.last_signal, before)
+        self.assertEqual(self.dev._last_signal, before)
         t.write(np.ones(8, np.float32))  # would wait forever on the lost value
         np.testing.assert_array_equal(t.numpy(), 1)
 
     def test_interrupted_transfer_wait(self):
         """A transfer whose wait is interrupted still owns staging and the
         transfer cmd buffer; the next transfer must wait for it first."""
-        if getattr(self.dev, 'uma', False):
+        if getattr(self.dev, '_uma', False):
             self.skipTest('UMA tensors skip the staging copies')
         dev = self.dev
         a = dev.zeros((4096,))
-        real = type(dev).wait_value
+        real = type(dev)._wait_value
         state = {'armed': True}
 
         def interrupt_once(self_, value, op, **kw):
             if state.pop('armed', False):
                 raise KeyboardInterrupt
             return real(self_, value, op, **kw)
-        with mock.patch.object(type(dev), 'wait_value', interrupt_once):
+        with mock.patch.object(type(dev), '_wait_value', interrupt_once):
             with self.assertRaises(KeyboardInterrupt):
                 a.write(np.full(4096, 1, np.float32))
         self.assertTrue(dev._xfer_pending)
