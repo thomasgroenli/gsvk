@@ -1,6 +1,6 @@
 # gsvk core — design
 
-**Status: every decision ruled (2026-10-13, §9; decision 5 settled 2026-10-14). Phase 1 built (§7.1) and through its gate (§7.2); phase 2 built (§7.3) and measured (§7.4): `apply` is pruned on branch `prune-apply`. Not merged.**
+**Status: every decision ruled (2026-10-13, §9; decision 5 settled 2026-10-14, decision 7 2026-10-15). Phase 1 built (§7.1) and through its gate (§7.2); phase 2 built (§7.3) and measured (§7.4): `apply` is pruned on branch `prune-apply`. Phase 3 investigated and not built (§7.6). Not merged.**
 
 The owner's rule (2026-10-12): gsvk's kernels are **programmable gather and
 scatter through tpbs**. Everything else belongs at a higher level. The aim
@@ -578,6 +578,61 @@ gsvk branch `prune-apply`, on `phase2`.
 program kernel with optional stencil and reductions. It only pays if it
 runs as `Map` does now, at copy bandwidth (MAP §4).
 
+### 7.6 Phase 3 investigated (2026-10-15): not built
+
+The owner asked for it (decision 7). Two questions: can the gather do
+`Map`'s work at `Map`'s speed, and does folding `Map` into it pay?
+Nothing was built.
+
+- **Bandwidth is not the obstacle.** A gather on a near-empty stencil
+  (one dim of order 1 over 2 cells, the program reading `E[0][0]` beside
+  its inputs) streams as fast as `Map`. RTX 3090, wall time per call,
+  async; GB/s counts each stream once, x as 8 B a sample:
+
+  | n | `Map` copy | `Map` axpy | `Gather`, 1 input | `Gather`, 2 inputs (axpy) |
+  |---|---|---|---|---|
+  | 2²⁴ | 170 µs, 788 GB/s | 248 µs, 811 | 321 µs, 837 | 398 µs, 843 |
+  | 2²⁶ | 646 µs, 832 GB/s | 957 µs, 841 | 1241 µs, 865 | 1547 µs, 868 |
+
+  The gather takes longer only by the x stream it reads; per byte moved
+  it is as fast as `Map`. Other users' jobs shared every card that day.
+  These runs fell in a window where the card sampled idle before and
+  after, and two runs agreed within 1%.
+- **`Map` is a small share of a solver step.** Calls were counted, not
+  timed, over one CFD phantom step (rowsolve's `examples/cfd_phantom.py`:
+  field (48, 54, 54, 86, 5), 24 CG iterations, BPX over 4 levels).
+  - 215 `Map` calls move 110.6 GB: about 135 ms at the 3090's measured
+    790–840 GB/s, about 3% of the 4.8 s step (§7.2). They already run at
+    copy bandwidth.
+  - The loss's sums move 0.28 GB, about 0.35 ms. A reduction that fuses
+    the loss into the forward would save nothing measurable.
+  - The rest of the step is gathers and scatters. Timed with GPU
+    timestamps on the second step (the first also builds the
+    preconditioner), with no other process active on the card:
+    - the data term's scatter (2M rows, 1 tpb), 1.74 s;
+    - the physics term's scatter (6.5M nodes, 8 tpbs), 1.54 s;
+    - their gathers, 0.39 s and 0.36 s;
+    - the BPX transfers' 600 1D gathers, 0.20 s.
+- **What the gather would have to take on:**
+  - **`Map`'s tensors.** rowsolve's CG passes read and write up to six
+    distinct vectors: 5 in and 3 out in the Jacobi update, 2 in and 4
+    out at init. They pair element by element in memory order, and any
+    output may also be an input. The gather has 3 inputs and 2 outputs,
+    in rows of groups, and an output may alias an input only at the same
+    shape.
+  - **A mode with no tpbs and no x.**
+  - **A deterministic reduction.** `Map` fixes the order of its additions
+    by n and a capped grid. The gather's chunk queue hands out chunks in
+    a dynamic order, so the gather would need a partial per chunk, and
+    an uncapped number of them to fold.
+- **What it would remove:** `map.comp.glsl` (161 lines), `_mapkernel.py`
+  (96), the Map splicer in `_spirv.py` (about 40), and one SPIR-V module
+  (20 → 19). `Map` keeps its API (decision 4), so its validation and
+  tests stay. It has no knobs, so it adds nothing to tune.
+- **Ruled (owner, 2026-10-15):** not built. There is no speed to gain,
+  and the merge would give the tuned gather a second mode to save one
+  small kernel's code. `Map` stays its own kernel.
+
 ## 8. Risks
 
 - **Performance of the split passes.**
@@ -621,7 +676,8 @@ runs as `Map` does now, at copy bandwidth (MAP §4).
 6. **The capture hook:** generic replay hooks in place of the Fit's (their
    exact form is E).
 7. **Phase order:** phase 1 now; phase 2 next, on its own branch, gated on
-   the bench sweep; phase 3 only if asked.
+   the bench sweep; phase 3 only if asked. Settled 2026-10-15 (§7.6):
+   phase 3 was asked for, investigated and not built.
 8. **The spline layer stays in gsvk, its names flat** (`gsvk.Space`,
    `gsvk.bspline`).
 9. **The transfers stay in gsvk,** in the spline layer: `AxisMatrix`,

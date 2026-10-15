@@ -1735,6 +1735,48 @@ code changes.
     3090 and checked on the A6000, both GA102. Open there: the forward, which
     gains up to 2.9× from fewer workgroups per SM but follows no working-set
     rule yet; block-shuffled input; TILE_K and RUNS from the change rate.
+  - **A miss on clustered data** (2026-10-15, RTX 3090, gsvk `prune-apply`).
+    The case is rowsolve's CFD phantom: 2M data rows in 4D, order 4, 5
+    channels. They are clustered in the vessel: 0.23 rows per finest cell
+    overall, 1.19 per occupied cell, change rate 0.85.
+    - **Where the step's GPU time goes:** the data term's scatter 40%, the
+      physics term's scatter 35%, the gathers 17%, the BPX transfers 5%,
+      `Map` 3%.
+    - **Method:** each knob forced in its own process; every result
+      matched the default's to 3e-7.
+    - **Residency.** The rule takes 2 workgroups per SM: their working set
+      is 5.8 MiB, against a limit of 8.5 (6 MiB L2 × 4^0.25). At 1 per SM
+      (3.4 MiB) the scatter takes 0.84× the time. What counts is resident
+      threads per SM:
+
+      | Threads per SM | vs default |
+      |---|---|
+      | 64–96 (1 × 96, 1 × 64, 2 × 32, 3 × 32) | 0.83–0.85 |
+      | 192 (the default) | 1 |
+      | 288 | 1.18 |
+      | 384 | 1.30 |
+      | the natural grid | 2.16 |
+
+      Counted in 128-byte lines instead of cells, the working set is only
+      7–8% larger, so the measure holds. The 4D allowance is too generous
+      here.
+    - **CLUSTER_ADD** is off by the change rate (above 0.79). Forced on,
+      the scatter takes 0.90× at 2 per SM and 0.98× at 1. Where §1.11 set
+      the threshold, 3D at 4 channels lost 10% at a change rate of
+      0.86–0.91.
+    - **Best:** CLUSTER_ADD on, 2 × 32 lanes per SM: 0.81× (65.5 → 52.8 ms
+      a call), about 7% of the step.
+    - **No change:** TILE_K 2 0.99×. **Worse:** TILE_K 4 1.19×, WG 128 or
+      256 1.16×.
+    - **Splitting the rows by channel doesn't help.** Each row reads one
+      channel (velocity rows w, wall rows the indicator). Two
+      single-channel terms give the same residuals but cost 1.15× per
+      Gauss–Newton product: the atomics cost per line, not per channel
+      (the sparse floor above).
+    - **Open:** both rules were fitted on uniform data at ≥ 0.5 per cell.
+      A change has to hold against §1.4's 136-configuration sweep and
+      §1.11's calibration. `GS_VK_TUNED_RESIDENCY` is no workaround: it
+      sets both directions, and the gather goes from 14.7 to 26.5 ms.
   - The WG and channel-tier defaults were measured at 1–4 dims only.
 - **Multi-pass perf-query support**: would require save/restore of
   primal across passes (adj is non-idempotent under multi-submit).
