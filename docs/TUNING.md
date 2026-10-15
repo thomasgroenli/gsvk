@@ -1690,10 +1690,12 @@ cache is the deterministic check now (§9.8).
   combo-split thresholds, and CLUSTER_ADD thresholds want a re-sweep on
   Ada, Hopper, AMD and Intel. An autotuner that sweeps them on the user's
   device is planned separately.
-- **NVIDIA subgroupMin / subgroupMax miscompile (gsvk)**: §1.11 describes
-  the cause and the workaround. Re-check newer drivers with the SASS scan
-  there. No build uses an integer subgroup reduction any more (the plain
-  module, the last one, was removed: CORE §7.7).
+- **NVIDIA subgroupMin / subgroupMax miscompile (gsvk): closed
+  (2026-10-15).** §1.11 describes the cause. No build uses an integer
+  subgroup reduction any more (the plain module, the last one, was
+  removed: CORE §7.7), and tests/test_abi.py checks every module, so no
+  targeted fuzz or driver re-check is planned. A general grid sweep, for
+  other kinds of faults, comes at a later stage.
 - **Density (gsvk)**: the adjoint's regime turns on samples per cell
   (§1.1, §1.4, §1.11). Open:
   - **The sparse floor.** After the runs class the adjoint is still about
