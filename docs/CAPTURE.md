@@ -33,7 +33,7 @@ for _ in range(steps):                     # Gauss-Newton steps
   in a call's `k` tensor, payloads, coefficients. Commands read every
   tensor when they run. Python values (`at=` slots, `accumulate`) are fixed
   when recorded.
-- **What can be captured:** `Map`, `Gather`, `Scatter`, `apply`; `encode`,
+- **What can be captured:** `Map`, `Gather`, `Scatter`; `encode`,
   `histogram`, `permute` and `SortPlan`; `Tensor.zero` and `copy_`.
 - **A library's calls inside a block** keep their own state through the
   replay hooks (§2): `dev.current_capture` is the block's capture.
@@ -59,7 +59,7 @@ still run. Such a capture cannot be replayed.
 It redoes their host-side work and runs the recorded commands:
 
 - **Basis concats.** A basis whose pieces changed since is copied into its
-  concat buffer before the replay, as the next apply or gather call would
+  concat buffer before the replay, as the next gather or scatter call would
   copy it.
 - **Effects.** Every write is counted again (versions), so caches keyed on
   versions stay right.

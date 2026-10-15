@@ -1,9 +1,9 @@
-"""Basis-side types: the Python forms of gs_axis, gs_basis_1d, gs_axes, gs_tpb.
+"""Basis-side types: an encode axis and a 1D basis.
 
 ``axes`` (encode side) and ``tpb`` (gather / scatter side) are plain sequences of
 :class:`Axis` / :class:`Basis1D`; the three integers an axis's interval
-count, a basis's ``coef_period`` and the primal extent are independent
-(ABI v9) and the kernel wraps each modulo its own period.
+count, a basis's ``coef_period`` and the primal extent are independent,
+and the kernels wrap each modulo its own period.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ class Axis:
 
 @dataclass
 class Basis1D:
-    """Polynomial pieces plus v5 addressing.
+    """Polynomial pieces plus their addressing.
 
     coefficients : float32 ``(coef_period, order, degp1)``; ``[I, idx, k]`` is
                    the k-th (low-to-high) coefficient of slot ``idx`` on

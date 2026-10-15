@@ -65,7 +65,7 @@ def main():
     if pk.stats is None:
         sys.exit(f'{dev.name}: VK_KHR_pipeline_executable_properties not available')
     rng = np.random.default_rng(0)
-    print(f'{dev}  driver={dev.driver_info}  scatter build={pk.adj_spv_name}  '
+    print(f'{dev}  driver={dev.driver_info}  scatter build={pk.scatter_spv_name}  '
           f'env={ {e: os.environ[e] for e in os.environ if e.startswith("GS_VK_TUNED_")} }')
     print(f'  {"config":24s} {"variant":44s} ' + '  '.join(f'{c:>18s}' for c in COLUMNS))
     x = None

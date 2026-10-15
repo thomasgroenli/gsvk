@@ -31,7 +31,7 @@ class ProgKernel:
             raise UnsupportedError(f'gsvk.Gather / Scatter need VK_KHR_push_descriptor on '
                                    f'{dev.name}')
         self.k, self.dev = k, dev
-        self.adj_spv_name = k.scatter_spv_name     # the build the device takes (Kernel)
+        self.scatter_spv_name = k.scatter_spv_name     # the build the device takes (Kernel)
         self.group_reduce = k.group_reduce
         self.cluster_add_ok = k.cluster_add_ok
         self.stats = stats = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
@@ -41,9 +41,9 @@ class ProgKernel:
         # slot only owns the layouts every program's slot shares.
         spv = lambda name: (_load_spv(name) if dev.nan_preserve32
                             else strip_nan_preserve(_load_spv(name)))
-        self.base = {'fwd': spv('gather'), 'adj': spv(self.adj_spv_name)}
+        self.base = {'gather': spv('gather'), 'scatter': spv(self.scatter_spv_name)}
         self.layout = PipelineSlot(dev, 'gather', _PROG_BINDINGS, True, k.pipeline_cache,
-                                   stats, spv=self.base['fwd'], spec_ids=PROG_SPEC_IDS)
+                                   stats, spv=self.base['gather'], spec_ids=PROG_SPEC_IDS)
         self.programs: dict[bytes, PipelineSlot] = {}
         # Recordings (a key-indexed LRU). Each slot's meta UBO holds the walk
         # meta (binding 5) and, from pmeta_off bytes on, the program meta
@@ -66,15 +66,15 @@ class ProgKernel:
         self.calls: dict = {}
 
     def program(self, kind: str, **tapes) -> PipelineSlot:
-        """The pipeline slot of a program: module ``kind`` ('fwd', the gather,
-        or 'adj', the scatter) with its stubs replaced by the tapes
+        """The pipeline slot of a program: module ``kind`` ('gather' or
+        'scatter') with its stubs replaced by the tapes
         (gsvk/_spirv.py splice), one slot per distinct module, sharing the
         layout slot's layouts."""
         spv = _spirv.splice(self.base[kind], **tapes)
         key = hashlib.sha1(spv).digest()
         slot = self.programs.get(key)
         if slot is None:
-            name = 'gather' if kind == 'fwd' else self.adj_spv_name
+            name = 'gather' if kind == 'gather' else self.scatter_spv_name
             slot = self.programs[key] = PipelineSlot(
                 self.dev, name, _PROG_BINDINGS, True, self.k.pipeline_cache, self.stats,
                 spv=spv, spec_ids=PROG_SPEC_IDS, layout_of=self.layout)

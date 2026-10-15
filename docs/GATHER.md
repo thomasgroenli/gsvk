@@ -1,9 +1,10 @@
 # Gather and Scatter — programmable gather and scatter through tpbs
 
 **Status: built (docs/CORE.md phases 1 and 2, 2026-10-13).** Channels as
-K components by B groups, ndim ≤ 32; the groups run through apply's
-channel loop (chunks, register and shared-memory tiers, grid y), with its
-dim handling (order-1 dims folded, dim-0 cache, combo split, chunk queue).
+K components by B groups, ndim ≤ 32; the groups run through a tuned
+channel loop (chunks, register and shared-memory tiers, grid y), with the
+walk's dim handling (order-1 dims folded, dim-0 cache, combo split, chunk
+queue).
 
 gsvk's programmable kernels. A program is a Python function in the program
 language (§2), compiled into the kernel as straight-line code. A gather
@@ -75,7 +76,7 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
   float64 oracles, on numpy arrays.
 
 **The identity programs** are interpolation and its transpose, what
-`gsvk.apply` did until it was pruned (CORE.md §7.4): one tpb, K = 1, so every
+`gsvk.apply` did until it was pruned (CORE.md §7.5): one tpb, K = 1, so every
 channel is a group.
 
 ```python
@@ -197,13 +198,13 @@ tests/test_gather.py `LeastSquares`):
   the default tap through one tpb, each channel's sum of its G entries
   times the tap's weight; otherwise the tap program's values per tap and
   group.
-- **Groups are apply's channels.** The walk covers a chunk of groups at a
-  time, chunks over grid y, a register tier and a shared-memory tier, as
-  apply's channel loop (TUNING §1.9); the gather's tiers count groups (a
-  group's jet is its accumulators), the scatter's channels. The order-1
-  dims fold into a per-tpb factor as a sample loads, and the forward's
-  dim-0 cache, combo split and staged store, the adjoint's grouped
-  scatters, cluster add and the chunk queue are apply's.
+- **The channel loop.** The walk covers a chunk of groups at a time,
+  chunks over grid y, a register tier and a shared-memory tier (TUNING
+  §1.9); the gather's tiers count groups (a group's jet is its
+  accumulators), the scatter's channels. The order-1 dims fold into a
+  per-tpb factor as a sample loads; the gather has a dim-0 cache, a combo
+  split and a staged store, the scatter grouped scatters, cluster add and
+  the chunk queue (TUNING §1.11, §9.7).
 - **Taps that share a coefficient.** A dim whose extent is below the order,
   or whose table has a row with entries equal mod the extent, maps two taps
   of a sample to one coefficient. A tap program that is not linear in w
@@ -219,8 +220,7 @@ tests/test_gather.py `LeastSquares`):
   constants.
 - **Recordings.** A call's derived state (shader dims, variants, the
   coefficient and table concat, the metas, the specialisation, the grid)
-  is cached per call identity; its recording lives in a ring of 16, as
-  apply's.
+  is cached per call identity; its recording lives in a ring of 16.
 
 ## 5. Limits of this version
 
@@ -267,6 +267,6 @@ were the fit kernels).
 | `gsvk/shaders/prog_common.glsl` | spec constants, tables, the per-tpb stack |
 | `gsvk/shaders/prog_samples.glsl` | a chunk's samples: positions, offsets, the order-1 tails |
 | `gsvk/shaders/gather.comp.glsl`, `gather_chunk.glsl` | the gather; one chunk of groups |
-| `gsvk/shaders/scatter.comp.glsl`, `scatter_chunk.glsl` | the scatter, six builds as apply's adjoint; one chunk |
+| `gsvk/shaders/scatter.comp.glsl`, `scatter_chunk.glsl` | the scatter, six builds; one chunk |
 | `tests/test_gather.py` | the oracles, a least-squares composition, semantics, validation, knob grid, ABI |
 | `tests/test_ad.py`, `tests/test_program.py` | differentiation; the program language |

@@ -117,7 +117,7 @@ The two ends have closed forms, which serve as checks on the measurement:
 | `p` | `(1 − e^{−λ}) / λ`, so ≈ 1/λ for λ ≫ 1 | `1 − 1/cells` ≈ 1 |
 | `R(32)` | 20.6 at λ = 1, 14.4 at 2, 8.6 at 4 (matches a host replay) | ≈ 32 |
 | `C` for a window of `L` | `L / λ` consecutive cells: whole rows plus a partial one | `≈ L` scattered cells |
-| `WS(L) / B` | the rows' box grown by `order − 1` per dim (`knobs.window_cells` on the branch) | `cells · (1 − (1 − |S| / cells)^D)`, the Poisson coverage |
+| `WS(L) / B` | the rows' box grown by `order − 1` per dim | `cells · (1 − (1 − |S| / cells)^D)`, the Poisson coverage |
 
 ## 4. The defaults as functions of the statistics
 
@@ -259,9 +259,9 @@ per `(uid, version)`.
 - `SortPlan.update` already passes over the samples three times (encode,
   histogram, permute). The statistics can be computed there, after the
   permute.
-- A plain `apply` on an `x` it hasn't seen pays the pass once.
+- A plain scatter on an `x` it hasn't seen pays the pass once.
 
-**Open:** the readback is a sync point before the first apply of each new
+**Open:** the readback is a sync point before the first scatter of each new
 version. For fits that re-sort every iteration, using the previous version's
 statistics avoids the wait; positions move little between iterations.
 
@@ -296,7 +296,8 @@ statistics avoids the wait; positions move little between iterations.
    and the A6000.
 3. **Exactness:**
    - the queue in both directions, with channel chunks over grid rows, NaN
-     rows, and CLUSTER_ADD on and off (`tests/test_apply.py`);
+     rows, and CLUSTER_ADD on and off (then `tests/test_apply.py`, now
+     `tests/test_identity.py`);
    - the full suite on a 3090, the A6000 and llvmpipe, and with the dim-0
      cache forced on (TUNING §1.11's fault).
 

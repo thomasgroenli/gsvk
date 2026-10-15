@@ -1,9 +1,9 @@
 """Host constants vs the shipped shaders' interface (no GPU needed).
 
 The host fills the meta UBOs by offset, binds by binding number and
-passes spec constants by position; the shaders are synced verbatim
-from the C tree. This reflects the committed SPIR-V (what actually
-runs) and fails with a precise message if a re-sync moved anything.
+passes spec constants by position. This reflects the committed SPIR-V
+(what actually runs) and fails with a precise message if a shader edit
+moved anything.
 """
 
 from __future__ import annotations
@@ -106,10 +106,10 @@ def _kinds(types) -> dict:
     return {i: 'UBO' if t == A._UBO else 'SSBO' for i, t in enumerate(types)}
 
 
-FWD_SPVS = ('gather',)
-ADJ_SPVS = ('scatter', 'scatter_af', 'scatter_nosg', 'scatter_af_nosg',
-            'scatter_grp', 'scatter_af_grp')
-WALK_SPVS = FWD_SPVS + ADJ_SPVS
+GATHER_SPVS = ('gather',)
+SCATTER_SPVS = ('scatter', 'scatter_af', 'scatter_nosg', 'scatter_af_nosg',
+                'scatter_grp', 'scatter_af_grp')
+WALK_SPVS = GATHER_SPVS + SCATTER_SPVS
 ENCODE_SPVS = ('encode', 'count', 'scan',
                'scan_reduce', 'scan_add', 'indices',
                'permute', 'unpermute')
@@ -123,7 +123,7 @@ SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K
              'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
              'dim0_cache': 'DIM0_CACHE', 'nact': 'SPEC_NACT', 'sg_full': 'SG_FULL', 'runs': 'RUNS',
              'queue': 'QUEUE',
-             **{f: f'SPEC_{f.upper()}' for f in A.DEGP1_FIELDS + A.X_COL_FIELDS}}
+             **{f: f'SPEC_{f.upper()}' for f in A.X_COL_FIELDS}}
 _OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
 
 
@@ -164,28 +164,14 @@ class ShaderAbi(unittest.TestCase):
                 self.assertEqual(r['records'], {'dim': (4 * A._AM['order'].step, record)})
                 self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.WALK_META_INTS)
 
-    def test_pack_degp1(self):
-        """Spec ids 9, 16, 22, 23 hold dim d's degp1 at bits 4*(d%8) of word
-        d//8, as signed int32; the decode below is the shader's spec_degp1()."""
-        degs = [4, 3, 16, 2, 1, 5, 6, 15, 7, 2] + [3] * 21 + [9]
-        words = A.pack_degp1(degs)
-        self.assertEqual(tuple(words), A.DEGP1_FIELDS)
-        w = list(words.values())
-        self.assertEqual((w[0], w[3]), (0xF6512034 - (1 << 32), 0x93333333 - (1 << 32)))
-        for d, g in enumerate(degs):
-            self.assertEqual((w[d // 8] >> (4 * (d & 7))) & 15, g if g <= 15 else 0)
-        self.assertEqual(A.pack_degp1([4]), dict(zip(A.DEGP1_FIELDS, (4, 0, 0, 0))))
-
     def test_pack_identity_mask(self):
         """Spec id 10: bit d for dim d, as signed int32 (dim 31 the sign bit)."""
         self.assertEqual(A.pack_identity_mask([False, True, True]), 6)
         self.assertEqual(A.pack_identity_mask([True] * 32), -1)
 
     def test_spec_words_hold_max_ndim(self):
-        """The per-dim spec words have room for MAX_NDIM dims: 8 degp1
-        nibbles a word, 6 five-bit columns (0 .. 31) a word, and one int32
-        identity mask."""
-        self.assertGreaterEqual(8 * len(A.DEGP1_FIELDS), MAX_NDIM)
+        """The per-dim spec words have room for MAX_NDIM dims: 6 five-bit
+        columns (0 .. 31) a word, and one int32 identity mask."""
         self.assertGreaterEqual(6 * len(A.X_COL_FIELDS), MAX_NDIM)
         self.assertLessEqual(MAX_NDIM, 32)
 
@@ -229,8 +215,12 @@ class ShaderAbi(unittest.TestCase):
 
     def test_spec_constants(self):
         """The encode family declares the ids the host fills; retired ids stay
-        unused (the gather and scatter: tests/test_gather.py Abi)."""
-        self.assertEqual(set(A.PROG_SPEC_IDS) & {11, 12}, set())   # apply's direction, overwrite
+        unused, by the host and by every walk module (the gather and scatter's
+        own: tests/test_gather.py Abi)."""
+        self.assertEqual(set(A.PROG_SPEC_IDS) & A.RETIRED_SPEC_IDS, set())
+        for spv in WALK_SPVS:
+            with self.subTest(spv=spv):
+                self.assertEqual(set(reflect(spv)['spec']) & A.RETIRED_SPEC_IDS, set())
         for spv in ENCODE_SPVS:
             with self.subTest(spv=spv):
                 self.assertEqual(sorted(reflect(spv)['spec']), list(range(ENCODE_SPEC.get(spv, 0))))
@@ -259,13 +249,13 @@ class ShaderAbi(unittest.TestCase):
         promises (C11): _grp basic|vote|arith|ballot|shuffle, plain
         basic|vote|arith, _nosg none. The gather declares none, and no
         float atomics, so one build loads on every device."""
-        for spv in ADJ_SPVS:
+        for spv in SCATTER_SPVS:
             with self.subTest(spv=spv):
                 need = P.required_subgroup_ops(P._load_spv(spv))
                 self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[-1], 0x7))
                 self.assertEqual(_CAP_ATOMIC_FLOAT32_ADD in capabilities(P._load_spv(spv)),
                                  '_af' in spv)
-        for spv in FWD_SPVS:
+        for spv in GATHER_SPVS:
             with self.subTest(spv=spv):
                 self.assertEqual(P.required_subgroup_ops(P._load_spv(spv)), 0)
                 self.assertNotIn(_CAP_ATOMIC_FLOAT32_ADD, capabilities(P._load_spv(spv)))

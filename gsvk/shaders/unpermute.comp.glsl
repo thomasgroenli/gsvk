@@ -1,11 +1,9 @@
-/* gs_kernel_vulkan_tuned — generic unpermute compute shader.
+/* gsvk generic unpermute compute shader.
  *
  *   out[indices[i] * stride + c] = in[i * stride + c]
  *
- * Inverse of `permute`: scatter-by-indices. Used by
- * `post(fwd)` to write apply's output (in scratch, sample-order
- * matching pre's permutation) back into caller's dual in original
- * sample order.
+ * Inverse of `permute`: scatter-by-indices, e.g. a gather's output rows
+ * computed in sorted order back into the caller's sample order.
  *
  * Sorting-agnostic and stride-agnostic, same as permute.
  *

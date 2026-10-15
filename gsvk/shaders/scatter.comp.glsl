@@ -13,7 +13,7 @@
  * atomics; scatter_head.glsl, scatter_ops.glsl, scatter_classify.glsl).
  * MAX_CACHED_CH / MAX_REGISTER_CH count channels (groups x PROG_K). With one
  * tpb, one component and the identity program it is the transpose of
- * interpolation (what gsvk.apply's adjoint was).
+ * interpolation.
  *
  * Builds: -DUSE_ATOMIC_FLOAT (_af), -DNO_SUBGROUP (_nosg), -DSG_GROUP (_grp). */
 #version 460
@@ -34,7 +34,6 @@
 
 layout(constant_id = 200) const int PROG_K   = 1;   /* components a group */
 layout(constant_id = 202) const int PROG_JET = 1;   /* with PROG_TAP_LINEAR: G's (op, component) keys */
-#define QUEUE_BINDING 12   /* binding 6 is in0 */
 #include "walk_common.glsl"
 #include "prog_common.glsl"
 #include "scatter_head.glsl"

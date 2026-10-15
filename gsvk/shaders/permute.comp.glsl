@@ -1,16 +1,16 @@
-/* gs_kernel_vulkan_tuned — generic permute compute shader.
+/* gsvk generic permute compute shader.
  *
  *   out[i * stride + c] = in[indices[i] * stride + c]
  *
  * Gather-by-indices. Stride-agnostic: same shader serves x_encoded
- * (stride = 2 * ndim: two words per coordinate) and dual (stride =
- * n_channels) bindings — host sets meta.stride per call. Rows move as
+ * (stride = 2 * ndim: two words per coordinate) and rows of a per-sample
+ * tensor (stride = its columns) — host sets meta.stride per call. Rows move as
  * uint words, so no value passes through a float load (an ENCODED
  * interval is an integer). `indices` is always sample_indices (sort
  * permutation produced by the histogram pipeline).
  *
  * Thread layout: one thread per output ELEMENT (flat over n_samples ×
- * stride). For x_encoded/dual the stride is only 4, so the former
+ * stride). For small rows the stride is only 4, so the former
  * one-WG-per-sample layout left 252/256 lanes idle and ran at a fraction
  * of memory bandwidth. Thread g handles element (i = g / stride, c = g %
  * stride): out[i*stride + c] = in[indices[i]*stride + c]. Adjacent threads
@@ -35,7 +35,7 @@ layout(set = 0, binding = 4, std430) uniform Meta {
     int   n_samples;
     int   B;
     int   n_channels;    /* unused here */
-    int   stride;        /* row width in words (= 2 * ndim or = n_channels) */
+    int   stride;        /* row width in words (2 * ndim for x, the columns otherwise) */
     int   n_knots  [MAX_NDIM];
     int   kv_offset[MAX_NDIM];
 } meta;

@@ -1,4 +1,4 @@
-/* gs_kernel_vulkan_tuned — histogram count compute shader
+/* gsvk histogram count compute shader
  * (pass 1 of the histogram pipeline: count → scan → indices).
  *
  * Reads pre-encoded x, computes each sample's COMPOSITE interval id
@@ -7,12 +7,11 @@
  * a counts buffer; the subsequent scan pass converts it in-place to
  * proper prefix-sum offsets).
  *
- * The composite key is the v10 fix for the prior dim-0-only key, which
- * gave only 1D locality and rarely made `primal_base` warp-uniform in
- * nD (so the apply adjoint's CLUSTER_ADD fast path almost never fired).
- * For NDIM=1 the composite id reduces exactly to the dim-0 interval, so
- * 1D behavior is unchanged. The host sizes B = Π_d (n_knots[d]-1) and
- * the caller's bucket_offsets to B+1. See composite_bucket() below.
+ * The key is composite (row-major over every dim, the primal's own
+ * layout), so sorted samples of one cell are adjacent in nD and the
+ * scatter's grouped paths fire; a dim-0-only key gives 1D locality only.
+ * The host sizes B = Π_d (n_knots[d]-1) and the caller's bucket_offsets
+ * to B+1. See composite_bucket() below.
  *
  * Caller pre-zeroes `bucket_offsets` before this dispatch.
  *
@@ -75,10 +74,10 @@ int positive_modulo(int a, int b) {
 /* Flattened multi-dim interval id, row-major over the NDIM axes:
  *   b = (((i_0)·n_1 + i_1)·n_2 + i_2)… ,  i_d ∈ [0, n_intervals[d])
  * where n_intervals[d] = meta.n_knots[d] - 1 and i_d is the pre-encoded
- * interval, wrapped into range (periodic, matching apply's
- * positive_modulo). NaN fractions (the apply skip sentinel) deterministically
- * map to bucket 0 — such samples are dropped by apply regardless of where the
- * permutation places them, so their bucket only affects ordering, not results.
+ * interval, wrapped into range (periodic, matching the walk's
+ * positive_modulo). NaN fractions (masked samples) deterministically map to
+ * bucket 0 — the gather and scatter skip them wherever the permutation
+ * places them, so their bucket only affects ordering, not results.
  *
  * MUST stay identical to composite_bucket() in indices: count and
  * indices have to agree on the key or the permutation is corrupt. */

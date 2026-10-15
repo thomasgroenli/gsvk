@@ -48,7 +48,7 @@ step([r, z], [r, ap, d], k=S, at={'rz': 0, 'pap': 3, 'mu': 5, 'rzn': 1})
   - `outs` and `ins` are lists of tensors.
   - `k` is a float32 tensor of any shape. `at` maps every scalar name to an
     element of `k` (flat index).
-  - The call returns once the work is queued, like `apply`. Reading a
+  - The call returns once the work is queued, like `Gather`. Reading a
     tensor (`numpy()`) waits.
 
 The program language is the gather's (GATHER.md §2): `+ - * /`, `**`, unary minus,

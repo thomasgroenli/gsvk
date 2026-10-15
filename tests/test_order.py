@@ -138,15 +138,18 @@ class OrderStats(unittest.TestCase):
             self.assertTrue((st_.working_set >= 64).all())
 
     def test_without_push_descriptors(self):
-        """Without VK_KHR_push_descriptor the passes bind descriptor sets:
-        the same counts as the reference."""
+        """Without VK_KHR_push_descriptor order_stats is unsupported, as every
+        kernel (gsvk.reference.order_stats is the host fallback)."""
         extents, orders = (8, 6, 5), (4, 4, 1)
         iv = row_major_sort(self.rng.integers(0, 8, (700, 3)) % np.array(extents), extents)
         _, st, tb = self.basis(extents, orders, [1, -1, 1], [1, 3, 1])
         with knob_env(self.dev, {'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR': '1'}):
             self.assertIsNone(gsvk.kernel.kernel_for(self.dev).push_descriptor)
-            self.compare(encoded(iv.astype(np.int32), self.rng, 29), extents, extents, orders,
-                         st, tb, (1, 7, 64, 250, 1000), 3)
+            tpb = upload_tpb(self.dev, [np.ones((e, o, 1), np.float32)
+                                        for e, o in zip(extents, orders)], st, tb)
+            X = self.dev.tensor(encoded(iv.astype(np.int32), self.rng, 29))
+            with self.assertRaises(gsvk.UnsupportedError):
+                gsvk.order_stats(tpb, X, extents, (1, 7, 64))
 
     def test_with_concurrent_transfers(self):
         """order_stats runs under the device lock and makes no Tensor

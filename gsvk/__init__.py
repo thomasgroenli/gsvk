@@ -1,4 +1,4 @@
-"""gsvk — the genspline tuned Vulkan kernel, dispatched from Python via volkano.
+"""gsvk: programmable gather and scatter through tpbs on Vulkan, from Python.
 
     import numpy as np, gsvk
 

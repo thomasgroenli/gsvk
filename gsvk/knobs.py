@@ -1,8 +1,8 @@
 """Runtime tuning knobs (``GS_VK_TUNED_*`` environment variables).
 
-Each knob is read once on first use and cached for the process, the
-same as the C kernel's function-local statics. Defaults, ranges and
-the measurements behind them: docs/TUNING.md (§ numbers below).
+Each knob is read once on first use and cached for the process.
+Defaults, ranges and the measurements behind them: docs/TUNING.md (§
+numbers below).
 """
 
 from __future__ import annotations
@@ -44,8 +44,8 @@ def debug_enabled() -> bool:
 @cache
 def async_dispatch() -> bool:
     """Kernel calls submit and return, waiting only at slot reuse, host reads
-    and wait_idle (on by default); GS_VK_TUNED_ASYNC=0 waits after every call
-    like the C kernel. Reads stay correct either way: every submission waits
+    and wait_idle (on by default); GS_VK_TUNED_ASYNC=0 waits after every
+    call. Reads stay correct either way: every submission waits
     on the previous one's timeline value. §5."""
     v = _int_env('GS_VK_TUNED_ASYNC')
     return v is None or v > 0
@@ -164,14 +164,13 @@ def _smem_cap() -> int:
 _SMEM_TIERS = (1024, 2048, 4096, 8192)
 
 
-def smem_floats_for_call(total_kv_floats: int, total_coefs_floats: int,
-                         device_max_smem_floats: int) -> int:
+def smem_floats_for_call(total_coefs_floats: int, device_max_smem_floats: int) -> int:
     """SMEM_FLOATS spec const. 1 is the shader's "cache disabled" value
     (0 would be a zero-length OpTypeArray). §1.3."""
     user_cap = _smem_cap()
     if user_cap == 0:
         return 1
-    needed = total_kv_floats + total_coefs_floats
+    needed = total_coefs_floats
     cap = min(user_cap, device_max_smem_floats // 2)
     if needed > cap:
         return 1
@@ -188,10 +187,10 @@ def _wg_size_env() -> int | None:
 
 
 def wg_size_value(ndim: int, adjoint: bool = False, register_only: bool = True) -> int:
-    """Apply workgroup size (spec const 3). §1.2.
+    """Gather / scatter workgroup size (spec const 3). §1.2.
 
-    With one pipeline per direction (spec const 11), register-only channel
-    tiers run fastest at 96 for the adjoint (RTX 3090: 1D -20%, 3D/4D
+    With one pipeline per direction, register-only channel tiers run
+    fastest at 96 for the adjoint (RTX 3090: 1D -20%, 3D/4D
     -11..-12% vs 64) and for 1D forward (-4%); 2D-4D forward stays at 64.
     Tiers with a shared-memory accumulator keep 64 (its size grows with
     the workgroup).
@@ -280,7 +279,7 @@ RESIDENT_WG_TARGET = 1024
 
 
 def chunk_split(n_channels: int, max_cached_ch: int, group_x: int, cpu: bool = False) -> int:
-    """Apply grid y: channel chunks spread across workgroups (1 = the serial
+    """Grid y: channel chunks spread across workgroups (1 = the serial
     chunk loop). Fills about RESIDENT_WG_TARGET workgroups (RTX 3090: 82 SMs
     x 16 resident blocks = 1312) when the samples alone dispatch fewer, so
     only small-n, many-channel calls split. Off on CPU devices.
@@ -607,14 +606,13 @@ def force_cas() -> bool:
 @cache
 def force_no_push_descriptor() -> bool:
     """GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR: behave as a device without
-    VK_KHR_push_descriptor (order statistics on allocated descriptor sets;
-    the gather, scatter and encode family unsupported), on hardware that
-    has the extension."""
+    VK_KHR_push_descriptor (every kernel unsupported), on
+    hardware that has the extension."""
     return 'GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR' in os.environ
 
 
 def pipeline_cache_dir() -> str | None:
     """GS_VK_TUNED_CACHE_DIR: persist VkPipelineCache blobs. Re-read on every
-    call, like the C kernel, so it can be cleared before release."""
+    call, so it can be cleared before release."""
     d = os.environ.get('GS_VK_TUNED_CACHE_DIR')
     return d or None

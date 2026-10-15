@@ -1,4 +1,4 @@
-/* gs_kernel_vulkan_tuned — encode compute shader.
+/* gsvk encode compute shader.
  *
  * Per-sample x_world → x_encoded transform, KnotVector.encode's mapping
  * (periodic wrap, binary search on kv): the interval index in
@@ -76,7 +76,7 @@ uvec2 locate_one(int kv_off, int n_knots, float w) {
 
 /* World coordinate -> (interval, fraction), as KnotVector.encode maps it.
  * NaN, and an infinite coordinate on a periodic axis, have no position:
- * NaN fraction, which apply skips. With ghost knots, +-inf is asymptotic:
+ * NaN fraction, which the gather and scatter skip. With ghost knots, +-inf is asymptotic:
  * it addresses what x approaching it addresses. */
 uvec2 encode_one(int kv_off, int n_knots, float xv) {
     float kv_lo  = kv[kv_off];

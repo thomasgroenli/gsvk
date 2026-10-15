@@ -2,6 +2,11 @@
 
 **Status: every decision ruled (2026-10-13, §9; decision 5 settled 2026-10-14, decision 7 2026-10-15). Phase 1 built (§7.1) and through its gate (§7.2); phase 2 built (§7.3) and measured (§7.4): `apply` is pruned on branch `prune-apply`. Phase 3 investigated and not built (§7.6). Not merged.**
 
+**Reading this document:** §1–§6 are the plan as written on 2026-10-12,
+before phase 1, and describe that code (`apply`, `Fit`, the fit kernels)
+in the present tense. §7 records what was built and measured; §9 the
+rulings.
+
 The owner's rule (2026-10-12): gsvk's kernels are **programmable gather and
 scatter through tpbs**. Everything else belongs at a higher level. The aim
 is a kernel surface that is small, testable primitive by primitive, and easy

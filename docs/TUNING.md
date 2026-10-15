@@ -1,18 +1,20 @@
-# `vulkan_tuned` — tuning notes, driver quirks, and vendor matrix
+# gsvk — tuning notes, driver quirks, and vendor matrix
 
-This is the lab notebook for the tuned Vulkan compute kernel, carried over
-from genspline's `gs/src/kernel_vulkan_tuned.md`. Every measurement below
-was taken with the **C host** (`kernel_vulkan_tuned.c`); the shaders in
-`gsvk/shaders/` are the same GLSL, so shader-side conclusions transfer
-directly. Host-side numbers (per-call overhead, §1.5 spin budget) do not —
-the Python host adds ~20–25 µs per cache-hit call on top.
+**Reference sections:** §4 (extensions a device needs), §5 (every
+`GS_VK_TUNED_*` knob, its default and range) and §6 (devices tested). The
+rest is the lab notebook behind the defaults: each rule in `gsvk/knobs.py`
+points at its section here.
 
-**apply is gone** (docs/CORE.md §7.4, 2026-10-14). Its forward and adjoint
+The notebook began as genspline's `gs/src/kernel_vulkan_tuned.md`. Its
+early measurements were taken with that **C host**
+(`kernel_vulkan_tuned.c`) on the same GLSL, so shader-side conclusions
+transfer; host-side numbers (per-call overhead, §1.5 spin budget) do not.
+
+**apply is gone** (docs/CORE.md §7.5, 2026-10-14). Its forward and adjoint
 are now the identity programs: gsvk.Gather and gsvk.Scatter with one tpb
-and K = 1 (gsvk/_identity.py), on gather and scatter, which
-took apply's walk, tiers and knobs in phase 2 (§9.7). The measurements
-below that name apply were taken on it; the knob functions they tuned are
-the ones the gather and scatter call.
+and K = 1, which took apply's walk, tiers and knobs in phase 2 (§9.7). The
+measurements below that name apply were taken on it; the knob functions
+they tuned are the ones the gather and scatter call.
 
 Name mapping for the C identifiers used below: `do_apply` → the gather /
 scatter call (`gsvk/gather.py` `_call`, `_prepare`, `_run`),
@@ -378,9 +380,9 @@ SPIR-V → SASS), which dwarfs the few KB of host memory the array would
 ever grow to even in pathological sweeps.
 
 **gsvk:** a dict per PipelineSlot keyed by the full spec-constant tuple,
-with the same no-eviction policy. Apply has one slot per direction (§2.4):
-16 fields for the forward, 13 for the adjoint (`gsvk._abi.FWD_SPEC` /
-`ADJ_SPEC`, which also give each field's constant id).
+with the same no-eviction policy. Every gather and scatter program has its
+own slot (its spliced module); the key is `gsvk._abi.PROG_SPEC`'s fields,
+which also give each field's constant id.
 
 ### 1.7 `MAX_NDIM = 32`
 
@@ -765,7 +767,7 @@ determined by n_channels, not on order or ndim.
 win without crossing the noisy region.
 
 **Disabled when subgroup features are missing.** SPIR-V capabilities
-are module-wide, so gsvk picks the apply module by the subgroup
+are module-wide, so gsvk picks the scatter module by the subgroup
 operations it declares (`required_subgroup_ops`) against the device's
 `VkPhysicalDeviceSubgroupProperties` on the compute stage: `_grp`
 (basic + vote + arithmetic + ballot + shuffle), then the plain module
@@ -783,7 +785,7 @@ have them all.
   probe even on capable hardware. Lets us exercise the fallback path
   on any device for testing.
 
-**Grouped scatter (gsvk, the `_grp` apply modules).** Whether a
+**Grouped scatter (gsvk, the `_grp` scatter modules).** Whether a
 subgroup's samples share addresses is a property of the whole sample
 group, so with CLUSTER_ADD = 1 the grouped modules classify each group
 once per grid-stride step, instead of probing min/max/any around every
@@ -1364,12 +1366,12 @@ Unsorted, a problem's cost therefore depended on the order of the caller's axes.
 | [1,4,4,4] | 193 | 52 |
 
 **What the host does.**
-- `Kernel.prepare` runs the dims in descending order of basis order. The sort is stable, so equal orders keep the caller's order, and uniform orders are unchanged.
-- The per-dim meta arrays and the per-dim spec constants (degp1 nibbles, identity mask, combo split, dim-0 cache size) are filled in that order.
+- The gather and scatter's `_prepare` (`gsvk/gather.py`) runs the dims in descending order of basis order. The sort is stable, so equal orders keep the caller's order, and uniform orders are unchanged.
+- The per-dim meta arrays and the per-dim spec constants (the variant tables, identity mask, combo split, dim-0 cache size) are filled in that order.
 - The shader reads x through a column map in spec constants 18, 19, 24–27 (`SPEC_X_COL_0` .. `_5`, 5 bits per dim, 6 dims a word), so the index folds at compile time.
 - **Why not a meta array.** A first version read the map from the meta UBO. That put a dependent UBO load in front of every x load, and cost small dispatches (4096 samples, 4 ch) 6–14% in the forward. At 1e6 samples it was within 0.6%.
 - **Variants.** Uniform orders always get the identity map, so they add no pipeline variants.
-- A problem whose axes are permuted gets the same pipeline up to the column map, and a bit-identical forward. `test_apply.py::test_dim_order_independent` checks that across all six orders of a 4 / 2 / 1 problem.
+- A problem whose axes are permuted gets the same pipeline up to the column map, and a bit-identical forward. `test_identity.py::test_dim_order_independent` checks that across all six orders of a 4 / 2 / 1 problem.
 
 RTX 3090, 1e6 sorted samples, 4 channels, GPU min, sorted / unsorted, interleaved:
 
@@ -1606,25 +1608,18 @@ down.
 The extension is not exposed by NVIDIA Linux drivers below ~565, and
 driver 595.91 (RTX 3090 / A6000, Linux) does not expose it either. Driver
 550 exposes 218 extensions on RTX 3090, **none** containing "performance"
-or "profile" in the name. The kernel's `probe_performance_query` returns
-0 in that case and the perf-query path is a no-op (zero overhead). On
-driver 565+, NVIDIA exposes the extension and the kernel will activate
-automatically.
-
-The full perf-query implementation is vendor-agnostic — it enumerates and
-prints whatever counters the device returns, no ncu-style metric
-translation. AMD (Mesa RADV) and Intel (ANV) have exposed this extension
-since ~2020; the kernel should produce useful output on those without
-code changes.
+or "profile" in the name. gsvk's counter profile (`GS_VK_TUNED_PERF`)
+profiled apply only and went with it (CORE.md §7.5); SASS from the driver
+cache is the deterministic check now (§9.8).
 
 ## 4. Vendor / extension matrix
 
 | Extension / feature | When | Fallback | Status on target hw |
 |---|---|---|---|
 | `VK_KHR_timeline_semaphore` (1.2 core) | required | none — fails at device-create | always available on Vulkan 1.2+ |
-| `uniformBufferStandardLayout` (1.2 core) | required for apply meta UBO std430 layout | none — UBO is unconditional now | always available on Vulkan 1.2+ |
+| `uniformBufferStandardLayout` (1.2 core) | required for the walk's meta UBO std430 layout | none — UBO is unconditional now | always available on Vulkan 1.2+ |
 | `VK_EXT_shader_atomic_float` | preferred for adj | CAS retry loop on uint-aliased primal | NVIDIA / AMD desktop: yes |
-| `VK_KHR_push_descriptor` | required by the gather, scatter, map and encode family | order statistics only, on allocated descriptor sets; the rest raise `UnsupportedError` (apply had a descriptor-set path until CORE.md §7.4) | NVIDIA / AMD desktop: yes (~2017+); core in Vulkan 1.4 |
+| `VK_KHR_push_descriptor` | required by every kernel: the gather, scatter, map, encode family and order statistics | every kernel raises `UnsupportedError` (apply had a descriptor-set path until CORE.md §7.5, order statistics until the 2026-10-15 cleanup) | NVIDIA / AMD desktop: yes (~2017+); core in Vulkan 1.4 |
 | GLSL `GL_EXT_control_flow_attributes` | used for `[[unroll]]` / `[[loop]]` hints | hints are advisory; drivers may ignore | glslangValidator universal |
 | GLSL `GL_EXT_scalar_block_layout` (shader-side) | paired with `uniformBufferStandardLayout` to allow std430 on the apply meta UBO | none — required at shader compile | glslangValidator universal |
 | GLSL `GL_EXT_shader_atomic_float` (shader-side) | paired with the Vulkan ext above | CAS path compiled instead | matches the Vulkan-side fallback |
@@ -1657,9 +1652,9 @@ code changes.
 | `GS_VK_TUNED_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GS_VK_TUNED_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
 | `GS_VK_TUNED_CA_MAX_CHANGE` | 0.79 with the grouped module (1 / subgroup size past 32 lanes), 1/32 with the plain one | ≥ 0, a float | *New in gsvk.* Change rate (`gsvk.order_stats`) up to which the default turns CLUSTER_ADD on; 1 turns it on everywhere (`n_channels ≤ 256`). `GS_VK_TUNED_CA_MAX_NCH` takes precedence. See §1.11 |
-| `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped-adjoint apply module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
+| `GS_VK_TUNED_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped scatter module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
 | `GS_VK_TUNED_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
-| `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Take the allocated-descriptor-set apply path even when `VK_KHR_push_descriptor` is present. Like a device without the extension, this also makes encode / histogram / permute unavailable. |
+| `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Behave as a device without `VK_KHR_push_descriptor`: every kernel raises `UnsupportedError`. |
 
 ## 6. Test matrix
 
@@ -1671,10 +1666,10 @@ code changes.
 | Quadro T2000 Max-Q | Turing | (legacy) | Windows | historical reference for original WDDM workarounds |
 | RTX 4070 Laptop | Ada AD106 | NVIDIA 581.80 | Windows | confirmed working; K-sweep confirms K=1 best for ndim≥3 (same as Ampere), no Ada-specific tuning needed |
 | RTX 4090 / L40S | Ada | — | Linux | not measured; defaults likely fine but unverified |
-| AMD RX / Mesa RADV | RDNA2+ | — | Linux | not measured; perf-query path should activate |
-| Intel Arc / ANV | Xe-HPG | — | Linux | not measured; perf-query path should activate |
-| AMD Radeon 610M | RDNA2 integrated | AMD 24.10.02 | Windows | confirmed working via apply UBO path (max_pc=128 bytes wouldn't fit the legacy push-const meta) |
-| Apple Silicon / MoltenVK | — | — | macOS | untested; should work now that apply meta is on a UBO (encode meta is 80 bytes, fits the 128-byte spec floor MoltenVK typically exposes) — `uniformBufferStandardLayout` support is the open question |
+| AMD RX / Mesa RADV | RDNA2+ | — | Linux | not measured |
+| Intel Arc / ANV | Xe-HPG | — | Linux | not measured |
+| AMD Radeon 610M | RDNA2 integrated | AMD 24.10.02 | Windows | confirmed working (C kernel) with the meta on a UBO (max_pc=128 bytes wouldn't fit a push-constant meta) |
+| Apple Silicon / MoltenVK | — | — | macOS | untested; the metas are UBOs, so the 128-byte push-constant floor is no obstacle; `uniformBufferStandardLayout` support is the open question |
 
 ## 7. Open follow-ups
 
@@ -1778,10 +1773,6 @@ code changes.
       §1.11's calibration. `GS_VK_TUNED_RESIDENCY` is no workaround: it
       sets both directions, and the gather goes from 14.7 to 26.5 ms.
   - The WG and channel-tier defaults were measured at 1–4 dims only.
-- **Multi-pass perf-query support**: would require save/restore of
-  primal across passes (adj is non-idempotent under multi-submit).
-  Currently the kernel only profiles the maximal single-pass counter
-  subset.
 
 ## 8. gsvk after the 2026-09 audit, against the pristine port
 

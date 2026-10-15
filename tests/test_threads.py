@@ -17,7 +17,7 @@ import gsvk
 from gsvk import reference as ref
 from tests.common import apply, device_under_test, knob_env, run_isolated
 
-THREADS = 10     # more than the 8 cached apply recordings: evictions interleave with waits
+THREADS = 10     # 2 recordings each, more than the 16 cached: evictions interleave with waits
 
 
 def _worker(dev, tpb, coefs, primal, primal_np, seed, iters, errors):

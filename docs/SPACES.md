@@ -4,14 +4,14 @@
 `gsvk/space.py` (`Space1D`, `Space`, `on`, `dx`, `integral`),
 `gsvk/builders.py` (`bspline`, `ispline`) and their oracles in
 `gsvk.reference`, `gsvk/spline.py` (`SpaceMatrix`, `Spline`, the `@`
-notation), and the README's "Spaces" section. Sorting behind `SpaceMatrix`
-(§3.4) and BPX transfers (§8, "Later") come next. First written 2026-09-29; rewritten
-2026-10-08 for the knot-vector boundary model. §8 gives
-the build order, and §9 the decisions and what is deferred. The first
-version does not sort (§3.4).
+notation), and the README's "Spaces" section. The transfers between
+spaces (§8, "Later") are built too: docs/TRANSFERS.md. First written
+2026-09-29; rewritten 2026-10-08 for the knot-vector boundary model. §8
+gives the build order, and §9 the decisions and what is deferred. The
+first version does not sort (§3.4).
 
 This layer sits on top of gsvk's kernel surface (`KnotVector`, `Axis`,
-`Basis1D`, `apply`, `encode`). It brings genspline's basis
+`Basis1D`, `Gather`, `Scatter`, `encode`). It brings genspline's basis
 construction (B-splines, I-splines, tensor-product bases) into gsvk under one
 contract: **a 1D space is a knot vector plus polynomial pieces and their
 addressing.**
@@ -94,7 +94,7 @@ Rules:
     a device, so `x` chooses it.
   - In `x @ f`, `x` may also be a numpy array; it is uploaded to the device of
     `f`'s coefficients.
-  - Encoded `x` (`gsvk.ENCODED`, as `Fit` terms take) is not accepted by
+  - Encoded `x` (`gsvk.ENCODED`, as gathers and scatters take) is not accepted by
     `@`. An encoded `x` belongs to one set of knot vectors, and `@` would wrap
     it silently if they differ. A separate, explicitly named entry point for
     it is deferred (§9).
@@ -177,7 +177,7 @@ here and the space layer does not police it:
 
 **Builders ignore knot spacing** (decided 2026-10-08). They emit
 full-period pieces, `coef_period = n`, whatever the spacing, so no float
-comparison or tolerance decides a layout. apply has no fast path for a
+comparison or tolerance decides a layout. The walk has no fast path for a
 period of 1: it reads the pieces of interval `I mod coef_period` either way.
 The cost is the upload and the pieces' cache footprint, `(n, order, degp1)`
 float32 per dim. A hand-built `Space1D` may still use a shorter period, such
@@ -246,7 +246,7 @@ Transforms return new spaces:
 casts the knots to float32. Results are interned per device, keyed weakly on
 each `Space1D` object, in the spline layer's own caches (the core knows
 nothing of spaces; docs/CORE.md §2). That gives three things:
-- **Stable tensors.** Repeated use passes the same tensors to `apply`, so the
+- **Stable tensors.** Repeated use passes the same tensors to the kernels, so the
   recording caches, which key on tensor uid, stay warm.
 - **Shared uploads.** Dims with byte-identical pieces, tables or knots share
   one tensor: the same builder on the same knot vector in 4 dims uploads its
@@ -269,13 +269,12 @@ encoded positions in the caller's order, and both directions run unsorted:
   positions; `M.dx(d, k)` is the derivative's matrix on that same tensor, so
   an update moves the whole bundle.
 - **Masked samples.** A position that encode masks (NaN, or ±∞ on a periodic
-  axis) reads NaN in `M @ c` and `x @ f`, as `Fit.residuals` does, and adds
+  axis) reads NaN in `M @ c` and `x @ f`, and adds
   nothing to `M.T @ r`. `@` fills its new output with NaN
   (`Tensor.fill_`, a `vkCmdFillBuffer`) and gathers with
   `masked='keep'`, which writes every unmasked row. `M.apply` keeps the
   same rule: a masked row keeps what it held. Both directions run the
-  identity programs, gsvk.Gather and gsvk.Scatter with one tpb and K = 1
-  (gsvk.apply until CORE.md §7.4).
+  identity programs, gsvk.Gather and gsvk.Scatter with one tpb and K = 1.
 - **Capture.** `M @ c`, `M.apply` and `M.T.apply` record into a capture and
   replay; the first `on(dev)` of a space uploads, so it must come before
   the block.
@@ -388,7 +387,7 @@ look-back identity addressing: identity table, stride 1, extent `n`.
   transform could drop dead coefficients later: same knot vector and pieces,
   stride 0, absolute table rows over the live coefficients, extent = their
   count. Invariant 2 holds (stride 0). It would cost a full-period table, and
-  apply would lose the identity skip. It is not planned.
+  the walk would lose the identity skip. It is not planned.
 
 **Rejected:**
 - **Compacting in the builders**, as KEYED_TABLES pin 11 (§6.2) has it:
@@ -563,10 +562,11 @@ plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
   it. The fall-through cases construct: negative table values, stride 0, DG,
   dilated.
 - **Mixed spaces:** knot vector, order, `degp1` and addressing differ per dim
-  within one `Space`, run through `apply` and compared with `reference.apply`.
+  within one `Space`, run through the identity programs and compared with the
+  oracle.
 - **Notation:**
   - `(x @ A) @ c` equals `x @ (A @ c)` to float32 rounding;
-  - `M.T @ r` matches `reference.apply(adjoint=True)`;
+  - `M.T @ r` matches the oracle's transpose;
   - numpy works on the left.
 
 ## 8. Implementation order
@@ -603,5 +603,5 @@ I-spline's extent is its interval count (§4.2).
 
 **Deferred:** an entry point for pre-encoded `x` (§2). It would build a
 `SpaceMatrix` from `gsvk.ENCODED` positions the caller already has, such as
-a `Fit` term's, without encoding them again. Until a caller needs it, `x @ A`
+a gather program's, without encoding them again. Until a caller needs it, `x @ A`
 takes world coordinates only.

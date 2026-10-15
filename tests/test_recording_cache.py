@@ -12,6 +12,7 @@ import numpy as np
 
 import gsvk
 import gsvk._kernel as K
+from gsvk._progkernel import PROG_RECORDINGS
 import gsvk._ring as R
 from tests.common import apply, device_under_test, expected, random_problem, rel_err, upload_tpb
 
@@ -38,33 +39,33 @@ class RecordingCacheHits(unittest.TestCase):
 
     def test_steady_state_resubmits(self):
         """Fresh tensors: at most one recording per ring slot, then pure resubmits."""
-        self.assertLessEqual(recordings(lambda: self.run_n(3 * K.RING_SIZE + 1)), K.RING_SIZE)
-        self.assertEqual(recordings(lambda: self.run_n(3 * K.RING_SIZE)), 0)
+        self.assertLessEqual(recordings(lambda: self.run_n(3 * PROG_RECORDINGS + 1)), PROG_RECORDINGS)
+        self.assertEqual(recordings(lambda: self.run_n(3 * PROG_RECORDINGS)), 0)
 
     def test_new_dual_rerecords_one_slot(self):
-        self.run_n(K.RING_SIZE)
+        self.run_n(PROG_RECORDINGS)
         D2 = self.dev.zeros(self.D.shape)
         self.assertEqual(recordings(lambda: self.run_n(1, D2)), 1)
 
     def test_wait_idle_keeps_recordings(self):
-        self.run_n(K.RING_SIZE)
+        self.run_n(PROG_RECORDINGS)
         gsvk.wait_idle(self.dev)
-        self.assertEqual(recordings(lambda: self.run_n(K.RING_SIZE)), 0)
+        self.assertEqual(recordings(lambda: self.run_n(PROG_RECORDINGS)), 0)
 
     def test_free_after_wait_idle_is_safe(self):
         """Recordings that outlive wait_idle may reference freed tensors;
         the uid key must force a re-record and correct results."""
         coefs, strides, tables, x, primal, dual = self.problem
-        self.run_n(K.RING_SIZE)
+        self.run_n(PROG_RECORDINGS)
         gsvk.wait_idle(self.dev)
         self.D.free()
         self.P.free()
         self.P = self.dev.tensor(primal)
         D = self.dev.zeros(dual.shape)
-        n = recordings(lambda: self.run_n(2 * K.RING_SIZE, D))
-        self.assertTrue(1 <= n <= K.RING_SIZE, n)
+        n = recordings(lambda: self.run_n(2 * PROG_RECORDINGS, D))
+        self.assertTrue(1 <= n <= PROG_RECORDINGS, n)
         want = expected(coefs, strides, tables, x, primal, dual, False)
-        self.assertLess(rel_err(D.numpy(), 2 * K.RING_SIZE * want), 2e-5)
+        self.assertLess(rel_err(D.numpy(), 2 * PROG_RECORDINGS * want), 2e-5)
 
 
     def test_period_five_pattern_hits(self):

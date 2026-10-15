@@ -14,22 +14,21 @@ SCAN_TILE = 4096     # MUST equal SCAN_TILE in scan*.comp.glsl
 
 INT32_MAX = 0x7FFFFFFF
 
-# Per-dim spec words, enough for MAX_NDIM = 32 dims: each dim's degp1 in 4
-# bits, 8 dims a word; x's column of each dim in 5 bits, 6 dims a word.
-_DEGP1_SPEC = (('degp1_0', 9), ('degp1_1', 16), ('degp1_2', 22), ('degp1_3', 23))
+# Per-dim spec words, enough for MAX_NDIM = 32 dims: x's column of each dim
+# in 5 bits, 6 dims a word.
 _X_COL_SPEC = (('x_col_0', 18), ('x_col_1', 19), ('x_col_2', 24), ('x_col_3', 25),
                ('x_col_4', 26), ('x_col_5', 27))
-DEGP1_FIELDS = tuple(f for f, _ in _DEGP1_SPEC)
 X_COL_FIELDS = tuple(f for f, _ in _X_COL_SPEC)
 
 # The walk's spec constants as (field, constant_id), shared by the gather
-# and the scatter (walk_common.glsl declares 0-5, 7-10, 16-20,
-# 22-27, 30); PROG_SPEC below adds each module's own. 11 and 12 are
-# retired (gsvk.apply's direction and overwrite flags).
+# and the scatter (walk_common.glsl declares 0-5, 7, 8, 10, 17-20, 24-27,
+# 30); PROG_SPEC below adds each module's own. 9, 11, 12, 16, 22 and 23 are
+# retired: they must stay unused (tests/test_abi.py).
+RETIRED_SPEC_IDS = frozenset({9, 11, 12, 16, 22, 23})
 _WALK_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
               ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
               ('stride', 8), ('identity_mask', 10), ('dim0_cache', 17), ('nact', 20),
-              *_DEGP1_SPEC, *_X_COL_SPEC, ('queue', 30))
+              *_X_COL_SPEC, ('queue', 30))
 
 
 def _int32(w: int) -> int:
@@ -45,17 +44,6 @@ def pack_x_col(perm) -> dict[str, int]:
     for d, col in enumerate(perm):
         words[d // 6] |= col << (5 * (d % 6))
     return dict(zip(X_COL_FIELDS, words))
-
-
-def pack_degp1(degp1s) -> dict[str, int]:
-    """Spec ids 9, 16, 22, 23 (SPEC_DEGP1_0 .. _3): dim d's degp1 in bits
-    4*(d%8).. of word d//8, 0 where degp1 > 15 (that dim's Horner then
-    loops). Signed int32, the spec data type."""
-    words = [0] * len(DEGP1_FIELDS)
-    for d, g in enumerate(degp1s):
-        if g <= 15:
-            words[d // 8] |= g << (4 * (d % 8))
-    return dict(zip(DEGP1_FIELDS, map(_int32, words)))
 
 
 def pack_identity_mask(identity) -> int:
@@ -97,14 +85,14 @@ _UBO = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 
 #: Chunk-queue counters (QUEUE): one per grid row y (gl_WorkGroupID.y).
 QUEUE_ROWS = 16384
-# Encode-family DSL: 4 SSBO, meta UBO at 4, SSBO at 5 (unused slots dummy-bound).
-_ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO, _SSBO)
+# Encode-family DSL: 4 SSBO, meta UBO at 4 (unused slots dummy-bound).
+_ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO)
 
-# ---- gather / scatter (gsvk.Gather, gsvk.Scatter): gather / scatter
-# (programs spliced in by gsvk/_spirv.py) -------------------------------------------------------
+# ---- gsvk.Gather, gsvk.Scatter: gather.comp.glsl, scatter.comp.glsl (programs
+# spliced in by gsvk/_spirv.py) -------------------------------------------------------
 
 PROG_MAX_OPS, PROG_MAX_VAR, PROG_MAX_JET, PROG_MAX_COMP = 16, 4, 64, 16
-PROG_MAX_TAPE, PROG_MAX_LIT, PROG_MAX_K = 512, 32, 16
+PROG_MAX_K = 16
 # DSL: x, primal (gather) / out (scatter), out0 (gather) / in2 (scatter),
 # coefs, table (SSBO), walk meta (UBO), in0, the scalars (SSBO), program
 # meta (UBO), in1, out1 (gather), in2 (gather), the chunk queue's counters

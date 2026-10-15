@@ -17,7 +17,7 @@
                 [[unroll]] for (int e = 0; e < PROG_JET; e++) ACC_SMJ(k, si, e) = 0.0;
     }
 
-    /* Combo loop: apply's odometer over dims 1 .. NACT-1 around dim 0, with
+    /* Combo loop: an odometer over dims 1 .. NACT-1 around dim 0, with
      * a stacked partial product per op (prog_stack): each variant of a dim
      * is re-evaluated once per change of its index. COMBO_SPLIT1 lanes step
      * dim 1 from st1, COMBO_SPLIT0 lanes dim 0 from st0. */

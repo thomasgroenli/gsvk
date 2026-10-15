@@ -5,7 +5,7 @@ Kernel (``Kernel.map``).
 A program's pipeline is map with map_prog replaced by the tape for
 one assignment of the call's tensors to bindings (gsvk/_spirv.py
 splice_map); identical modules share one PipelineSlot. Map pipelines use
-push descriptors only, like the fit's.
+push descriptors only, like every gsvk kernel.
 """
 
 from __future__ import annotations

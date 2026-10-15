@@ -1,4 +1,4 @@
-/* gs_kernel_vulkan_tuned — multi-WG prefix scan, PASS C: per-tile scan +
+/* gsvk multi-WG prefix scan, PASS C: per-tile scan +
  * base offset (top pass of reduce → scan → scan-add).
  *
  * One workgroup per SCAN_TILE-wide tile. The tile's global base offset is

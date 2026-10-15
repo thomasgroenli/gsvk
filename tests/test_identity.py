@@ -598,10 +598,10 @@ class RecordingCache(unittest.TestCase):
         coefs, strides, tables, x, primal, dual = random_problem(self.rng, [6, 5], 4, 900, 3)
         tpb = upload_tpb(self.dev, coefs, strides, tables)
         X, P, D = self.dev.tensor(x), self.dev.tensor(primal), self.dev.zeros(dual.shape)
-        for _ in range(3 * gsvk._kernel.RING_SIZE):
+        for _ in range(3 * gsvk._progkernel.PROG_RECORDINGS):
             apply(tpb, X, P, D)
         want = expected(coefs, strides, tables, x, primal, dual, False)
-        self.assertLess(rel_err(D.numpy(), 3 * gsvk._kernel.RING_SIZE * want), TOL)
+        self.assertLess(rel_err(D.numpy(), 3 * gsvk._progkernel.PROG_RECORDINGS * want), TOL)
 
     @contextlib.contextmanager
     def _busy_gpu(self):

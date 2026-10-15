@@ -1,4 +1,4 @@
-/* gs_kernel_vulkan_tuned — multi-WG prefix scan, PASS B: scan the tile
+/* gsvk multi-WG prefix scan, PASS B: scan the tile
  * partial sums (middle pass of reduce → scan → scan-add).
  *
  * Single-WG blocked exclusive scan of `partials[0..G)` IN PLACE, where
@@ -42,7 +42,7 @@ layout(local_size_x = WG_SIZE) in;
 layout(set = 0, binding = 4, std430) uniform Meta {
     int   n_samples;
     int   B;
-    int   n_channels;    /* (un)permute_dual only — ignored here */
+    int   n_channels;    /* unused here */
     int   _pad1;
     int   n_knots  [MAX_NDIM];
     int   kv_offset[MAX_NDIM];

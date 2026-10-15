@@ -33,8 +33,11 @@ jobs:
       - name: Point the tests at glslang 16.5
         shell: bash -el {0}
         run: echo "GLSLANG=$(which glslangValidator)" >> "$GITHUB_ENV"
-      - run: pip install numpy volkano ruff
-      - run: ruff check --select F,E9 .
+      - run: pip install numpy volkano ruff==0.17.0
+      - run: ruff check .
       - run: python -m unittest discover tests -v
         env:
           LP_NUM_THREADS: '4'
+      # The benches import gsvk internals: a smoke run keeps them loading.
+      - name: Benches load
+        run: for b in bench/*.py; do python "$b" --help > /dev/null; done

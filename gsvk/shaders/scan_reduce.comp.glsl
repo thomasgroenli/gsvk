@@ -1,4 +1,4 @@
-/* gs_kernel_vulkan_tuned — multi-WG prefix scan, PASS A: per-tile reduce.
+/* gsvk multi-WG prefix scan, PASS A: per-tile reduce.
  *
  * The scan is now a 3-pass hierarchical (reduce → scan → scan-add) scan
  * so it fans across the whole GPU instead of running one workgroup on one

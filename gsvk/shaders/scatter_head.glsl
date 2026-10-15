@@ -27,9 +27,9 @@
  * the L2 atomic unit's pipeline; mode 1 moves that reduction onto
  * the SM's dedicated subgroup-reduction tree, so the L2 unit sees
  * 1-wide atomic requests instead of 32-wide aggregation requests and
- * skips the identify-and-reduce stage entirely. See
- * permutation_design.md §3.2-3.5 for the cost model, threshold
- * derivation, and per-device tuning data. */
+ * skips the identify-and-reduce stage entirely. The default rule
+ * (gsvk/knobs.py cluster_add_default) reads the samples' measured order
+ * (docs/ORDER.md §4.1; TUNING §1.11). */
 layout(constant_id = 6) const int CLUSTER_ADD = 0;
 
 /* SG_FULL (grouped builds, with CLUSTER_ADD): the host dispatches whole

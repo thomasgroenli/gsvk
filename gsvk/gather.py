@@ -80,7 +80,6 @@ from ._abi import (
     PROG_META_TOTAL,
     PROG_QUEUE_BINDING,
     PROG_SPEC_FIELDS,
-    pack_degp1,
     pack_identity_mask,
     pack_prog_tables,
     pack_x_col,
@@ -360,7 +359,7 @@ class Gather:
     def _slot(self, pk):
         s = self._slots.get(pk)
         if s is None:
-            s = self._slots[pk] = pk.program('fwd', fwd=(self.tape.instrs, self.tape.literals))
+            s = self._slots[pk] = pk.program('gather', gather=(self.tape.instrs, self.tape.literals))
         return s
 
     def __call__(self, tpbs, x, primal, outs, ins=(), k=None, at=None, shared=(),
@@ -477,8 +476,8 @@ class Scatter:
         s = self._slots.get(pk)
         if s is None:
             s = self._slots[pk] = pk.program(
-                'adj', adj=(self.tape.instrs, self.tape.literals),
-                tap_tape=(self.tap_tape.instrs, self.tap_tape.literals))
+                'scatter', scatter=(self.tape.instrs, self.tape.literals),
+                tap=(self.tap_tape.instrs, self.tap_tape.literals))
         return s
 
     def __call__(self, tpbs, x, out, ins=(), k=None, at=None, accumulate=True,
@@ -975,7 +974,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     mcc, reg = _tiers(prog, kind, B, ndim, cpu)
     unit = len(jet) if kind == 'gather' else 1           # floats a tier slot holds
     J = len(jet)
-    smem_floats = knobs.smem_floats_for_call(0, nc, k.max_smem_floats_per_wg)
+    smem_floats = knobs.smem_floats_for_call(nc, k.max_smem_floats_per_wg)
     wg = knobs.wg_size_value(ndim, adjoint, reg >= mcc)
     spc = n / max(1, math.prod(field.shape[:ndim]))
     if adjoint:
@@ -1035,7 +1034,7 @@ def _prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
              stride=strides.pop() if len(strides) == 1 else INT32_MAX,
              identity_mask=pack_identity_mask(b0[d].table.identity for d in perm),
              dim0_cache=dim0, nact=nact, queue=queue,
-             **pack_degp1([g_[0] for g_ in vdeg]), **pack_x_col(perm),
+             **pack_x_col(perm),
              coalesce_dual=coalesce, combo_split0=cs0, combo_split1=cs1,
              cluster_add=cluster_add, runs=0, sg_full=0,
              prog_k=K, prog_nops=len(ops), prog_jet=max(J, 1),

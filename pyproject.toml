@@ -4,15 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gsvk"
-version = "0.1.0"
-description = "genspline's tuned Vulkan spline kernel, dispatched from Python via volkano"
+dynamic = ["version"]
+description = "Programmable gather and scatter through tensor-product B-spline bases on Vulkan"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Thomas Grønli", email = "thomas.gronli@gmail.com" }]
 dependencies = ["volkano>=0.1", "numpy>=1.23"]
 
 [tool.setuptools]
-packages = ["gsvk", "gsvk.shaders"]
+packages = ["gsvk"]
+
+[tool.setuptools.dynamic]
+version = { attr = "gsvk.__version__" }
 
 [tool.setuptools.package-data]
 gsvk = ["shaders/*.glsl", "shaders/spirv/*.spv"]
+
+[tool.ruff.lint]
+select = ["F", "E9"]

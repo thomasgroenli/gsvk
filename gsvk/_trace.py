@@ -34,10 +34,10 @@ from .errors import InvalidError
 
 # Tape opcodes (gsvk/_spirv.py writes each as SPIR-V).
 OP_LDE, OP_LDS, OP_LDP, OP_LDK, OP_LIT, OP_ADD, OP_SUB, OP_MUL, OP_NEG, OP_ABS, OP_ST1, \
-    OP_STS, OP_STG, OP_LDA, OP_STQ, OP_ACC, OP_MAD = range(1, 18)
+    OP_STS, OP_STG, OP_LDA = range(1, 15)
 OP_DIV, OP_RCP, OP_SQRT, OP_RSQRT, OP_EXP, OP_LOG, OP_SIN, OP_COS, OP_TANH, OP_LOG1P, \
     OP_EXPM1, OP_POW, OP_ATAN2, OP_MIN, OP_MAX, OP_SIGN, OP_ROUND, OP_WRAP, OP_GT, OP_GE, \
-    OP_SEL, OP_MOV, OP_MULZ = range(18, 41)
+    OP_SEL, OP_MOV, OP_MULZ = range(15, 38)
 MAX_TAPE, MAX_LIT, MAX_REG = 512, 32, 256
 MAX_G = 128             # a scatter program's G values (registers per sample)
 _LEAVES = {'lde': OP_LDE, 'lds': OP_LDS, 'ldp': OP_LDP, 'ldk': OP_LDK, 'lit': OP_LIT,
@@ -71,18 +71,6 @@ _EVAL = {
 }
 
 
-def encode(instrs) -> list[int]:
-    """Tape words: op (6 bits) | dst (8) | a (10) | b (8, always a register),
-    as signed 32-bit ints for the spec constants."""
-    words = []
-    for op, d, a, b in instrs:
-        if a >= 1024 or b >= 256 or d >= 256:
-            raise InvalidError(f'fit program: operand index {max(a, b, d)} out of range')
-        w = op | (d << 6) | (a << 14) | (b << 24)
-        words.append(w - (1 << 32) if w >= 1 << 31 else w)
-    return words
-
-
 def _f32(v: float) -> float:
     return float(np.float32(v))
 
@@ -103,7 +91,7 @@ class Graph:
     tapes) also folds the chain rule's zeros: a derivative that is 0 for
     every input stays 0 whatever it multiplies, and x - x is 0."""
 
-    def __init__(self, what: str = 'fit program', exact: bool = True):
+    def __init__(self, what: str = 'program', exact: bool = True):
         self.what = what                   # the program's kind, for error messages
         self.nodes: list[tuple] = []
         self.memo: dict[tuple, int] = {}
@@ -363,24 +351,15 @@ class Cond:
 class Tape:
     """A graph compiled to shader instructions: live nodes in creation order
     (operands first), linear-scan registers, literals deduplicated, then the
-    outputs from instruction ``out0`` on. Outputs: ('sts' | 'st1' | 'stg',
-    index, node); ('stj', nz, node, e), an STG with e in the dst field;
-    ('stq', channel, None), the end of a jacobian group. ``leafmap`` gives
-    the instruction (opcode, operand) of leaves other than the tracer's own
-    (a program's E[j][c], say); any other leaf is refused."""
+    outputs, ('sts' | 'st1' | 'stg', index, node). ``leafmap`` gives the
+    instruction (opcode, operand) of leaves other than the tracer's own (a
+    program's E[j][c], say); any other leaf is refused."""
 
     def __init__(self, g: Graph, outs, name: str, leafmap: dict | None = None):
         self.g, self.outs, self.name = g, outs, name
         leafmap = leafmap or {}
         nodes = g.nodes
-        live, stack = set(), [o[2] for o in outs if o[2] is not None]
-        while stack:
-            i = stack.pop()
-            if i not in live:
-                live.add(i)
-                if nodes[i][0] in _ARITH:
-                    stack.extend(nodes[i][1:])
-        order = sorted(live)
+        order = sorted(self._reach())
         last = {}
         for pos, i in enumerate(order):
             n = nodes[i]
@@ -389,8 +368,7 @@ class Tape:
                     last[a] = pos
         end = len(order)
         for o in outs:
-            if o[2] is not None:
-                last[o[2]] = end
+            last[o[2]] = end
         lits, reg, free, n_reg, instrs = {}, {}, [], 0, []
         for pos, i in enumerate(order):
             n = nodes[i]
@@ -431,14 +409,8 @@ class Tape:
                 instrs.append((_UNARY[n[0]], r, ops[0], 0))
             if last.get(i, -1) < pos:         # never read: a dead output of a fold
                 free.append(r)
-        self.out0 = len(instrs)
-        for o in outs:
-            kind, idx, i = o[:3]
-            if kind == 'stq':
-                instrs.append((OP_STQ, 0, idx, 0))
-            else:
-                code = {'sts': OP_STS, 'st1': OP_ST1}.get(kind, OP_STG)
-                instrs.append((code, o[3] if kind == 'stj' else 0, idx, reg[i]))
+        for kind, idx, i in outs:
+            instrs.append(({'sts': OP_STS, 'st1': OP_ST1, 'stg': OP_STG}[kind], 0, idx, reg[i]))
         if len(instrs) > MAX_TAPE:
             raise InvalidError(f'{g.what}: the {name} tape has {len(instrs)} instructions, '
                                f'more than {MAX_TAPE}')
@@ -448,7 +420,6 @@ class Tape:
             raise InvalidError(f'{g.what}: the {name} tape needs {n_reg} registers, '
                                f'more than {MAX_REG}')
         self.instrs = instrs
-        self.words = encode(instrs)
         self.literals = [b for b, _ in sorted(lits.items(), key=lambda kv: kv[1])]
         self.n_reg = max(n_reg, 1)
 
@@ -469,8 +440,8 @@ class Tape:
                 with np.errstate(all='ignore'):
                     val[i] = np.broadcast_to(_EVAL[t[0]](*(val[a] for a in t[1:])), (n,))
         out = {}
-        for kind, idx, i in (o[:3] for o in self.outs if o[0] != 'stq'):
-            out.setdefault('stg' if kind == 'stj' else kind, {})[idx] = val[i]
+        for kind, idx, i in self.outs:
+            out.setdefault(kind, {})[idx] = val[i]
         res = {}
         for kind, cols in out.items():
             w = out_width if out_width is not None else max(cols) + 1
@@ -483,7 +454,7 @@ class Tape:
         return res
 
     def _reach(self):
-        nodes, live, stack = self.g.nodes, set(), [o[2] for o in self.outs if o[2] is not None]
+        nodes, live, stack = self.g.nodes, set(), [o[2] for o in self.outs]
         while stack:
             i = stack.pop()
             if i not in live:

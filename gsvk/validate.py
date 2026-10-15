@@ -1,8 +1,5 @@
-"""Input validation — port of gs_validate.c.
-
-Checks run in the same order as the C validators and raise the error
-class matching the status code they would have returned.
-"""
+"""Input validation of the encode family (encode, histogram, permute) and
+of a tpb's tensors."""
 
 from __future__ import annotations
 
@@ -212,7 +209,7 @@ def validate_permute_inputs(src, dst, sample_indices):
 # accepts a strict subset of what the detailed validator above accepts and
 # returns the same device; anything else (a failure, a Tensor subclass, a
 # missing attribute) falls through to the detailed validator, which raises
-# the precise error in the C validator's order. No message is formatted
+# the precise error in the full validator's order. No message is formatted
 # on a passing call.
 # ---------------------------------------------------------------------------
 

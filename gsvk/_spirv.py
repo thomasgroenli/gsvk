@@ -37,7 +37,7 @@ _StorageBuffer, _Function = 12, 7
 _RoundEven, _FAbs, _FSign, _Sin, _Cos, _Atan2, _Pow, _Exp, _Log = 2, 4, 6, 13, 14, 25, 26, 27, 28
 _Sqrt, _InverseSqrt, _FMin, _FMax = 31, 32, 37, 40
 
-_STUBS = {'fwd': 'prog_gather(', 'fin': 'prog_inputs(', 'adj': 'prog_scatter(',
+_STUBS = {'gather': 'prog_gather(', 'inputs': 'prog_inputs(', 'scatter': 'prog_scatter(',
           'tap': 'prog_tap(', 'map': 'map_prog('}
 _IN_OPS = {T.OP_LDP: 0, T.OP_LDA: 1, T.OP_LDS: 2}     # a tape's input loads: input n
 _BUFFERS = {'in0': 'In0Buffer', 'in1': 'In1Buffer', 'in2': 'In2Buffer'}
@@ -280,15 +280,15 @@ def _inputs_body(m: _Module, pre, params) -> list:
 
 
 def _tape_body(m: _Module, instrs, literals, phase: str, params, pre=()) -> list:
-    """The per-sample phase: 'fwd' (prog_gather: E, P, Kv, O0, O1) or 'adj'
-    (prog_scatter: Kv, i0, i1, i2, G). LDP / LDA / LDS a load column a of the
+    """The per-sample phase: 'gather' (prog_gather: E, P, Kv, O0, O1) or
+    'scatter' (prog_scatter: Kv, i0, i1, i2, G). LDP / LDA / LDS a load column a of the
     group's row in input 0 / 1 / 2: the scatter's from the buffer, the
     gather's from P, which prog_inputs filled (slot pre.index((n, a))). STS /
     ST1 a write O0[a] / O1[a], the group's output values, STG a writes G[a],
     LDK a reads the scalar Kv[a]."""
     b = _Body(m)
     u = m.ty['uint']
-    if phase == 'fwd':
+    if phase == 'gather':
         jet, P, K, O0, O1 = params
         G = None
         slot = {e: i for i, e in enumerate(pre)}
@@ -305,11 +305,9 @@ def _tape_body(m: _Module, instrs, literals, phase: str, params, pre=()) -> list
             b.store('fn_float', O1, m.const('int', a), value=reg[bb])
         elif op == T.OP_STG:
             b.store('fn_float', G, m.const('int', a), value=reg[bb])
-        elif op == T.OP_STQ:
-            pass
         elif op == T.OP_LDE:
             reg[dst] = b.load('fn_float', jet, m.const('int', a))
-        elif op in _IN_OPS and phase == 'fwd':
+        elif op in _IN_OPS and phase == 'gather':
             reg[dst] = b.load('fn_float', P, m.const('int', slot[(_IN_OPS[op], a)]))
         elif op in _IN_OPS:
             reg[dst] = b.load('sb_float', *b.buf(f'in{_IN_OPS[op]}', (i0, i1, i2)[_IN_OPS[op]], a))
@@ -399,18 +397,20 @@ def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
     return m.bytes()
 
 
-def splice(spv: bytes, fwd=None, adj=None, tap_tape=None) -> bytes:
-    """The module with its program stubs replaced: fwd / adj / tap_tape are
-    the (instrs, literals) of a Tape (gsvk/_trace.py): a gather's program
+def splice(spv: bytes, gather=None, scatter=None, tap=None) -> bytes:
+    """The module with its program stubs replaced: gather / scatter / tap
+    are the (instrs, literals) of a Tape (gsvk/_trace.py): a gather's program
     (its input loads go to prog_inputs, in input_slots order), a scatter's
     per-sample program and its tap program."""
     m = _Module(spv)
-    if tap_tape is not None:
-        m.replace_body(_STUBS['tap'], lambda p: _tap_tape_body(m, tap_tape[0], tap_tape[1], p))
-    if fwd is not None:
-        pre = input_slots(fwd[0])
-        m.replace_body(_STUBS['fin'], lambda p: _inputs_body(m, pre, p))
-        m.replace_body(_STUBS['fwd'], lambda p: _tape_body(m, fwd[0], fwd[1], 'fwd', p, pre))
-    if adj is not None:
-        m.replace_body(_STUBS['adj'], lambda p: _tape_body(m, adj[0], adj[1], 'adj', p))
+    if tap is not None:
+        m.replace_body(_STUBS['tap'], lambda p: _tap_tape_body(m, tap[0], tap[1], p))
+    if gather is not None:
+        pre = input_slots(gather[0])
+        m.replace_body(_STUBS['inputs'], lambda p: _inputs_body(m, pre, p))
+        m.replace_body(_STUBS['gather'],
+                       lambda p: _tape_body(m, gather[0], gather[1], 'gather', p, pre))
+    if scatter is not None:
+        m.replace_body(_STUBS['scatter'],
+                       lambda p: _tape_body(m, scatter[0], scatter[1], 'scatter', p))
     return m.bytes()

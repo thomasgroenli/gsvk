@@ -1,4 +1,4 @@
-/* gs_kernel_vulkan_tuned — histogram indices compute shader
+/* gsvk histogram indices compute shader
  * (pass 3 of the histogram pipeline: count → scan → indices).
  *
  * Per-sample: read this sample's COMPOSITE interval id `b` (the same
@@ -9,9 +9,9 @@
  *
  *   sample_indices[bucket_offsets[b] + slot] = sn
  *
- * Does NOT reshuffle `x_encoded` — physical reorder of x and dual is
- * the caller's responsibility via the `permute` ABI entry, using
- * these sample_indices.
+ * Does NOT reshuffle `x_encoded` — physical reorder of x and of
+ * per-sample tensors is the caller's, via gsvk.permute with these
+ * sample_indices.
  *
  * Caller pre-zeroes `cursors` before this dispatch. With USE_RANK (spec
  * constant 1) the slot is the rank the count pass recorded instead, and

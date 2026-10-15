@@ -34,7 +34,7 @@ void atomic_add_primal(uint idx, float val) {
  * version had by calling the subgroup ops from inside `if (!valid[k])
  * continue;` — under a data-dependent active mask (NaN-skipped samples,
  * buffer tail), Vulkan does not guarantee the active set without
- * VK_KHR_shader_maximal_reconvergence. See bench_apply_adj_nan_warp.
+ * VK_KHR_shader_maximal_reconvergence.
  *
  * Inactive lanes are neutralized by identity sentinels: +UINT_MAX into
  * the address min, 0 into the address max, 0.0 into the value sum — so
@@ -101,9 +101,7 @@ void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
  * address. Tree shapes follow gl_SubgroupSize. */
 const int GRP_MIXED = 0, GRP_ONE = 1, GRP_TWO = 2, GRP_RUNS = 3;
 /* Most runs for which GRP_RUNS beats per-lane atomics, for S lanes. */
-#ifndef RUNS_MAX
 #define RUNS_MAX(S) ((S) * 3u / 4u)
-#endif
 const int QUADS = MAX_REGISTER_CH / 4;
 /* A sample's cell key for the classification: the active dims' intervals,
  * then the order-1 dims' combined offset when there are any. `d` is a

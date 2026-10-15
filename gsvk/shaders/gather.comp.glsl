@@ -10,7 +10,7 @@
  * combo split, staged store and channel tiers, with groups for channels.
  * MAX_CACHED_CH / MAX_REGISTER_CH count groups; a group's jet is PROG_JET
  * accumulators. With one tpb, one component and the identity program it is
- * interpolation (what gsvk.apply's forward was).
+ * interpolation.
  * Declarations shared with the scatter are in prog_common.glsl.
  * No subgroup or atomic capability: one build for every device. */
 #version 460
@@ -19,7 +19,6 @@
 layout(constant_id = 200) const int PROG_K   = 1;   /* components a group */
 layout(constant_id = 202) const int PROG_JET = 1;   /* jet entries a group */
 #define ACC_SM_WIDTH PROG_JET
-#define QUEUE_BINDING 12   /* binding 6 is in0 */
 #include "walk_common.glsl"
 #include "prog_common.glsl"
 
@@ -29,7 +28,7 @@ layout(constant_id = 202) const int PROG_JET = 1;   /* jet entries a group */
  * COMBO_SPLIT0 / COMBO_SPLIT1: CS = COMBO_SPLIT0 * COMBO_SPLIT1 consecutive
  * invocations share one sample, splitting dims 0 and 1 of the combo walk;
  * the partial jets meet in the staging tile, summed before the program
- * runs. Both register-only tiers, as apply's forward. */
+ * runs. Both register-only tiers. */
 layout(constant_id = 13) const int COALESCE_DUAL = 0;
 layout(constant_id = 14) const int COMBO_SPLIT0 = 1;
 layout(constant_id = 15) const int COMBO_SPLIT1 = 1;
@@ -111,10 +110,6 @@ uvec2 gather_out_at(uint s, uint g, uint B) {
     return (s * B + g) * uvec2(PROG_NOUT0, PROG_NOUT1);
 }
 
-void gather_store(uint s, uint g, uint B, float O0[OUT0_N], float O1[OUT1_N]) {
-    gather_store_at(gather_out_at(s, g, B), O0, O1);
-}
-
 void gather_zero(uint s, uint g, uint B) {
     uint b0 = (s * B + g) * uint(PROG_NOUT0);
     [[unroll]] for (int i = 0; i < PROG_NOUT0; i++) out0[b0 + uint(i)] = 0.0;
@@ -142,8 +137,8 @@ void gather_run(float E[PROG_JET], float P[PRE_N], float Kv[PROG_MAX_K], uint s,
  * invocations on consecutive pairs, COOP_PER a invocation, taken in
  * batches of COOP_BATCH whose inputs load before their programs run (at
  * most 32 values held). Loading them per lane before the walk measured
- * faster in 1D (RTX 3090, 32 ch: 0.90x apply's accumulate against 1.12x)
- * and slower in 2D (the tile's growth cuts occupancy: 1.12x against
+ * faster in 1D (RTX 3090, 32 ch: 0.90x the former apply's accumulate against
+ * 1.12x) and slower in 2D (the tile's growth cuts occupancy: 1.12x against
  * 0.91x); before the barrier, 1.17x and 1.00x. */
 const uint COOP_TOTAL = uint(TILE_K) * LANES_WG * uint(MAX_CACHED_CH);
 const uint COOP_PER   = (COOP_TOTAL + WG_SIZE - 1u) / WG_SIZE;

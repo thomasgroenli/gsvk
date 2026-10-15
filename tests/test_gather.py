@@ -777,11 +777,11 @@ class Abi(unittest.TestCase):
         arith = {v for v in _trace._ARITH.values()}
         self.assertEqual(arith - used, set())                      # every op is exercised
         mods = {'gather': _spirv.splice(_load_spv('gather'),
-                                        fwd=(g.tape.instrs, g.tape.literals))}
+                                        gather=(g.tape.instrs, g.tape.literals))}
         for name, prog in (('scatter', s), ('square', sq)):
             mods[name] = _spirv.splice(_load_spv('scatter_af_grp'),
-                                       adj=(prog.tape.instrs, prog.tape.literals),
-                                       tap_tape=(prog.tap_tape.instrs, prog.tap_tape.literals))
+                                       scatter=(prog.tape.instrs, prog.tape.literals),
+                                       tap=(prog.tap_tape.instrs, prog.tap_tape.literals))
         val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
         if not os.path.exists(val):
             self.skipTest('spirv-val not found')

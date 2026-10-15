@@ -1,7 +1,7 @@
-"""The per-device kernel (the C ``device_cache``): encode / histogram /
-permute recording, the recording and concat caches, order statistics, the
-scatter's build and the device facts the programmable kernels read
-(gsvk/_progkernel.py). Public entry points are in gsvk.kernel."""
+"""The per-device kernel state: encode / histogram / permute recording, the
+recording and concat caches, order statistics, the scatter's build and the
+device facts the programmable kernels read (gsvk/_progkernel.py). Public
+entry points are in gsvk.kernel."""
 
 from __future__ import annotations
 
@@ -23,8 +23,6 @@ from ._abi import (
     _ENCODE_BINDINGS,
     _OM,
     _OM_BOUNDS,
-    _SSBO,
-    _UBO,
     ENCODE_META_INTS,
     INT32_MAX,
     LOCAL_SIZE_X,
@@ -61,14 +59,12 @@ from ._ring import (
     _last_use,
     _record_flags,
     _Scratch,
-    _vkCmdBindDescriptorSets,
     _vkCmdBindPipeline,
     _vkCmdCopyBuffer,
     _vkCmdDispatch,
     _vkCmdFillBuffer,
-    _vkUpdateDescriptorSets,
 )
-from ._vk import check, device_command, handle_value, void_ptr
+from ._vk import check, device_command, void_ptr
 from .basis import bucket_count
 from .device import _READBACK_FLAGS, Device, Tensor, _bump
 from .errors import InvalidError, UnsupportedError
@@ -79,10 +75,6 @@ log = logging.getLogger('gsvk')
 RING_SIZE = 4        # recordings kept per encode-family op (encode, histogram, permute)
 CONCAT_ENTRIES = 8   # concatenated source sets kept (LRU)
 HIST_SMEM_SAMPLES_PER_WG = 4096   # shared-memory count: samples per workgroup (grid stride)
-# Descriptor sets an order statistics recording binds without push
-# descriptors: one per distinct binding (mark, 2 histograms, 3 dilation
-# ping-pongs), the change count's one less.
-ORDER_SETS = 6
 
 
 #: Validated-call cache size (gsvk.Gather / Scatter, cleared when full).
@@ -109,7 +101,7 @@ class _Concat:
 # ---------------------------------------------------------------------------
 
 class Kernel:
-    """Per-device kernel state — the C ``device_cache``."""
+    """Per-device kernel state (module docstring)."""
 
     def __init__(self, dev: Device):
         self.dev = dev
@@ -119,7 +111,7 @@ class Kernel:
         self.max_group_x = int(props.limits.maxComputeWorkGroupCount[0])
         self.max_group_y = int(props.limits.maxComputeWorkGroupCount[1])
         self.ssbo_align = max(4, int(props.limits.minStorageBufferOffsetAlignment))
-        log.info('[vk_tuned] device %d: %s (%s, vendor=0x%04x, max_smem=%d bytes / %d floats per WG)',
+        log.info('[gsvk] device %d: %s (%s, vendor=0x%04x, max_smem=%d bytes / %d floats per WG)',
                  dev.index, dev.name, dev.type, int(props.vendorID),
                  int(props.limits.maxComputeSharedMemorySize), self.max_smem_floats_per_wg)
 
@@ -147,11 +139,11 @@ class Kernel:
         self.cluster_add_ok = (self.subgroup_caps_ok
                                and knobs.cluster_add_allowed(self.group_reduce, int(props.vendorID)))
         if not self.subgroup_caps_ok:
-            log.warning('[vk_tuned] device %d: subgroup ops %#x not all supported on compute; '
+            log.warning('[gsvk] device %d: subgroup ops %#x not all supported on compute; '
                         'CLUSTER_ADD disabled, the scatter uses plain per-lane atomics.',
                         dev.index, required_subgroup_ops(_load_spv(base)))
         elif not self.cluster_add_ok:
-            log.warning('[vk_tuned] device %d: CLUSTER_ADD off for %s: its subgroupMin / '
+            log.warning('[gsvk] device %d: CLUSTER_ADD off for %s: its subgroupMin / '
                         'subgroupMax address probe is miscompiled on NVIDIA (§1.11)',
                         dev.index, name)
         limits = props.limits
@@ -170,41 +162,26 @@ class Kernel:
         self.cmd_pool = vk.VkCommandPool()
         check(vk.vkCreateCommandPool(d, cpci.ref, None, self.cmd_pool.ref), 'vkCreateCommandPool')
 
-        # Descriptor pool only for the non-push-descriptor order statistics.
-        self.desc_pool = vk.VkDescriptorPool()
-        if not use_push:
-            sets = ORDER_SETS
-            sizes = (vk.VkDescriptorPoolSize * 2)()
-            sizes[0].type, sizes[0].descriptorCount = _SSBO, ORDER_SETS * 4
-            sizes[1].type, sizes[1].descriptorCount = _UBO, sets
-            dpci = vk.VkDescriptorPoolCreateInfo(
-                sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets=sets,
-                poolSizeCount=2, pPoolSizes=sizes)
-            check(vk.vkCreateDescriptorPool(d, dpci.ref, None, self.desc_pool.ref),
-                  'vkCreateDescriptorPool')
-
         self.pipeline_cache = _load_pipeline_cache(dev)
         stats_fns = pipeline_stats_fns(dev) if knobs.debug_enabled() else None
 
-        # Encode/histogram/permute pipelines use push descriptors exclusively;
-        # without the extension they stay unavailable (host fallback:
-        # gsvk.KnotVector.encode). §4.
+        # Every pipeline uses push descriptors; without the extension the
+        # kernels stay unavailable (UnsupportedError at the call; the host
+        # oracles are in gsvk.reference). §4.
         self.encode_slots: dict[str, PipelineSlot] = {}
+        self.order_slots: dict[str, PipelineSlot] = {}
         if use_push:
             for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',
                          'indices', 'permute', 'unpermute'):
                 self.encode_slots[name] = PipelineSlot(
                     dev, f'{name}', _ENCODE_BINDINGS, True, self.pipeline_cache,
                     stats_fns)
-        # Order statistics (the scatter's prepare, gsvk.order_stats) run on
-        # every device: push descriptors where available, else descriptor
-        # sets (_order_bind).
-        first = None
-        self.order_slots: dict[str, PipelineSlot] = {}
-        for name in ('changes', 'mark', 'dilate', 'hist'):
-            self.order_slots[name] = first = PipelineSlot(
-                dev, f'order_{name}', _ENCODE_BINDINGS, use_push,
-                self.pipeline_cache, stats_fns, layout_of=first)
+            # Order statistics (the scatter's prepare, gsvk.order_stats).
+            first = None
+            for name in ('changes', 'mark', 'dilate', 'hist'):
+                self.order_slots[name] = first = PipelineSlot(
+                    dev, f'order_{name}', _ENCODE_BINDINGS, True,
+                    self.pipeline_cache, stats_fns, layout_of=first)
 
         self._tick = 0
         # Histogram scratch, shared by every histogram recording (P4).
@@ -216,14 +193,13 @@ class Kernel:
         self.chunk_queue = _Scratch(dev)
         self.chunk_queue.ensure(4 * QUEUE_ROWS)
         # Order statistics: the marked key map and the stencil image's ping-pong
-        # pair, the packed tables, the counts and their host-mapped copy, the
-        # recording slot and (no push descriptors) its sets; made on first use.
+        # pair, the packed tables, the counts and their host-mapped copy and
+        # the recording slot; made on first use.
         self.order_maps = [_Scratch(dev) for _ in range(3)]
         self.order_tables = _Scratch(dev)
         self._order_slot = None
         self._order_result = None
         self._order_readback = None
-        self._order_sets: list = []
         self._order_cache: collections.OrderedDict = collections.OrderedDict()
         self.l2_bytes = knobs.l2_bytes(dev.name)   # residency; 0 = unknown
 
@@ -389,7 +365,7 @@ class Kernel:
         self.gpu_times.append((adjoint, ndim, n_samples, idx, gpu_ns))
         if knobs.debug_enabled():
             what = 'scatter' if adjoint else 'gather '
-            print(f'[vk_tuned] {what}  GPU={gpu_ns / 1000.0:7.2f} us  (adjoint={int(adjoint)} '
+            print(f'[gsvk] {what}  GPU={gpu_ns / 1000.0:7.2f} us  (adjoint={int(adjoint)} '
                   f'ndim={ndim} n={n_samples} slot={idx})', file=sys.stderr)
 
     def _concat_for(self, key, parts, nbytes: int, op: str) -> _Concat:
@@ -454,13 +430,13 @@ class Kernel:
 
     # ---- encode family -----------------------------------------------------------
 
-    def _require(self, name: str) -> PipelineSlot:
-        slot = self.encode_slots.get(name)
-        if slot is None:
+    def _require(self, name: str, op: str | None = None) -> PipelineSlot:
+        """The encode-family or order-statistics pipeline ``name``."""
+        if self.push_descriptor is None:
             raise UnsupportedError(
-                f'{name}: needs VK_KHR_push_descriptor on {self.dev.name}; '
+                f'{op or name}: needs VK_KHR_push_descriptor on {self.dev.name}; '
                 'use gsvk.reference for a host fallback')
-        return slot
+        return self.encode_slots[name] if name in self.encode_slots else self.order_slots[name]
 
     def _push5(self, cmd, slot: RingSlot, pll, b0, b1, b2, b3, r2: int = _WHOLE) -> None:
         """Push 4 SSBOs (bindings 0..3, offset 0; binding 2's range is ``r2``)
@@ -693,8 +669,8 @@ class Kernel:
         transfer takes ``_xfer_lock``, which comes first. The tables are
         copied and the counts read back by the recordings themselves."""
         op = 'order_stats'
-        o = self.order_slots
-        p_changes, p_mark, p_dilate, p_hist = o['changes'], o['mark'], o['dilate'], o['hist']
+        p_changes, p_mark, p_dilate, p_hist = (self._require(n, op)
+                                               for n in ('changes', 'mark', 'dilate', 'hist'))
         dev = self.dev
         ndim, n = len(tpb), x_encoded.shape[0]
         pext = [int(e) for e in primal_shape[:ndim]]
@@ -724,29 +700,15 @@ class Kernel:
         image = [self.order_maps[1].buf, self.order_maps[2].buf]
         xe, tb, rb = x_encoded.buffer, self.order_tables.buf, self._order_result[0]
         region = vk.VkBufferCopy()
-        sets: dict = {}   # bindings -> descriptor set, per recording (no push descriptors)
 
         def bind(cmd, pll, b0, b2):
-            if self.push_descriptor is not None:
-                self._push5(cmd, slot, pll, b0, tb, b2, tb)
-                return
-            k = (handle_value(b0), handle_value(b2))
-            ds = sets.get(k)
-            if ds is None:
-                ds = sets[k] = self._order_sets[len(sets)]
-                d0, d1, d2, d3, _ = slot.dbi_items
-                d0.buffer, d1.buffer, d2.buffer, d3.buffer = b0, tb, b2, tb
-                for w in slot.writes:
-                    w.dstSet = ds
-                _vkUpdateDescriptorSets(dev.device, 5, slot.writes, 0, None)
-            _vkCmdBindDescriptorSets(cmd, _COMPUTE, pll, 0, 1, ds.ptr, 0, None)
+            self._push5(cmd, slot, pll, b0, tb, b2, tb)
 
         def hist_groups(total: int) -> int:
             return max(1, min(-(-total // (LOCAL_SIZE_X * 16)), 1024))
 
         def submit(record) -> np.ndarray:
             slot.write_meta(meta)
-            sets.clear()
             cmd = slot.cmd
             _begin(cmd, op, 0)
             record(cmd)
@@ -811,8 +773,7 @@ class Kernel:
 
     def _order_state(self):
         """The order statistics recording slot and the host view of its
-        counts' readback buffer; made on first use with the counts' buffer,
-        and the descriptor sets when there are no push descriptors."""
+        counts' readback buffer; made on first use with the counts' buffer."""
         if self._order_slot is None:
             dev = self.dev
             slot = RingSlot(dev, self.cmd_pool, ORDER_META_INTS, 5, 0)
@@ -823,16 +784,6 @@ class Kernel:
                 | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT)
             self._order_readback = dev.create_host_visible(
                 nbytes, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT, *_READBACK_FLAGS)
-            if self.push_descriptor is None:
-                dsai = vk.VkDescriptorSetAllocateInfo(
-                    sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                    descriptorPool=self.desc_pool, descriptorSetCount=1,
-                    pSetLayouts=self.order_slots['changes'].dsl.ptr)
-                for _ in range(ORDER_SETS):
-                    ds = vk.VkDescriptorSet()
-                    check(vk.vkAllocateDescriptorSets(dev.device, dsai.ref, ds.ref),
-                          'vkAllocateDescriptorSets')
-                    self._order_sets.append(ds)
             self._order_slot = slot
         return self._order_slot, self._order_readback[2][:4 * ORDER_RESULT_INTS].view(np.int32)
 
@@ -865,18 +816,6 @@ class Kernel:
         slot.submit(op, wait=not knobs.async_dispatch())
 
     # ---- lifecycle -------------------------------------------------------------
-
-    def wait_idle(self) -> None:
-        """Drain every submission on the device, keeping recordings.
-
-        Every submission (kernel and transfer) waits on the previous timeline
-        value and signals the next, so reaching ``last_signal`` means all of
-        them retired; vkDeviceWaitIdle adds nothing. Recordings stay valid:
-        signatures key on per-allocation tensor uids and freed tensors are
-        rejected before recording, so none can replay against a freed tensor.
-        """
-        self.dev.wait_idle()
-        self.collect_timestamps()
 
     def collect_timestamps(self) -> None:
         """Read the timestamps of every retired gather or scatter still
@@ -921,8 +860,6 @@ class Kernel:
             vk.vkDestroyPipelineCache(d, self.pipeline_cache, None)
         if self.ts_supported:
             vk.vkDestroyQueryPool(d, self.query_pool, None)
-        if self.desc_pool:
-            vk.vkDestroyDescriptorPool(d, self.desc_pool, None)
         vk.vkDestroyCommandPool(d, self.cmd_pool, None)
 
 

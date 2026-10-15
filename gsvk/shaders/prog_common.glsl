@@ -12,8 +12,8 @@
  *
  * Channels are PROG_K components (the program's) by B groups (meta
  * n_channels / PROG_K, run time). The program runs per group; groups go in
- * chunks, as apply's channels (walk_common.glsl's MAX_CACHED_CH /
- * MAX_REGISTER_CH, whose unit each module states). The jet is the (op,
+ * chunks (walk_common.glsl's MAX_CACHED_CH / MAX_REGISTER_CH, whose unit
+ * each module states). The jet is the (op,
  * component) pairs the gather's program reads: E[e] = (A_op(e) c_comp(e))(x)
  * for e < PROG_JET, one jet per group.
  *
@@ -38,9 +38,7 @@
 #extension GL_EXT_spirv_intrinsics : require
 spirv_execution_mode(capabilities = [4466], 4461, 32);
 
-const int PROG_MAX_OPS = 16;
-const int PROG_MAX_VAR = 4;
-const int PROG_MAX_JET = 64;
+const int PROG_MAX_VAR = 4;    /* distinct pieces a dim */
 const int PROG_MAX_K   = 16;   /* scalars a program reads */
 
 /* PROG_K and PROG_JET are declared by the module before the includes (the
@@ -153,12 +151,12 @@ void prog_load_k(out float Kv[PROG_MAX_K]) {
         Kv[j] = (j < PROG_NK) ? kc[pmeta.kmap[j]] : 0.0;
 }
 
-/* Whether every dim has one variant: the apply meta then describes every
+/* Whether every dim has one variant: the walk meta then describes every
  * piece (coef_offset, degp1), and the program meta's var_off and total are
  * not read. */
 const bool PROG_ONE_VAR = (PROG_NVAR_0 | PROG_NVAR_1) == 0;
 
-/* stage_coefs for every variant (the apply meta describes variant 0 only). */
+/* stage_coefs for every variant (the walk meta describes variant 0 only). */
 void prog_stage_coefs(uint tid) {
     if (PROG_ONE_VAR) {
         stage_coefs(tid);
@@ -248,8 +246,10 @@ ivec2 prog_row(int d, int ix) {
     return ivec2(r, meta.dim[d].coef_offset + r * prog_degp1(d, 0));
 }
 
-/* Primal offset (in channel rows times pstride) of dim d at slot idx:
- * dim_factor's addressing. */
+/* Primal offset (in channel rows times pstride) of dim d at slot idx: table
+ * row = ix mod table_period, cell = ix * stride + table entry, wrapped mod
+ * primal_extent. The wrap resolves without a division unless the cell is
+ * more than one period out of range. */
 int prog_addr(int d, int idx, int ix) {
     int stride_d = (SPEC_STRIDE != 0x7fffffff) ? SPEC_STRIDE : meta.dim[d].stride;
     int tper_d   = (SPEC_TABLE_PERIOD != 0) ? SPEC_TABLE_PERIOD : meta.dim[d].table_period;

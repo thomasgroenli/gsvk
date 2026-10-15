@@ -1,4 +1,4 @@
-"""The functions of gsvk programs (gsvk.Term and gsvk.Map).
+"""The functions of gsvk programs (gsvk.Gather, gsvk.Scatter, gsvk.Map).
 
 Python's operators work on traced values directly: ``+ - * /``, ``**``,
 unary minus, ``abs``, ``round`` (half to even) and the comparisons, which
@@ -8,8 +8,8 @@ evaluate with numpy, with the shaders' semantics (IEEE: a NaN operand
 propagates through min, max and sign, and comparisons with NaN are false;
 round is half to even), so a program can also run on the host.
 
-The tracer (gsvk/_trace.py) differentiates each of them for the fit's
-gradient, hvp and diagonal.
+gsvk.vjp, gsvk.jvp and gsvk.Derivatives differentiate each of them
+(gsvk/ad.py).
 """
 
 from __future__ import annotations

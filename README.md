@@ -1,13 +1,18 @@
 # gsvk
 
-genspline's tuned Vulkan spline kernel (`vulkan_tuned`), driven from
-Python. The GLSL shaders started as the C kernel's and have since been
-reworked (docs/TUNING.md §2.4, §2.5, §8). The host side
-(device setup, pipeline variants, ring slots, recording cache,
-timeline-semaphore dispatch) is a port of `gs/src/kernel_vulkan_tuned.c`
-onto [volkano](https://pypi.org/project/volkano/), a pure-ctypes Vulkan
-binding. Nothing is compiled at install time: the wheel ships
-prebuilt SPIR-V.
+Programmable gather and scatter through tensor-product B-spline bases
+(tpbs) on Vulkan, driven from Python. A program is a Python function,
+traced once and compiled into the kernels as straight-line SPIR-V; the
+kernels walk each sample's stencil, evaluate the bases, and gather from
+or scatter into a coefficient grid. Around them: positions (encode,
+sort), elementwise programs (`Map`), capture and replay, differentiation
+of programs, and a host-side spline layer (knot vectors, spaces,
+`x @ A @ c`, transfers between spaces).
+
+The host side runs on [volkano](https://pypi.org/project/volkano/), a
+pure-ctypes Vulkan binding. Nothing is compiled at install time: the
+wheel ships prebuilt SPIR-V. The kernels began as genspline's tuned
+Vulkan kernel and its C host (`gs/src/kernel_vulkan_tuned.c`).
 
 ```sh
 pip install -e .          # deps: volkano, numpy; needs a Vulkan 1.2 driver
@@ -52,8 +57,7 @@ A gather writes its outputs; to add into one, read it as an input too:
 `gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)` called with
 `ins=[dual]`, `[dual]` as the output and `masked='keep'`. A scatter
 **accumulates** into its output; `accumulate=False` overwrites it, the
-clearing folded into the same submission. gsvk.apply, the kernel these
-replaced, is gone (docs/CORE.md §7.4); docs/GATHER.md has the rest.
+clearing folded into the same submission. docs/GATHER.md has the rest.
 
 Kernel calls return as soon as their work is queued. Reading a result
 (`numpy()`) waits for exactly the work queued before it, so no explicit
@@ -62,7 +66,7 @@ While the GPU is busy, up to four calls are handed to the driver in one
 submission; `gsvk.flush()` submits queued work early (before long host-side
 work, say) without waiting for it.
 
-The sort-layout fast path composes the same way as the C ABI:
+Sorting composes from three primitives:
 
 ```python
 axes = [gsvk.upload_axis(dev, kv) for kv in knot_vectors]
@@ -234,36 +238,25 @@ dot([], [p, ap], k=S, at={'out': 3})                  # S[3] = sum p ap (double-
 
 `dev.capture()` records a block of calls into one command buffer, run when
 the block exits; `replay()` issues them again in one submission. A replay
-acts as re-issuing the calls: it relinearises a fit whose inputs moved, and
-refreshes bases that changed (docs/CAPTURE.md):
+acts as re-issuing the calls: it refreshes bases that changed, and a
+client's own state follows through `before_replay` / `after_replay` hooks
+(docs/CAPTURE.md):
 
 ```python
 with dev.capture() as cg:                             # one CG solve
     for _ in range(24):
-        fit.hvp(p, Ap, accumulate=False)
-        update([x, r, z], [x, r, p, Ap, d], k=S, at=slots)
+        tangent(tpbs, x, p, [y], ins=[saved])         # a gsvk.Gather
+        product(tpbs, x, Ap, ins=[saved, y], accumulate=False)   # a gsvk.Scatter
+        update([x, r, z], [x, r, p, Ap, d], k=S, at=slots)       # a gsvk.Map
         ...
 cg.replay()                                           # the same calls, one submit
 ```
 
-| C ABI (`gs_kernel_vtable`)         | gsvk                                                  |
-|------------------------------------|-------------------------------------------------------|
-| `gs_axis` / `gs_axes`              | `gsvk.Axis` / a list of them                          |
-| `gs_basis_1d` / `gs_tpb`           | `gsvk.Basis1D` / a list of them                       |
-| `ntm_tensor` on the Vulkan platform| `gsvk.Tensor` (device-local, float32, int32 or ENCODED) |
-| `apply`                            | the identity `gsvk.Gather` / `gsvk.Scatter` (above)    |
-| `encode`, `histogram`, `permute`   | same names, module-level functions                    |
-| `wait_idle`, `release`             | `gsvk.wait_idle()`, `gsvk.release()`                  |
-| (none)                             | `gsvk.flush()`: submit queued work without waiting    |
-| `gs_encode_host`, cpu_naive        | `gsvk.KnotVector.encode` (the encode oracle), `gsvk.reference.apply` (numpy oracle) |
-| genspline `compute_bspline`, `compute_ispline`, `Basis.dx`, `Basis.integral` | `gsvk.bspline`, `gsvk.ispline`, `Space1D.dx`, `Space1D.integral`; scalar oracles in `gsvk.reference` |
-| genspline `Matrix` / `BoundMatrix` | `x @ A` (`gsvk.SpaceMatrix`), `A @ c` (`gsvk.Spline`)  |
-| `NTM_ERR_NDIM` / `_SHAPE` / `_INVALID` / `_DEVICE_MISMATCH` | `NdimError` / `ShapeError` / `InvalidError` / `DeviceMismatchError` |
-
-Every `GS_VK_TUNED_*` knob from the C kernel works under the same name,
-with the same default except `GS_VK_TUNED_ASYNC` (on here; see below).
-[docs/TUNING.md](docs/TUNING.md) has the table, the measurements behind
-each default, and the driver-quirk notes.
+The `GS_VK_TUNED_*` environment variables override the tuning defaults
+and a few runtime behaviours (async dispatch, the tensor pool, the
+transfer queue). [docs/TUNING.md](docs/TUNING.md) §5 has the table, and
+the rest of it the measurements behind each default and the driver-quirk
+notes.
 
 ## Threads and multiple GPUs
 
@@ -273,8 +266,9 @@ each default, and the driver-quirk notes.
 - **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`, `fill_`,
   `copy_`) and `wait_idle` wait outside the device lock, so a large
   `numpy()` in one thread does not stall another thread's kernel calls. On
-  an RTX 3090, an async loop of gsvk.apply calls went from 25–28k to 56–60k calls/s
-  next to a thread reading 16 MB in a loop.
+  an RTX 3090, an async loop of interpolation calls (then `gsvk.apply`)
+  went from 25–28k to 56–60k calls/s next to a thread reading 16 MB in a
+  loop.
 - **Sync mode.** With `GS_VK_TUNED_ASYNC=0`, kernel calls wait under the
   lock. With two threads, waiting outside it measured 0–26% slower for
   30–40 µs calls, and neither reliably better nor worse for longer ones.
@@ -288,28 +282,24 @@ each default, and the driver-quirk notes.
   calls. That made sync calls 31–73× slower in the audit.
   `sys.setswitchinterval(1e-4)` restores most of the rate.
 
-## Differences from the C kernel
+## Runtime behaviour
 
 - **Asynchronous by default, no `stream` argument.** Kernel calls return once
-  their work is submitted; the C kernel waits for the GPU after every call.
-  `GS_VK_TUNED_ASYNC=0` restores that. Reads need no `wait_idle()` in either
-  mode (next bullet). A GPU error such as device loss surfaces at the next
-  call that waits rather than at the call that caused it.
+  their work is submitted. `GS_VK_TUNED_ASYNC=0` waits for the GPU after
+  every call. Reads need no `wait_idle()` in either mode (next bullet). A
+  GPU error such as device loss surfaces at the next call that waits rather
+  than at the call that caused it.
 - **Submissions are ordered.** Each submission on a device, including tensor
   transfers, waits on the previous one's timeline value, so a transfer sees
-  every kernel call before it. This also closes an ordering gap the C
-  kernel's async mode left open: back-to-back submissions had no memory
-  dependency between them.
-- **Recording-cache key.** For ndim > 1 the C signature omitted the per-dim
-  coefficient and table source tensors. Swapping in a different basis with
-  the same shapes replayed stale copies (reproduced: 0.75 relative error).
-  gsvk keys on per-allocation tensor ids instead of `VkBuffer` handles, which
-  the driver can recycle, and includes the sources.
-  `RecordingCache.test_swapped_basis_tensors_rerecord` covers this.
+  every kernel call before it, with a full memory dependency.
+- **Recording cache.** A call's recording is replayed while its tensors and
+  arguments are the same. The key is per-allocation tensor ids (never
+  reused), not `VkBuffer` handles, which the driver can recycle, and
+  includes every basis tensor: swapping in a different basis with the same
+  shapes re-records (`RecordingCache.test_swapped_basis_tensors_rerecord`).
 - **Aligned table sub-range.** For ndim > 1, the table region of the
-  concat buffer starts at a multiple of `minStorageBufferOffsetAlignment`.
-  The C kernel bound it at the raw end of the coefs, which violates the
-  spec. NVIDIA and llvmpipe tolerate it today.
+  concat buffer starts at a multiple of `minStorageBufferOffsetAlignment`,
+  as the spec requires.
 - **Pooled tensor memory.** Tensors are carved from a caching allocator
   (`gsvk/_pool.py`) instead of one `vkAllocateMemory` each, which cost
   0.4–1 ms of host time per allocation or free on NVIDIA. Up to 1 MiB they
@@ -320,13 +310,11 @@ each default, and the driver-quirk notes.
   driver, and `GS_VK_TUNED_POOL=0` allocates per tensor as before.
 - **Dispatch-size check.** Encode-family dispatches that would exceed
   `maxComputeWorkGroupCount[0]` raise instead of submitting.
-- **`GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR`** is new. It behaves as a device
-  without push descriptors, which the gather, the scatter and the encode
-  family need.
-- Device/extension setup (ntm's `platform_vulkan.c`) lives in
-  `gsvk/device.py`. The probed extensions and features are the same:
-  timeline semaphores, std430 UBOs, atomic float, push descriptors (the
-  performance query went with apply's profiler).
+- **Device requirements.** Vulkan 1.2 with timeline semaphores, std430
+  uniform buffers and `VK_KHR_push_descriptor`, which every kernel needs
+  (without it they raise `UnsupportedError`;
+  `GS_VK_TUNED_FORCE_NO_PUSH_DESCRIPTOR` behaves as such a device). Float
+  atomics and subgroup operations are used where present (TUNING §4).
 
 ## Layout
 
@@ -334,8 +322,11 @@ each default, and the driver-quirk notes.
 gsvk/__init__.py   public API
 gsvk/device.py     instance and device registry, Device (queue, timeline, transfers,
                    locks, graveyard), Tensor
+gsvk/errors.py     the exception types
+gsvk/encoded.py    ENCODED, pack_encoded, unpack_encoded
 gsvk/kernel.py     public encode / histogram / permute / flush / wait_idle / release
 gsvk/_kernel.py    Kernel: recording and concat caches, order statistics, the scatter's build
+gsvk/order.py      order_stats / OrderStats: sample-order statistics (docs/ORDER.md)
 gsvk/_pipeline.py  shader modules (chosen by declared subgroup ops), PipelineSlot,
                    pipeline disk cache and statistics
 gsvk/_ring.py      RingSlot, kernel-wide scratch, prebound commands, barriers
@@ -353,7 +344,7 @@ gsvk/_spirv.py     programs written into the gather, scatter and map modules as 
 gsvk/ops.py        the program language's functions
 gsvk/capture.py    Capture: calls recorded into one command buffer and replayed (docs/CAPTURE.md)
 gsvk/knobs.py      GS_VK_TUNED_* env knobs and the default pickers
-gsvk/validate.py   gs_validate port
+gsvk/validate.py   input validation of the encode family and of tpbs
 gsvk/basis.py      Axis, Basis1D, identity tables, bucket_count
 gsvk/reference.py  float64 oracles: A(x) (apply, cpu_naive), gather, scatter; the builder oracles
 gsvk/_reference_builders.py  scalar builder oracles: bspline, ispline, dx, integral
@@ -391,4 +382,5 @@ atomic capability and has one build; the scatter also builds with
 (`_grp`), and in their combinations; `scripts/build_shaders.py` lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
 committed SPIR-V byte for byte, which `tests/test_shaders.py` checks; 15.1
 builds `scan_add` differently. CI (`.github/workflows/ci.yml`) runs
-ruff and the suite on lavapipe with Python 3.10 and 3.14.
+ruff and the suite on lavapipe with Python 3.14 (`requires-python` is
+3.10, which the code parses on but CI no longer runs).

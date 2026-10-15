@@ -16,9 +16,10 @@ Gauss–Newton CG) are clients in their own package (the architecture split of
 - **Knot refinement**, `KnotVector.refine`, and **tensor views**,
   `Tensor.view`.
 
-What a client also needs is already a gsvk primitive: `Fit.diagonal` for
-level diagonals, `Map` for divisions, sums and max reductions, and
-`dev.capture()` to record a whole preconditioner apply.
+What a client also needs is already a gsvk primitive: a `Scatter` with a
+squaring tap for level diagonals (rowsolve's `Fit.diagonal` is one), `Map`
+for divisions, sums and max reductions, and `dev.capture()` to record a
+whole preconditioner apply.
 
 ## 1. What a client builds
 
@@ -35,7 +36,7 @@ diagonal of the same rows rebuilt on level `l`'s space, at coefficients 0.
 | Level spaces | the builders on `kv.refine()` chains (§5) |
 | `P_l`, exact or approximate | `gsvk.prolongation`, `gsvk.projection`, `@`, `prune` (§3) |
 | `P_lᵀ r`, `P_l y` on `(*shape, n_ch)` tensors | `Kron.T.apply`, `Kron.apply` (§4) |
-| `d_l` | `Fit.diagonal` on terms built on level `l`'s space |
+| `d_l` | a squaring-tap `Scatter` (rowsolve's `Fit.diagonal`) on terms built on level `l`'s space |
 | `max d_l`, the division, the sum | `gsvk.Map` (max reduction, elementwise) |
 | One apply per CG iteration | `dev.capture()` |
 
@@ -176,8 +177,8 @@ n_ch)`:
 - `gsvk.prolongation(A_coarse, A_fine)` and `gsvk.projection` on two `Space`s
   return a `Kron` of the per-dim matrices.
 
-**Implementation: one gather per non-identity axis** (the identity program,
-gsvk.apply until CORE.md §7.4). The axis
+**Implementation: one gather per non-identity axis** (the identity
+program). The axis
 matrix is the basis of its axis: constant pieces (`degp1 = 1`) holding the
 row's weights, an absolute-column table, stride 0.
 - **The axes before the active one** are merged into one sample dimension

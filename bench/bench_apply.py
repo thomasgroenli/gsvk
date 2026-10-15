@@ -55,7 +55,8 @@ import gsvk  # noqa: E402
 from gsvk import knobs  # noqa: E402
 from gsvk import reference as ref  # noqa: E402
 from gsvk import _identity  # noqa: E402
-from gsvk._kernel import RING_SIZE, kernel_for  # noqa: E402
+from gsvk._kernel import kernel_for  # noqa: E402
+from gsvk._progkernel import PROG_RECORDINGS  # noqa: E402
 from gsvk._progkernel import prog_kernel_for  # noqa: E402
 
 EXTENT = {1: 1000, 2: 64, 3: 16, 4: 8}
@@ -191,7 +192,7 @@ def timed(dev, fn, args, warm_s: float) -> list[float]:
     """Per-repeat mean seconds per call; each repeat ends with a timeline drain."""
     end = time.perf_counter() + warm_s
     calls = 0
-    while calls < RING_SIZE or time.perf_counter() < end:
+    while calls < PROG_RECORDINGS or time.perf_counter() < end:
         fn()
         calls += 1
     dev.wait_idle()
@@ -214,7 +215,7 @@ def gpu_times(dev, fn, calls: int) -> list[float]:
         return []
     k.timestamps = True
     try:
-        for _ in range(RING_SIZE):  # re-record every slot with timestamps
+        for _ in range(PROG_RECORDINGS):  # re-record every slot with timestamps
             fn()
         gsvk.wait_idle(dev)
         k.gpu_times.clear()

@@ -1,4 +1,4 @@
-"""Devices and tensors — the Python stand-in for ntm's Vulkan platform.
+"""Devices and tensors: the Vulkan instance, devices, queues and memory.
 
 A :class:`Device` owns one logical VkDevice, its compute queue, and a
 timeline semaphore shared by every submission on that queue (tensor
@@ -215,7 +215,7 @@ def _nan_preserve32(phys) -> bool:
 
 
 def _pick_queue_family(phys) -> int:
-    """First compute-or-transfer family, preferring compute+graphics (ntm's rule)."""
+    """First compute-or-transfer family, preferring compute+graphics."""
     n = vk.uint32()
     vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, n.ref, None)
     props = (vk.VkQueueFamilyProperties * n.value)()
@@ -286,8 +286,8 @@ class Device:
         self._families = ((vk.uint32 * 2)(self.queue_family, self.xfer_family)
                           if self.xfer_family is not None else None)
 
-        # Optional extensions worth opting into — same probe as ntm:
-        # atomic-float scatter, push descriptors.
+        # Optional extensions worth opting into: atomic-float scatter, push
+        # descriptors.
         exts = _extension_names(phys)
         self.sm_count = _sm_count(phys, exts)
         af = vk.VkPhysicalDeviceShaderAtomicFloatFeaturesEXT(
@@ -511,12 +511,6 @@ class Device:
                     return i
         raise InvalidError(f'no memory type with flags {wants[-1]:#x} in mask {type_bits:#x}')
 
-    def create_buffer(self, size: int, usage: int, *flags: int):
-        """Create and bind a buffer on the first memory type matching ``flags``
-        (see find_memory_type); returns ``(VkBuffer, VkDeviceMemory)``."""
-        buf, mem, _ = self._create_buffer(size, usage, *flags)
-        return buf, mem
-
     def buffer_info(self, size: int, usage: int, shared: bool = False):
         """VkBufferCreateInfo; ``shared`` = usable from both queues (tensors,
         with the transfer queue on)."""
@@ -530,7 +524,9 @@ class Device:
         return bci
 
     def _create_buffer(self, size: int, usage: int, *flags: int, shared: bool = False):
-        """create_buffer, also returning the chosen memory type's property flags."""
+        """Create and bind a buffer on the first memory type matching ``flags``
+        (see find_memory_type); returns ``(VkBuffer, VkDeviceMemory, the chosen
+        memory type's property flags)``."""
         bci = self.buffer_info(size, usage, shared)
         buf = vk.VkBuffer()
         check(vk.vkCreateBuffer(self.device, bci.ref, None, buf.ref), 'vkCreateBuffer')
@@ -1259,7 +1255,7 @@ class Tensor:
         self.shape = shape
         self.dtype = dtype
         self.nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
-        # Row-major element strides, as ntm_tensor.strides.
+        # Row-major element strides.
         strides, acc = [], 1
         for s in reversed(shape):
             strides.append(acc)

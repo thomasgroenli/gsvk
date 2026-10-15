@@ -1,14 +1,13 @@
 """Public kernel entry points: encode, histogram, permute, flush, wait_idle
 and release (the walks through tpbs are gsvk.Gather / gsvk.Scatter,
-gsvk/gather.py). The encode family began as a port of
-gs/src/kernel_vulkan_tuned.c, with the same numerical contract
-(``gsvk.reference`` is the oracle).
+gsvk/gather.py). ``gsvk.KnotVector.encode`` and ``gsvk.reference`` are
+the oracles.
 
 Each call validates its inputs under the device lock and hands off to the
 device's :class:`~gsvk._kernel.Kernel`. The rest of the host side lives in:
 
-  - ``_kernel``: Kernel (the C ``device_cache``), the recording and concat
-    caches, order statistics;
+  - ``_kernel``: Kernel, the recording and concat caches, order
+    statistics;
   - ``_pipeline``: shader modules, PipelineSlot, the pipeline disk cache,
     pipeline statistics;
   - ``_ring``: RingSlot, kernel-wide scratch, prebound commands and barriers;

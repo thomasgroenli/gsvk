@@ -153,7 +153,7 @@ class PipelineSlot:
         self.variants[spec] = pipe
         if self.stats_fns and knobs.debug_enabled():
             for i, st in enumerate(self.stats(spec)):
-                print(f'[vk_tuned] pipeline {self.name} spec={spec} exe={i}: '
+                print(f'[gsvk] pipeline {self.name} spec={spec} exe={i}: '
                       + ', '.join(f'{k}={v}' for k, v in st.items()), file=sys.stderr)
         return pipe
 
@@ -237,7 +237,7 @@ def _load_pipeline_cache(dev: Device):
     if vk.vkCreatePipelineCache(dev.device, pcci.ref, None, pc.ref) is not vk.VK_SUCCESS:
         pc = vk.VkPipelineCache()  # VK_NULL_HANDLE is a legal "no cache"
     if directory:
-        log.info('[vk_tuned] device %d: pipeline cache %s (%s)', dev.index,
+        log.info('[gsvk] device %d: pipeline cache %s (%s)', dev.index,
                  'active' if pc else 'create failed', 'loaded prior blob' if blob else 'fresh')
     return pc
 
@@ -260,7 +260,7 @@ def _save_pipeline_cache(dev: Device, pc) -> None:
             f.write(buf.raw[:n.value])
         os.replace(tmp, path)
     except OSError as e:
-        log.warning('[vk_tuned] pipeline cache: write to %s failed: %s', path, e)
+        log.warning('[gsvk] pipeline cache: write to %s failed: %s', path, e)
         try:
             os.remove(tmp)
         except OSError:
