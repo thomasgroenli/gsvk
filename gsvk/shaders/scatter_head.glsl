@@ -4,32 +4,20 @@
  * walk_common.glsl and declares its own binding 2 next;
  * scatter_ops.glsl follows. */
 
-/* Adjoint atomic-add aggregator. Picker-chosen by the host based on
- * n_channels (and disabled entirely when the device doesn't expose
- * the required subgroup features — see host's subgroup_caps_ok).
+/* CLUSTER_ADD (the grouped build; the host sets it from the samples'
+ * measured order, gsvk/knobs.py cluster_add_default, docs/ORDER.md §4.1):
  *
- *   0: plain per-lane atomic_add. The L2 atomic unit aggregates same-
- *      address lane writes in hardware. Lowest per-call overhead;
- *      preferred when cells span enough cache lines that the unit can
- *      dispatch its per-warp writes across ports in parallel.
+ *   0: per-lane atomic_add. The L2 atomic unit aggregates same-address
+ *      lane writes in hardware.
+ *   1: the subgroup's samples are classified by cell once per chunk
+ *      (scatter_classify.glsl), and the lanes that share an address sum
+ *      their values (shuffle trees, subgroupAdd, the runs' segmented
+ *      scan) before one atomic (scatter_group, scatter_runs). Always
+ *      math-correct: aggregation is keyed on the address.
  *
- *   1: software fast-path detects warp-uniform `primal_base` via
- *      subgroupBroadcastFirst + subgroupAll; on the uniform-warp case,
- *      folds 32 lane atomics into 1 atomic of the warp sum via
- *      subgroupAdd + leader-only write. Boundary warps (lanes spanning
- *      two buckets at a sort-permutation boundary) fall through to
- *      per-lane atomic. Always math-correct because aggregation is
- *      keyed on the address, not the warp position.
- *
- * The mechanism that lets mode 1 beat mode 0 isn't reducing the
- * number of writes — both produce the same set of cell updates. It's
- * that HW aggregation has a non-trivial identify-and-reduce stage in
- * the L2 atomic unit's pipeline; mode 1 moves that reduction onto
- * the SM's dedicated subgroup-reduction tree, so the L2 unit sees
- * 1-wide atomic requests instead of 32-wide aggregation requests and
- * skips the identify-and-reduce stage entirely. The default rule
- * (gsvk/knobs.py cluster_add_default) reads the samples' measured order
- * (docs/ORDER.md §4.1; TUNING §1.11). */
+ * Both make the same cell updates; 1 moves the identify-and-reduce stage
+ * of the L2 atomic unit's pipeline onto the SM, so the unit sees 1-wide
+ * requests instead of 32-wide aggregations (TUNING §1.11). */
 layout(constant_id = 6) const int CLUSTER_ADD = 0;
 
 /* SG_FULL (grouped builds, with CLUSTER_ADD): the host dispatches whole
@@ -57,7 +45,7 @@ const uint LANES_WG = WG_SIZE;
 
 /* The sample a lane holds in slot k, for prog_samples.glsl in
  * main() (chunk_base, tid). */
-#ifdef SG_GROUP
+#ifndef NO_SUBGROUP
 /* With CLUSTER_ADD a lane's TILE_K samples are adjacent, so a subgroup holds
  * TILE_K x its size consecutive samples: a K=2 subgroup spans 64 samples
  * rather than two runs a workgroup apart, and classifies as one or two

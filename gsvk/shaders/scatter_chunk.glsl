@@ -98,7 +98,7 @@
             }
             /* No `continue` for invalid lanes: the scatter may run subgroup
              * ops and masks them itself (their values are zero). */
-#ifdef SG_GROUP
+#ifndef NO_SUBGROUP
             if (grp == GRP_ONE || grp == GRP_TWO) {
                 if (PROG_TAP_LINEAR != 0)
                     scatter_group(uint(ch_base), nch, dv, weight, prim, inA, inB, grp == GRP_TWO,

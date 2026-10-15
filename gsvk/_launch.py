@@ -508,16 +508,15 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     wg = knobs.wg_size_value(ndim, adjoint, reg >= mcc)
     spc = n / max(1, math.prod(field.shape[:ndim]))
     if adjoint:
-        cluster_add = knobs.cluster_add_env_decision(C)
-        if cluster_add is None:
-            # From the samples' measured order (docs/ORDER.md §4.1).
-            pairs, changes, _, _ = pk.order_stats(b0, x, field, ())
-            cluster_add = knobs.cluster_add_default(C, changes / pairs if pairs else 1.0,
-                                                    pk.group_reduce, pk.subgroup_size)
-        if not pk.cluster_add_ok:
-            cluster_add = 0
-        tk = knobs.tile_k_value(ndim, bool(cluster_add) and pk.group_reduce, C, spc,
-                                2 * pk.subgroup_size)
+        cluster_add = 0
+        if pk.group_reduce:                          # CLUSTER_ADD: the grouped build
+            cluster_add = knobs.cluster_add_env_decision(C)
+            if cluster_add is None:
+                # From the samples' measured order (docs/ORDER.md §4.1).
+                pairs, changes, _, _ = pk.order_stats(b0, x, field, ())
+                cluster_add = knobs.cluster_add_default(C, changes / pairs if pairs else 1.0,
+                                                        pk.subgroup_size)
+        tk = knobs.tile_k_value(ndim, bool(cluster_add), C, spc, 2 * pk.subgroup_size)
         # The general tap's G and values per register group: K 1 past the budget.
         if not prog._tap_linear and knobs._tile_k_env() is None \
                 and tk * (mcc // K) * (prog._n_g + K) > REG_BUDGET:
@@ -571,8 +570,8 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
              prog_merge=merge if adjoint else 0, prog_mask_zero=int(mask_zero),
              **pack_prog_tables(opvar, vdeg), **prog._fixed)
     if adjoint:
-        v['sg_full'] = knobs.full_subgroups(wg, pk.subgroup_size, cluster_add, pk.group_reduce)
-        v['runs'] = knobs.runs_scatter(cluster_add, pk.group_reduce, tk, spc, pk.subgroup_size)
+        v['sg_full'] = knobs.full_subgroups(wg, pk.subgroup_size, cluster_add)
+        v['runs'] = knobs.runs_scatter(cluster_add, tk, spc, pk.subgroup_size)
     check_resources(pk, v, unit, kind)
     p.variant = v
     p.pipe = prog._slot(pk).get(tuple(v[f] for f in PROG_CALL_SPEC_FIELDS))

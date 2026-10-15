@@ -17,7 +17,7 @@ void main() {
     const int  split_slot  = int(tid % SPLIT_CS);
     const int  st0         = split_slot % COMBO_SPLIT0;
     const int  st1         = split_slot / COMBO_SPLIT0;
-#ifdef SG_GROUP
+#if defined(WALK_SCATTER) && !defined(NO_SUBGROUP)
     bool sg_full = CLUSTER_ADD != 0
                 && subgroupBallotBitCount(subgroupBallot(true)) == gl_SubgroupSize;
 #endif

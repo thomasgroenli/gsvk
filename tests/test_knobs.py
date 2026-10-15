@@ -119,32 +119,29 @@ class Knobs(unittest.TestCase):
             self.assertEqual(f(4, True, 4, 1.0), 3)
 
     def test_cluster_add_policy(self):
-        f = knobs.cluster_add_default   # (n_channels, change_rate, grouped, subgroup)
+        f = knobs.cluster_add_default   # (n_channels, change_rate, subgroup)
         thr = knobs.CA_MAX_CHANGE_RATE
         with mock.patch.dict(os.environ):
             os.environ.pop('GSVK_CA_MAX_CHANGE', None)
             reset_knobs()
             try:
-                self.assertEqual((f(4, thr, True), f(4, thr + 0.01, True)), (1, 0))
-                self.assertEqual((f(4, 0.0, True), f(4, 1.0, True)), (1, 0))   # sorted dense; random
+                self.assertEqual((f(4, thr), f(4, thr + 0.01)), (1, 0))
+                self.assertEqual((f(4, 0.0), f(4, 1.0)), (1, 0))   # sorted dense; random
                 # Sorted uniform input at 0.5 samples per cell sits at the threshold.
                 self.assertAlmostEqual(thr, (1 - math.exp(-0.5)) / 0.5, places=2)
-                self.assertEqual((f(4, 1 / 64, True, 64), f(4, 1 / 32, True, 64)), (1, 0))
-                p = knobs.CA_MAX_CHANGE_RATE_PLAIN
-                self.assertEqual((f(4, p), f(4, p * 1.01)), (1, 0))
-                self.assertEqual(f(257, 0.0, True), 0)
+                self.assertEqual((f(4, 1 / 64, 64), f(4, 1 / 32, 64)), (1, 0))
+                self.assertEqual(f(257, 0.0), 0)
             finally:
                 reset_knobs()
         for env, want in (('1', (1, 1)), ('0.5', (1, 0)), ('0', (0, 0))):
             with self.subTest(env=env), self.knob_env({'GSVK_CA_MAX_CHANGE': env}):
-                self.assertEqual((f(4, 0.4, True), f(4, 0.6, True)), want)
+                self.assertEqual((f(4, 0.4), f(4, 0.6)), want)
 
     def test_runs_policy(self):
-        f = knobs.runs_scatter   # (cluster_add, grouped, tile_k, samples_per_cell, subgroup)
-        self.assertEqual([f(1, True, 1, s, 32) for s in (0.5, 32, 33)], [1, 1, 0])
-        self.assertEqual(f(1, True, 1, 16, 8), 0)      # past an 8-lane subgroup's worth
-        self.assertEqual((f(0, True, 1, 4, 32), f(1, False, 1, 4, 32), f(1, True, 2, 4, 32)),
-                         (0, 0, 0))
+        f = knobs.runs_scatter   # (cluster_add, tile_k, samples_per_cell, subgroup)
+        self.assertEqual([f(1, 1, s, 32) for s in (0.5, 32, 33)], [1, 1, 0])
+        self.assertEqual(f(1, 1, 16, 8), 0)      # past an 8-lane subgroup's worth
+        self.assertEqual((f(0, 1, 4, 32), f(1, 2, 4, 32)), (0, 0))
 
     def test_max_workgroups_policy(self):
         """The device's limit, or GSVK_MAX_WGS below it."""
@@ -191,13 +188,12 @@ class Knobs(unittest.TestCase):
             self.assertEqual(knobs.l2_bytes('llvmpipe'), 64 * mib)
 
     def test_full_subgroups_policy(self):
-        f = knobs.full_subgroups   # (wg_size, subgroup_size, cluster_add, grouped)
-        self.assertEqual(f(96, 32, 1, True), 1)
-        self.assertEqual(f(48, 32, 1, True), 0)    # a partial last subgroup
-        self.assertEqual(f(96, 32, 0, True), 0)    # no grouped scatter to specialize
-        self.assertEqual(f(96, 32, 1, False), 0)
-        self.assertEqual(f(96, 4, 1, True), 0)     # too narrow for the two-cell tree
-        self.assertEqual(f(64, 64, 1, True), 1)
+        f = knobs.full_subgroups   # (wg_size, subgroup_size, cluster_add)
+        self.assertEqual(f(96, 32, 1), 1)
+        self.assertEqual(f(48, 32, 1), 0)    # a partial last subgroup
+        self.assertEqual(f(96, 32, 0), 0)    # no grouped scatter to specialize
+        self.assertEqual(f(96, 4, 1), 0)     # too narrow for the two-cell tree
+        self.assertEqual(f(64, 64, 1), 1)
 
     def test_fallbacks(self):
         for env in ({'GSVK_FORCE_CAS': '1'}, {'GSVK_FORCE_NO_SUBGROUP': '1'}):

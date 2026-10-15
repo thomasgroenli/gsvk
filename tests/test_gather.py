@@ -652,7 +652,7 @@ class Knobs(unittest.TestCase):
             ({T + 'WG_SIZE': '128', T + 'TILE_K': '2'}, ()),
             ({T + 'FORCE_CAS': '1'}, ()),
             ({T + 'FORCE_NO_SUBGROUP': '1'}, ()),
-            ({T + 'GROUP_REDUCE': '0'}, ()),
+            ({T + 'GROUP_REDUCE': '1'}, ()),        # the grouped build on CPU devices too
             ({T + 'SMEM_CAP': '0'}, ()),
             ({T + 'MAX_CACHED_CH': '6', T + 'MAX_REGISTER_CH': '2', T + 'WG_SIZE': '64'},
              ('smem',)),

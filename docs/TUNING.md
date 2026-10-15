@@ -773,9 +773,9 @@ win without crossing the noisy region.
 are module-wide, so gsvk picks the scatter module by the subgroup
 operations it declares (`required_subgroup_ops`) against the device's
 `VkPhysicalDeviceSubgroupProperties` on the compute stage: `_grp`
-(basic + vote + arithmetic + ballot + shuffle), then the plain module
-(basic + vote + arithmetic), then `_nosg`, which declares none. Under
-`_nosg` CLUSTER_ADD is forced to 0 and the adjoint uses plain per-lane
+(basic + vote + arithmetic + ballot + shuffle) where the device has them
+and `knobs.group_reduce` allows it (GPUs), else `_nosg`, which declares
+none. Under `_nosg` CLUSTER_ADD is 0 and the adjoint uses per-lane
 atomic_add. Vulkan 1.1+ guarantees basic subgroup support on compute,
 but the other feature bits are device-optional; modern discrete GPUs
 have them all.
@@ -907,13 +907,13 @@ and CAS builds had 0 failures with CLUSTER_ADD in 4,720 pipeline variants.
 Those include every shape the old tile guard refused. The unmodified shader
 failed 13 cases in the same harness, and every failing pipeline had the
 faulty guard.
-With that, `knobs.cluster_add_allowed` allows CLUSTER_ADD at
-every tile shape for the grouped module.
+With that, CLUSTER_ADD is allowed at every tile shape for the grouped
+module.
 
-The plain module's per-atomic probe is `subgroupMin(i) == subgroupMax(i)`.
-Without shuffle it has no masked way to fetch the leader's address, so
-CLUSTER_ADD stays off for it on NVIDIA (by vendor ID). It is the CPU
-default, and a GPU loads it only with `GSVK_GROUP_REDUCE=0`.
+The plain module probed per atomic with `subgroupMin(i) == subgroupMax(i)`;
+without shuffle it had no masked way to fetch the leader's address, so
+CLUSTER_ADD stayed off for it on NVIDIA. It was removed on 2026-10-15 (CORE
+§7.7): CPU devices and `GSVK_GROUP_REDUCE=0` load `_nosg`, per-lane atomics.
 Skipped samples (NaN rows, the buffer tail) carry defined values
 everywhere, because undefined ones changed results between identical calls.
 
@@ -934,7 +934,7 @@ Held as bitmasks, the grouped module was exact over TILE_K 2–3 × WG
 cost 1.7–6% on the grouped adjoint.
 `tests/test_subgroups.py::test_boundary_group_across_slots` keeps the
 pattern. Full bitmasks, including `valid` / `in_range`, made the plain
-module worse, so those stay `bool` arrays.
+module (since removed) worse, so those stay `bool` arrays.
 
 The fault came back with the combo-loop work of §2.5, at a tile inside the guard.
 - **Configuration:** TILE_K 2, WG 128, 16-channel chunks, the dim-0 factor cache forced on, 2D with ~7 samples per cell.
@@ -947,8 +947,7 @@ The fault came back with the combo-loop work of §2.5, at a tile inside the guar
 the samples' change rate, the share of consecutive samples in different
 cells (`gsvk.order_stats`, docs/ORDER.md §3), is at most
 `CA_MAX_CHANGE_RATE` = 0.79 (`knobs.py`), with `n_channels ≤ 256`.
-Subgroups wider than 32 lanes need 1 / subgroup size. The plain module keeps
-1/32. 0.79 is sorted uniform input at 0.5 samples per cell,
+Subgroups wider than 32 lanes need 1 / subgroup size. 0.79 is sorted uniform input at 0.5 samples per cell,
 (1 − e^−0.5) / 0.5, where the threshold was calibrated; below that density
 runs are too short for the runs class. At 0.2–0.3 per cell (change rate
 0.86–0.91) CLUSTER_ADD on costs 10% in 3D, while 1D, 2D and 4D still gain
@@ -1654,9 +1653,9 @@ cache is the deterministic check now (§9.8).
 | `GSVK_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GSVK_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
 | `GSVK_CA_MAX_NCH` | unset (occupancy-aware default) | ≥ 0 | Force CLUSTER_ADD on for `n_channels ≤` the value, off above it; 0 disables it everywhere. See §1.11 |
-| `GSVK_CA_MAX_CHANGE` | 0.79 with the grouped module (1 / subgroup size past 32 lanes), 1/32 with the plain one | ≥ 0, a float | *New in gsvk.* Change rate (`gsvk.order_stats`) up to which the default turns CLUSTER_ADD on; 1 turns it on everywhere (`n_channels ≤ 256`). `GSVK_CA_MAX_NCH` takes precedence. See §1.11 |
-| `GSVK_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped scatter module (`_grp`) where the device supports subgroup shuffle and ballot. See §1.11 |
-| `GSVK_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe, forcing CLUSTER_ADD = 0. See §1.11 |
+| `GSVK_CA_MAX_CHANGE` | 0.79 (1 / subgroup size past 32 lanes) | ≥ 0, a float | *New in gsvk.* Change rate (`gsvk.order_stats`) up to which the default turns CLUSTER_ADD on; 1 turns it on everywhere (`n_channels ≤ 256`). `GSVK_CA_MAX_NCH` takes precedence. See §1.11 |
+| `GSVK_GROUP_REDUCE` | on for GPUs, off for CPU devices | `0`, `1` | *New in gsvk.* Load the grouped scatter module (`_grp`) where the device supports subgroup shuffle and ballot, else `_nosg` (per-lane atomics, no CLUSTER_ADD). See §1.11 |
+| `GSVK_FORCE_NO_SUBGROUP` | unset | any value enables | Fail the subgroup probe: the `_nosg` build, CLUSTER_ADD = 0. See §1.11 |
 | `GSVK_FORCE_NO_PUSH_DESCRIPTOR` | unset | any value enables | *New in gsvk.* Behave as a device without `VK_KHR_push_descriptor`: every kernel raises `UnsupportedError`. |
 
 ## 6. Test matrix
@@ -1693,7 +1692,8 @@ cache is the deterministic check now (§9.8).
   device is planned separately.
 - **NVIDIA subgroupMin / subgroupMax miscompile (gsvk)**: §1.11 describes
   the cause and the workaround. Re-check newer drivers with the SASS scan
-  there. Once fixed, the plain module can have CLUSTER_ADD on NVIDIA again.
+  there. No build uses an integer subgroup reduction any more (the plain
+  module, the last one, was removed: CORE §7.7).
 - **Density (gsvk)**: the adjoint's regime turns on samples per cell
   (§1.1, §1.4, §1.11). Open:
   - **The sparse floor.** After the runs class the adjoint is still about

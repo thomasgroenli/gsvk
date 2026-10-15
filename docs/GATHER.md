@@ -279,7 +279,7 @@ were the fit kernels).
 | `gsvk/shaders/prog_samples.glsl` | a chunk's samples: positions, offsets, the order-1 tails |
 | `gsvk/shaders/combo_open.glsl`, `combo_close.glsl` | the combo odometer around each module's combo body |
 | `gsvk/shaders/gather.comp.glsl`, `gather_chunk.glsl` | the gather; one chunk of groups |
-| `gsvk/shaders/scatter.comp.glsl`, `scatter_chunk.glsl` | the scatter, six builds; one chunk |
+| `gsvk/shaders/scatter.comp.glsl`, `scatter_chunk.glsl` | the scatter, four builds (_grp, _nosg, each _af too); one chunk |
 | `tests/test_gather.py` | the oracles, a least-squares composition, semantics, validation, knob grid |
 | `tests/test_abi.py` | bindings, meta layouts and spec ids against the committed SPIR-V |
 | `tests/test_ad.py`, `tests/test_program.py` | differentiation; the program language |

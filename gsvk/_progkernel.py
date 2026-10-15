@@ -3,8 +3,8 @@ ProgKernel per device (``Kernel.prog``), made on first use, with what only
 the programmable kernels need:
 
 - the modules: the gather's one build, and the scatter's build the device's
-  subgroup support allows (_grp, plain or _nosg, with _af where float
-  atomics exist), each program's pipelines spliced from them;
+  subgroup support allows (_grp or _nosg, with _af where float atomics
+  exist), each program's pipelines spliced from them;
 - the device limits their launch planning reads (gsvk/_launch.py);
 - the recording ring, the chunk queue's counters and the GPU timestamps
   (GSVK_DEBUG, the benches);
@@ -78,34 +78,27 @@ class ProgKernel:
         # The gather declares no subgroup or atomic capability, so one build
         # serves every device. Loading a module whose capabilities the device
         # lacks is invalid even if CLUSTER_ADD=0 strips the code, so the
-        # scatter's build is chosen by the subgroup ops it declares: _grp
-        # (grouped scatter, adds shuffle + ballot), plain, or _nosg (none);
+        # scatter's build is chosen by the subgroup ops it declares: _grp (the
+        # grouped scatter: basic, vote, arithmetic, ballot, shuffle) where
+        # the device has them (GPUs; knobs.group_reduce), else _nosg (none);
         # _af where float atomics exist.
         self.use_atomic_float = dev.has_atomic_float and not knobs.force_cas()
         base = 'scatter_af' if self.use_atomic_float else 'scatter'
         self.subgroup_size, supported = _subgroup_props(dev)
         if knobs.force_no_subgroup():
             supported = 0
-        names = [base, base + '_nosg']
+        name = base + '_nosg'
         if knobs.group_reduce(dev.type):
-            names.insert(0, base + '_grp')
-        for name in names:
-            need = required_subgroup_ops(_load_spv(name))
+            need = required_subgroup_ops(_load_spv(base + '_grp'))
             if need & supported == need:
-                break
+                name = base + '_grp'
+            else:
+                log.warning('[gsvk] device %d: subgroup ops %#x not all supported on compute; '
+                            'the scatter uses per-lane atomics (%s, no CLUSTER_ADD).',
+                            dev.index, need, name)
         self.scatter_spv_name = name
+        #: The grouped build, the only one with CLUSTER_ADD.
         self.group_reduce = name.endswith('_grp')
-        self.subgroup_caps_ok = not name.endswith('_nosg')
-        self.cluster_add_ok = (self.subgroup_caps_ok
-                               and knobs.cluster_add_allowed(self.group_reduce, int(props.vendorID)))
-        if not self.subgroup_caps_ok:
-            log.warning('[gsvk] device %d: subgroup ops %#x not all supported on compute; '
-                        'CLUSTER_ADD disabled, the scatter uses plain per-lane atomics.',
-                        dev.index, required_subgroup_ops(_load_spv(base)))
-        elif not self.cluster_add_ok:
-            log.warning('[gsvk] device %d: CLUSTER_ADD off for %s: its subgroupMin / '
-                        'subgroupMax address probe is miscompiled on NVIDIA (§1.11)',
-                        dev.index, name)
         self.max_group_y = int(limits.maxComputeWorkGroupCount[1])
         self.max_wg_invocations = int(limits.maxComputeWorkGroupInvocations)
         self.max_wg_size_x = int(limits.maxComputeWorkGroupSize[0])

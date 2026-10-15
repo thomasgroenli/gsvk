@@ -673,9 +673,12 @@ patterns that could be general), worked through in its order on branch
    the device has it (the dispatch floor 0.5–0.6 µs lower), with one
    binding numbering for the gather and the scatter; one walk (`main()`,
    the combo odometer); the encode family's shared declarations and
-   `permute`'s inverse as a spec constant (19 modules); one SPIR-V
-   emitter; the spec constants a program fixes baked into its module
+   `permute`'s inverse as a spec constant; one SPIR-V emitter; the spec constants a program fixes baked into its module
    (identical SASS); the scatter's grid named `primal`, as everywhere else.
+   The plain scatter build is gone (owner, 2026-10-15): the grouped `_grp`
+   where the device has its subgroup operations (GPUs), else `_nosg`, each
+   with `_af`; CPU devices scatter per lane. 17 modules, and none uses an
+   integer subgroup reduction.
 
 Not done, and why:
 

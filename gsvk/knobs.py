@@ -429,8 +429,6 @@ def cluster_add_env_decision(n_channels: int) -> int | None:
 # either way, and with residency_wgs they time alike (3D, 268 MiB: 350 ms
 # each). §1.11.
 CA_MAX_CHANGE_RATE = 0.79
-# The plain module's probe pays from 32 samples per cell, sorted.
-CA_MAX_CHANGE_RATE_PLAIN = 1 / 32
 
 
 @cache
@@ -439,33 +437,29 @@ def _ca_max_change_env() -> float | None:
     return None if v is None else max(0.0, v)
 
 
-def cluster_add_default(n_channels: int, change_rate: float, grouped: bool = False,
-                        subgroup_size: int = 32) -> int:
-    """CLUSTER_ADD default from the samples' measured change rate
-    (gsvk.order_stats): on up to CA_MAX_CHANGE_RATE with the grouped module
-    (subgroups wider than 32 lanes need a subgroup's worth of samples per
-    run, 1 / subgroup_size) or CA_MAX_CHANGE_RATE_PLAIN with the plain one,
-    n_channels <= 256. GSVK_CA_MAX_CHANGE overrides the threshold (1:
-    always on). §1.11."""
+def cluster_add_default(n_channels: int, change_rate: float, subgroup_size: int = 32) -> int:
+    """The grouped scatter's CLUSTER_ADD default from the samples' measured
+    change rate (gsvk.order_stats): on up to CA_MAX_CHANGE_RATE (subgroups
+    wider than 32 lanes need a subgroup's worth of samples per run, 1 /
+    subgroup_size), n_channels <= 256. GSVK_CA_MAX_CHANGE overrides the
+    threshold (1: always on). §1.11."""
     if n_channels > 256:
         return 0
     thr = _ca_max_change_env()
     if thr is None:
-        thr = CA_MAX_CHANGE_RATE if grouped else CA_MAX_CHANGE_RATE_PLAIN
-        if grouped and subgroup_size > 32:
-            thr = min(thr, 1 / subgroup_size)
+        thr = CA_MAX_CHANGE_RATE if subgroup_size <= 32 else min(CA_MAX_CHANGE_RATE,
+                                                                 1 / subgroup_size)
     return int(change_rate <= thr)
 
 
-def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int, grouped: bool) -> int:
+def full_subgroups(wg_size: int, subgroup_size: int, cluster_add: int) -> int:
     """SG_FULL spec const (21): 1 when the grouped adjoint's CLUSTER_ADD
     scatter runs in whole subgroups of at least 8 lanes (WG_SIZE a multiple
     of the subgroup size). Its four-channel trees are then certain, and the
     per-channel fallback, with the convergence masks NVIDIA builds around it
     on every combo, folds out of full chunks. The shader scatters a subgroup
     that is partial anyway per lane. §1.11."""
-    return int(bool(cluster_add) and grouped and subgroup_size >= 8
-               and wg_size % subgroup_size == 0)
+    return int(bool(cluster_add) and subgroup_size >= 8 and wg_size % subgroup_size == 0)
 
 
 #: L2 cache sizes by device name (substring), for adjoint_residency: Vulkan
@@ -556,7 +550,7 @@ def adjoint_residency(working_set, stencil: int, l2: int, per_lane: bool) -> int
     return min(k, PER_LANE_MAX_WGS_PER_SM) if per_lane else k
 
 
-def runs_scatter(cluster_add: int, grouped: bool, tile_k: int, samples_per_cell: float,
+def runs_scatter(cluster_add: int, tile_k: int, samples_per_cell: float,
                  subgroup_size: int) -> int:
     """RUNS spec const (28): compile the grouped adjoint's runs class, one
     atomic per run of equal cells in a group of three or more (TILE_K 1).
@@ -564,22 +558,7 @@ def runs_scatter(cluster_add: int, grouped: bool, tile_k: int, samples_per_cell:
     RTX 3090, sorted, 4 ch, 0.18-0.59x the adjoint at 1-16 per cell. Above
     it they are rare, and the code alone cost 5-10% (2D at 64, 4D at 37)
     through register allocation. §1.11."""
-    return int(bool(cluster_add) and grouped and tile_k == 1
-               and samples_per_cell <= subgroup_size)
-
-
-NVIDIA_VENDOR_ID = 0x10de
-
-
-def cluster_add_allowed(grouped: bool, vendor_id: int) -> bool:
-    """Whether the adjoint module's CLUSTER_ADD scatter can be trusted.
-    NVIDIA 595.91 miscompiles subgroupMin / subgroupMax: their helper's
-    REDUX fast path is guarded by a caller predicate (UP3 encoded as P3), so
-    in some pipelines both return the vote mask. The grouped module
-    classifies with ballots, shuffles and votes only; the plain module's
-    per-atomic address probe is min == max, so it stays off on NVIDIA
-    (vendor ID, which also covers NVK). §1.11."""
-    return grouped or vendor_id != NVIDIA_VENDOR_ID
+    return int(bool(cluster_add) and tile_k == 1 and samples_per_cell <= subgroup_size)
 
 
 @cache
@@ -589,11 +568,11 @@ def _group_reduce_env() -> bool | None:
 
 
 def group_reduce(device_type: str) -> bool:
-    """Load the grouped scatter build (_grp) where the device supports
-    it. Default: GPUs only. On llvmpipe its shuffles are slow at widths
-    other than the native one (Zen 2, 3D adjoint: -41% at 8 lanes, +28% at
-    4, +78% at 16), so CPU devices keep the per-atomic probe.
-    GSVK_GROUP_REDUCE=1 / 0 forces it on / off. §1.11."""
+    """Load the grouped scatter build (_grp) where the device supports it,
+    else _nosg (per-lane atomics). Default: GPUs only. On llvmpipe its
+    shuffles are slow at widths other than the native one (Zen 2, 3D
+    adjoint: -41% at 8 lanes, +28% at 4, +78% at 16), so CPU devices scatter
+    per lane. GSVK_GROUP_REDUCE=1 / 0 forces it on / off. §1.11."""
     env = _group_reduce_env()
     return (device_type != 'cpu') if env is None else env
 

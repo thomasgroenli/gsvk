@@ -414,7 +414,7 @@ gsvk/spline.py     SpaceMatrix, Spline: the x @ A @ c notation
 gsvk/transfers.py  AxisMatrix, prolongation, projection, Kron (docs/TRANSFERS.md)
 gsvk/_vk.py        volkano glue (result checks, pNext, raw entry points)
 gsvk/shaders/      GLSL sources: the gather and scatter, their shared includes, the encode family, map
-gsvk/shaders/spirv/  committed SPIR-V builds (scatter: plain, _af, _nosg, _grp); scripts/build_shaders.py writes them
+gsvk/shaders/spirv/  committed SPIR-V builds (scatter: _grp and _nosg, each also _af); scripts/build_shaders.py writes them
 scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG or PATH)
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
 bench/bench_interp.py      interpolate / spread, steady state: wall, GPU time, overhead (--mode, --json)
@@ -436,9 +436,9 @@ python bench/bench_host.py --device 0                              # host cost o
 
 Shaders compile with `-V --target-env vulkan1.2`. The gather and the
 scatter share their walk through `#include`. The gather needs no subgroup or
-atomic capability and has one build; the scatter also builds with
-`-DUSE_ATOMIC_FLOAT` (`_af`), `-DNO_SUBGROUP` (`_nosg`) and `-DSG_GROUP`
-(`_grp`), and in their combinations; `scripts/build_shaders.py` lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
+atomic capability and has one build; the scatter has two, the grouped
+`_grp` and `-DNO_SUBGROUP` (`_nosg`), each also with `-DUSE_ATOMIC_FLOAT`
+(`_af`); `scripts/build_shaders.py` lists them. glslang 16.5 (conda-forge `glslang=16.5.0`) reproduces the
 committed SPIR-V byte for byte, which `tests/test_shaders.py` checks; 15.1
 builds `scan_add` differently. CI (`.github/workflows/ci.yml`) runs
 ruff and the suite on lavapipe with Python 3.14 (`requires-python` is

@@ -15,7 +15,9 @@
  * tpb, one component and the identity program it is the transpose of
  * interpolation.
  *
- * Builds: -DUSE_ATOMIC_FLOAT (_af), -DNO_SUBGROUP (_nosg), -DSG_GROUP (_grp). */
+ * Builds: the grouped scatter (_grp: subgroup basic, vote, arithmetic, ballot
+ * and shuffle) and -DNO_SUBGROUP (_nosg: no subgroup operations, per-lane
+ * atomics, no CLUSTER_ADD); each again with -DUSE_ATOMIC_FLOAT (_af). */
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
@@ -27,8 +29,6 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
-#endif
-#ifdef SG_GROUP
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 

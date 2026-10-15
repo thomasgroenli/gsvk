@@ -18,13 +18,13 @@ odometer (combo_open.glsl, combo_close.glsl) (#include, resolved next to
 the including file); their program stubs are replaced at pipeline
 creation (gsvk/_spirv.py).
 The gather needs no subgroup or atomic capability, so it has one build.
-The scatter (with scatter_head.glsl, scatter_ops.glsl
-and scatter_classify.glsl) builds again with -DUSE_ATOMIC_FLOAT (_af:
-float atomicAdd instead of a CAS loop), -DNO_SUBGROUP (_nosg: no
-GroupNonUniform capability, for devices without the subgroup operations
-CLUSTER_ADD needs) and -DSG_GROUP (_grp: the grouped scatter, which also
-needs subgroup shuffle and ballot). The host loads the first of _grp,
-plain, _nosg whose declared subgroup operations the device supports.
+The scatter (with scatter_head.glsl, scatter_ops.glsl and
+scatter_classify.glsl) has two: _grp, the grouped scatter (subgroup
+basic, vote, arithmetic, ballot and shuffle), and -DNO_SUBGROUP (_nosg: no
+GroupNonUniform capability, per-lane atomics), each again with
+-DUSE_ATOMIC_FLOAT (_af: float atomicAdd instead of a CAS loop). The host
+loads _grp where the device supports its subgroup operations (GPUs; CPU
+devices by GSVK_GROUP_REDUCE=1), else _nosg.
 
 map (gsvk.Map) has one build; its program stub is replaced at
 pipeline creation, as the gather's. The encode family shares
@@ -45,12 +45,10 @@ SPIRV_DIR = SHADER_DIR / 'spirv'      # build output, committed
 # (glsl basename, spv basename, extra defines)
 VARIANTS = [
     ('gather',            'gather',            []),
-    ('scatter',           'scatter',           []),
-    ('scatter',           'scatter_af',        ['-DUSE_ATOMIC_FLOAT']),
+    ('scatter',           'scatter_grp',       []),
+    ('scatter',           'scatter_af_grp',    ['-DUSE_ATOMIC_FLOAT']),
     ('scatter',           'scatter_nosg',      ['-DNO_SUBGROUP']),
     ('scatter',           'scatter_af_nosg',   ['-DUSE_ATOMIC_FLOAT', '-DNO_SUBGROUP']),
-    ('scatter',           'scatter_grp',       ['-DSG_GROUP']),
-    ('scatter',           'scatter_af_grp',    ['-DUSE_ATOMIC_FLOAT', '-DSG_GROUP']),
     ('map',               'map',               []),
     ('encode',      'encode',      []),
     ('count',       'count',       []),

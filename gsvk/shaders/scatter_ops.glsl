@@ -1,5 +1,5 @@
-/* gsvk scatter, functions: the atomic add, the plain aggregator and the
- * grouped scatter (scatter_group), and lane_add. Included after
+/* gsvk scatter, functions: the atomic add, the grouped scatter
+ * (scatter_group, scatter_runs) and lane_add. Included after
  * scatter_head.glsl and the includer's binding 2. */
 
 #ifndef USE_ATOMIC_FLOAT
@@ -19,67 +19,8 @@ void atomic_add_primal(uint idx, float val) {
 }
 #endif
 
-/* Adjoint atomic-add wrapper. When CLUSTER_ADD != 0, the warp probes
- * for a warp-uniform `idx`; on the common uniform case (sort layout's
- * non-boundary warps) the 32 lane atomics fold into one via subgroupAdd
- * + leader-only write. On the non-uniform case (sort-boundary warps and
- * scattered input distributions), each lane issues its own atomic —
- * math-correct regardless of layout.
- *
- * Reconvergence-safe: every subgroup op below runs in UNIFORM control
- * flow — all lanes in the subgroup reach each one regardless of `active`.
- * The caller must NOT skip the call for invalid lanes (no `continue`
- * before this); it passes `active = valid[k]` instead. This removes the
- * dependency on driver maximal-reconvergence guarantees that the prior
- * version had by calling the subgroup ops from inside `if (!valid[k])
- * continue;` — under a data-dependent active mask (NaN-skipped samples,
- * buffer tail), Vulkan does not guarantee the active set without
- * VK_KHR_shader_maximal_reconvergence.
- *
- * Inactive lanes are neutralized by identity sentinels: +UINT_MAX into
- * the address min, 0 into the address max, 0.0 into the value sum — so
- * they never widen the uniform-address test nor perturb the warp total,
- * and they never emit an atomic. Uniform-address detection uses
- * subgroupMin == subgroupMax over the active lanes (equivalent to the
- * old subgroupBroadcastFirst + subgroupAll, but composes with masking);
- * Min/Max/Add are all GL_KHR_shader_subgroup_arithmetic — no new device
- * requirement over the prior version.
- *
- * Spec-const folds the CLUSTER_ADD branch at pipeline compile time; the
- * `if (any_active && amin == amax)` branch is subgroup-uniform (its
- * inputs are subgroup reductions), so the whole warp takes one side
- * together and the inner subgroupAdd / subgroupElect stay convergent.
- *
- * NVIDIA 595.91 can return the vote mask from both subgroupMin and
- * subgroupMax (see the classification in main), which makes amin == amax
- * for any addresses. Without shuffle this module has no masked way to
- * fetch the leader's address instead, so the host keeps CLUSTER_ADD off
- * for it on NVIDIA (knobs.cluster_add_allowed, TUNING §1.11). */
-void atomic_add_primal_warp(uint idx, float val, bool lane_active) {
 #ifndef NO_SUBGROUP
-    if (CLUSTER_ADD != 0) {
-        uint  amin       = subgroupMin(lane_active ? idx : 0xffffffffu);
-        uint  amax       = subgroupMax(lane_active ? idx : 0u);
-        bool  any_active = subgroupAny(lane_active);
-        if (any_active && amin == amax) {
-            /* All active lanes target the same cell — one atomic/warp. */
-            float warp_total = subgroupAdd(lane_active ? val : 0.0);
-            if (subgroupElect()) {
-                atomic_add_primal(amin, warp_total);
-            }
-        } else {
-            /* Mixed addresses (or partial warp) — per-active-lane atomic. */
-            if (lane_active) atomic_add_primal(idx, val);
-        }
-    } else
-#endif
-    {
-        if (lane_active) atomic_add_primal(idx, val);
-    }
-}
-
-#ifdef SG_GROUP
-/* Grouped adjoint scatter (the *_grp builds, which need subgroup shuffle).
+/* Grouped adjoint scatter (the _grp builds).
  * Whether a subgroup's samples share addresses is a property of the whole
  * sample group, not of each (combo, channel), so with CLUSTER_ADD the group
  * is classified once per grid-stride step instead of probing min/max/any
@@ -224,7 +165,7 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
 }
 #endif
 
-#ifdef SG_GROUP
+#ifndef NO_SUBGROUP
 /* GRP_RUNS (TILE_K 1): a sorted mixed group's samples form runs of equal
  * cell keys, one run per cell, and every combo gives a run one address. A
  * segmented scan sums each run into its last lane, which issues the run's
@@ -264,12 +205,8 @@ void scatter_runs(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[TI
 }
 #endif
 
-/* Per-lane adjoint scatter outside a classified group: the grouped builds
- * already know the addresses differ, the others probe per atomic. */
+/* Per-lane adjoint scatter outside a classified group (the grouped build
+ * has found the addresses differ; _nosg has no groups). */
 void lane_add(uint idx, float val, bool lane_active) {
-#ifdef SG_GROUP
     if (lane_active) atomic_add_primal(idx, val);
-#else
-    atomic_add_primal_warp(idx, val, lane_active);
-#endif
 }

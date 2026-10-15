@@ -135,8 +135,7 @@ def _kinds(types) -> dict:
 
 
 GATHER_SPVS = ('gather',)
-SCATTER_SPVS = ('scatter', 'scatter_af', 'scatter_nosg', 'scatter_af_nosg',
-                'scatter_grp', 'scatter_af_grp')
+SCATTER_SPVS = ('scatter_grp', 'scatter_af_grp', 'scatter_nosg', 'scatter_af_nosg')
 WALK_SPVS = GATHER_SPVS + SCATTER_SPVS
 ENCODE_SPVS = ('encode', 'count', 'scan',
                'scan_reduce', 'scan_add', 'indices', 'permute')
@@ -287,14 +286,14 @@ class ShaderAbi(unittest.TestCase):
                 self.assertEqual(reflect(spv)['local_size'], A.LOCAL_SIZE_X)
 
     def test_subgroup_capabilities(self):
-        """Each scatter build declares the subgroup ops its fallback rung
-        promises (C11): _grp basic|vote|arith|ballot|shuffle, plain
-        basic|vote|arith, _nosg none. The gather declares none, and no
-        float atomics, so one build loads on every device."""
+        """Each scatter build declares the subgroup ops its rung promises
+        (C11): _grp basic|vote|arith|ballot|shuffle, _nosg none. The gather
+        declares none, and no float atomics, so one build loads on every
+        device."""
         for spv in SCATTER_SPVS:
             with self.subTest(spv=spv):
                 need = P.required_subgroup_ops(P._load_spv(spv))
-                self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}.get(spv.rsplit('_', 1)[-1], 0x7))
+                self.assertEqual(need, {'nosg': 0, 'grp': 0x1f}[spv.rsplit('_', 1)[-1]])
                 self.assertEqual(_CAP_ATOMIC_FLOAT32_ADD in capabilities(P._load_spv(spv)),
                                  '_af' in spv)
         for spv in GATHER_SPVS:
@@ -382,8 +381,7 @@ class ProgAbi(unittest.TestCase):
                     found.append(op)
                 i += n
             return found
-        for name in ('gather', 'scatter', 'scatter_af_grp',
-                     'scatter_nosg'):
+        for name in ('gather', 'scatter_grp', 'scatter_af_grp', 'scatter_nosg'):
             spv = P._load_spv(name)
             self.assertEqual(sorted(marks(spv)), [16, 17], name)
             out = P.strip_nan_preserve(spv)
@@ -488,12 +486,12 @@ class ProgAbi(unittest.TestCase):
         for v in [*w.values(), *jw.values()]:
             self.assertTrue(-2 ** 31 <= v < 2 ** 31)
 
-    def test_grouped_builds_have_no_integer_reductions(self):
-        """The grouped scatter classifies with ballots, shuffles and votes
-        only: no integer subgroup reductions, the source of the NVIDIA 595
-        REDUX fault (TUNING §1.11)."""
+    def test_no_integer_subgroup_reductions(self):
+        """No build uses an integer subgroup reduction, the source of the
+        NVIDIA 595 REDUX fault (TUNING §1.11): the grouped scatter classifies
+        with ballots, shuffles and votes only."""
         integer_reductions = {349, 351, 353, 354, 356, 357, 359, 360, 361}
-        for spv in ('scatter_grp', 'scatter_af_grp'):
+        for spv in WALK_SPVS + ENCODE_SPVS + ORDER_SPVS + ('map',):
             data = (SPIRV / f'{spv}.spv').read_bytes()
             words = memoryview(data).cast('I')
             found, i = set(), 5

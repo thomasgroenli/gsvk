@@ -133,19 +133,17 @@ class GroupedAdjoint(unittest.TestCase):
             k = prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
             for s in scatter_variants(k):   # forced on, unless the module refuses it
                 v = dict(zip(PROG_CALL_SPEC_FIELDS, s))
-                self.assertEqual(v['cluster_add'], int(k.cluster_add_ok), v)
+                self.assertEqual(v['cluster_add'], int(k.group_reduce), v)
         for case, err in results:
             with self.subTest(env=env, case=case):
                 self.assertLess(err, TOL)
         return k
 
     def test_default_workgroup(self):
-        k = self.check({})
-        if k.subgroup_caps_ok and k.group_reduce:
-            self.assertTrue(k.scatter_spv_name.endswith('_grp'), k.scatter_spv_name)
+        self.check({})
 
     def test_module_default(self):
-        """The grouped module is a GPU default; CPU devices keep the plain one."""
+        """The grouped module is a GPU default; CPU devices scatter per lane."""
         with mock.patch.dict(os.environ):
             os.environ.pop('GSVK_GROUP_REDUCE', None)
             reset_knobs()
@@ -169,17 +167,18 @@ class GroupedAdjoint(unittest.TestCase):
                                           (lambda *a: 1) if forced else knobs.full_subgroups):
                     k = prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
                     lanes = k.subgroup_size
-                    want = int(forced or (k.group_reduce and k.cluster_add_ok and lanes >= 8
-                                          and wg % lanes == 0))
+                    want = int(forced or (k.group_reduce and lanes >= 8 and wg % lanes == 0))
                     for case, err in run_cases(self.dev):
                         with self.subTest(case=case):
                             self.assertLess(err, TOL)
                     for s in scatter_variants(k):
                         self.assertEqual(dict(zip(PROG_CALL_SPEC_FIELDS, s))['sg_full'], want)
 
-    def test_plain_module(self):
+    def test_per_lane_module(self):
+        """GSVK_GROUP_REDUCE=0: the _nosg build, per-lane atomics, no
+        CLUSTER_ADD (check: forced on, it stays off)."""
         k = self.check({'GSVK_GROUP_REDUCE': '0'})
-        self.assertFalse(k.scatter_spv_name.endswith('_grp'), k.scatter_spv_name)
+        self.assertTrue(k.scatter_spv_name.endswith('_nosg'), k.scatter_spv_name)
 
     def test_boundary_group_across_slots(self):
         """Three cells in one subgroup: the leader's only sample in slot 1, a
