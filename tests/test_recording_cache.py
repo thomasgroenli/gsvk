@@ -128,7 +128,7 @@ class RecordingCacheHits(unittest.TestCase):
             gsvk.interpolate(self.tpb, self.X, self.P, d, accumulate=True)
 
     def test_sort_iteration_replays(self):
-        """encode -> histogram -> permute -> apply -> unpermute, repeated with
+        """encode -> histogram -> permute -> interpolate -> inverse permute, repeated with
         the same tensors, records nothing after the first iteration."""
         dev = self.dev
         if K.kernel_for(dev).push_descriptor is None:

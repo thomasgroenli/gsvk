@@ -36,25 +36,14 @@
  *   binding 4 UBO  : encode meta (.n_samples, .B)
  */
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "encode_common.glsl"
 
-#extension GL_EXT_control_flow_attributes : enable
-#extension GL_EXT_scalar_block_layout : enable
-
-#define MAX_NDIM 32
 layout(local_size_x = 256) in;
 
 layout(constant_id = 0) const int NDIM = 1;
 layout(constant_id = 1) const int COUNT_MODE = 0;
 layout(constant_id = 2) const int SMEM_B = 1;
-
-layout(set = 0, binding = 4, std430) uniform Meta {
-    int   n_samples;
-    int   B;             /* intervals[0] */
-    int   n_channels;    /* unused here */
-    int   _pad1;
-    int   n_knots  [MAX_NDIM];
-    int   kv_offset[MAX_NDIM];
-} meta;
 
 layout(set = 0, binding = 1, std430) readonly buffer XEncoded { uvec2 x_encoded[]; };
 layout(set = 0, binding = 3, std430)          buffer Counts   { int   counts   []; };

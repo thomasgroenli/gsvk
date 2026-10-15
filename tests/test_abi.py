@@ -52,10 +52,11 @@ def _string(words) -> str:
     return b''.join(struct.pack('<I', w) for w in words).split(b'\0', 1)[0].decode()
 
 
-def reflect(spv_name: str) -> dict:
+def reflect(spv_name) -> dict:
     """Bindings, meta-block layout (and the fields of a record array in it),
-    spec ids (and those some instruction reads) and local size of one .spv."""
-    data = (SPIRV / f'{spv_name}.spv').read_bytes()
+    spec ids (and those some instruction reads), named constants and local
+    size of one .spv (a shipped module's name, or a module's bytes)."""
+    data = spv_name if isinstance(spv_name, bytes) else (SPIRV / f'{spv_name}.spv').read_bytes()
     w = struct.unpack(f'<{len(data) // 4}I', data)
     names, member_names, consts, arrays, structs, ptrs, vars_ = {}, {}, {}, {}, {}, {}, {}
     elems = {}
@@ -111,9 +112,11 @@ def reflect(spv_name: str) -> dict:
                 size = 4 * count if mty not in arrays else stride[mty] * count
                 fields.append((member_names[(ty, m)], member_off[(ty, m)], count, size))
                 el = elems.get(mty)
-                if el in structs:   # {field: (stride, [(member, offset)])}
+                if el in structs:   # {field: (stride, [(member, offset, count)])}
                     records[member_names[(ty, m)]] = (stride[mty], [
-                        (member_names[(el, j)], member_off[(el, j)]) for j in range(len(structs[el]))])
+                        (member_names[(el, j)], member_off[(el, j)],
+                         consts[arrays[t]] if t in arrays else 1)
+                        for j, t in enumerate(structs[el])])
             meta = (d[_DEC_BINDING], fields)
             metas[d[_DEC_BINDING]] = fields
 
@@ -122,8 +125,9 @@ def reflect(spv_name: str) -> dict:
     for cid, parts in composites.items():  # local_size_x_id: WorkgroupSize builtin
         if deco.get(cid, {}).get(_DEC_BUILTIN) == _BUILTIN_WORKGROUP_SIZE:
             local_size = ('spec', deco[parts[0]][_DEC_SPEC_ID])
+    named = {names[t]: v for t, v in consts.items() if t in names}
     return dict(bindings=bindings, meta=meta, metas=metas, records=records, spec=spec,
-                reads=reads, local_size=local_size)
+                reads=reads, named=named, local_size=local_size)
 
 
 def _kinds(types) -> dict:
@@ -135,8 +139,7 @@ SCATTER_SPVS = ('scatter', 'scatter_af', 'scatter_nosg', 'scatter_af_nosg',
                 'scatter_grp', 'scatter_af_grp')
 WALK_SPVS = GATHER_SPVS + SCATTER_SPVS
 ENCODE_SPVS = ('encode', 'count', 'scan',
-               'scan_reduce', 'scan_add', 'indices',
-               'permute', 'unpermute')
+               'scan_reduce', 'scan_add', 'indices', 'permute')
 ORDER_SPVS = ('order_changes', 'order_mark', 'order_dilate', 'order_hist')
 ORDER_SPEC = {'order_dilate': {0: 'AXIS'}, 'order_hist': {0: 'SPACE', 1: 'SLOT'}}
 # GLSL name of each host spec field (gsvk._abi.PROG_SPEC gives the ids).
@@ -165,30 +168,13 @@ def capabilities(spv: bytes) -> set:
 
 
 # Encode family: spec tuples are (ndim,) or ().
-ENCODE_SPEC = {'encode': 1, 'count': 3, 'indices': 2}
+ENCODE_SPEC = {'encode': 1, 'count': 3, 'indices': 2, 'permute': 1}
 # Host dispatches ceil(n / LOCAL_SIZE_X) workgroups of these.
-LOCAL_SIZE_SPVS = ('encode', 'count', 'indices',
-                   'permute', 'unpermute') + ORDER_SPVS
+LOCAL_SIZE_SPVS = ('encode', 'count', 'indices', 'permute') + ORDER_SPVS
 SCAN_GLSL = ('scan', 'scan_reduce', 'scan_add')
 
 
 class ShaderAbi(unittest.TestCase):
-
-    def test_walk_meta_layout(self):
-        """The walk's meta UBO (binding 5) of the gather and scatter builds:
-        4 scalars, then a record per shader dim (gsvk/_abi.py _AM)."""
-        want = [(f, 4 * i, 1) for i, f in
-                enumerate(('n_samples', 'n_channels', 'num_combos', 'adjoint'))]
-        want.append(('dim', 16, MAX_NDIM))
-        record = [(f, 4 * (A._AM[f].start - 4)) for f in A._WALK_FIELDS]
-        for spv in WALK_SPVS:
-            r = reflect(spv)
-            fields = r['metas'][5]
-            with self.subTest(spv=spv):
-                self.assertEqual(A._PROG_BINDINGS[5], A._UBO)
-                self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
-                self.assertEqual(r['records'], {'dim': (4 * A._AM['order'].step, record)})
-                self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.WALK_META_INTS)
 
     def test_pack_identity_mask(self):
         """Spec id 10: bit d for dim d, as signed int32 (dim 31 the sign bit)."""
@@ -223,13 +209,12 @@ class ShaderAbi(unittest.TestCase):
             by_name = {n: (o, c) for n, o, c, _ in fields}
             with self.subTest(spv=spv):
                 self.assertEqual(binding, A._ENCODE_BINDINGS.index(A._UBO))
-                self.assertEqual([o for _, o, _, _ in fields[:4]], [0, 4, 8, 12])
-                self.assertEqual([n for n, *_ in fields[:2]], ['n_samples', 'B'])
+                self.assertEqual([(n, o) for n, o, _, _ in fields[:4]],
+                                 [('n_samples', 0), ('B', 4), ('stride', 4 * A._EM_STRIDE),
+                                  ('pad', 12)])
                 self.assertEqual(by_name['n_knots'], (4 * A._EM_N_KNOTS.start, MAX_NDIM))
                 self.assertEqual(by_name['kv_offset'], (4 * A._EM_KV_OFFSET.start, MAX_NDIM))
                 self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.ENCODE_META_INTS)
-                if 'permute' in spv:  # host writes stride at [3]
-                    self.assertEqual(fields[3][0], 'stride')
 
     def test_bindings(self):
         """The encode family (the gather and scatter: ProgAbi)."""
@@ -340,11 +325,10 @@ class ProgAbi(unittest.TestCase):
         self.assertEqual(len(kinds), A.PROG_QUEUE_BINDING + 1)
         for spv in WALK_SPVS:
             with self.subTest(spv):
-                # The gather declares every binding; the scatter not the
-                # gather's out1 (10) nor its in2 (11): the scatter's in2 is
-                # binding 2.
+                # The gather declares every binding, the scatter all but
+                # the outputs.
                 want = (kinds if spv in GATHER_SPVS
-                        else {i: t for i, t in kinds.items() if i not in (10, 11)})
+                        else {i: t for i, t in kinds.items() if i not in A.PROG_OUT_BINDINGS})
                 self.assertEqual(reflect(spv)['bindings'], want)
 
     def test_spec_ids(self):
@@ -365,18 +349,25 @@ class ProgAbi(unittest.TestCase):
                 self.assertEqual(missing, {13, 14, 15, 281} if spv in SCATTER_SPVS
                                  else {6, 21, 28, 212})
 
-    def test_prog_meta_layout(self):
-        """The program meta UBO (binding 8) as gsvk/_abi.py PROG_META_*: its
-        arrays sized by the GLSL's PROG_MAX_VAR and PROG_MAX_K."""
-        nv = MAX_NDIM * A.PROG_MAX_VAR
-        want = [('var_off', 0, nv), ('var_degp1', 4 * A.PROG_META_DEGP1, nv),
-                ('total_coef_floats', 4 * A.PROG_META_TOTAL, 1),
-                ('kmap', 4 * A.PROG_META_KMAP, A.PROG_MAX_K)]
-        self.assertEqual(A._PROG_BINDINGS[8], A._UBO)
+    def test_meta_layout(self):
+        """The meta UBO as gsvk/_abi.py PROG_META_* and _AM: 4 scalars, a
+        record per shader dim, the variants' offsets and degp1 and the
+        scalars' slot map (sized by the GLSL's PROG_MAX_VAR and PROG_MAX_K)."""
+        head = ('n_samples', 'n_channels', 'num_combos', 'total_coef_floats')
+        want = [(f, 4 * i, 1, 4) for i, f in enumerate(head)]
+        want += [('dim', 4 * A._PROG_META_HEAD, MAX_NDIM, 4 * len(A._DIM_FIELDS) * MAX_NDIM),
+                 ('var_off', 4 * A.PROG_META_VAR_OFF, MAX_NDIM,
+                  4 * MAX_NDIM * (A.PROG_MAX_VAR - 1)),
+                 ('var_degp1', 4 * A.PROG_META_VAR_DEGP1, MAX_NDIM, 4 * MAX_NDIM * A.PROG_MAX_VAR),
+                 ('kmap', 4 * A.PROG_META_KMAP, A.PROG_MAX_K, 4 * A.PROG_MAX_K)]
+        record = [(f, 4 * (A._AM[f].start - A._PROG_META_HEAD), 1) for f in A._DIM_FIELDS]
+        self.assertEqual(A._PROG_BINDINGS[A.PROG_META_BINDING], A._UBO)
         for spv in WALK_SPVS:
-            fields = reflect(spv)['metas'][8]
+            r = reflect(spv)
+            fields = r['metas'][A.PROG_META_BINDING]
             with self.subTest(spv):
-                self.assertEqual([(n, o, c) for n, o, c, _ in fields], want)
+                self.assertEqual(fields, want)
+                self.assertEqual(r['records'], {'dim': (4 * A._AM['order'].step, record)})
                 self.assertEqual(fields[-1][1] + fields[-1][3], 4 * A.PROG_META_INTS)
 
     def test_nan_preserve_strip(self):
@@ -429,6 +420,9 @@ class ProgAbi(unittest.TestCase):
             mods[name] = _spirv.splice(P._load_spv('scatter_af_grp'),
                                        scatter=(prog._tape.instrs, prog._tape.literals),
                                        tap=(prog._tap_tape.instrs, prog._tap_tape.literals))
+        ids = dict(A.PROG_SPEC)
+        for name, prog in (('gather', g), ('scatter', s), ('square', sq)):
+            mods[f'{name} baked'] = _spirv.bake(mods[name], {ids[f]: v for f, v in prog._fixed.items()})
         val = shutil.which('spirv-val') or os.path.join(os.path.dirname(sys.executable), 'spirv-val')
         if not os.path.exists(val):
             self.skipTest('spirv-val not found')
@@ -441,6 +435,30 @@ class ProgAbi(unittest.TestCase):
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f'{name}: {r.stdout}{r.stderr}')
 
+    def test_bake(self):
+        """A program's module holds the spec constants it fixes as constants
+        of its values (gsvk/_spirv.py bake): its spec ids are the call's
+        among those the build declares."""
+        g = gsvk.Gather(lambda E, a, k: [E[0][0] * a[0] + k.w, E[1][1]], components=2, k=('w',))
+        s = gsvk.Scatter(lambda d, k: [d[0], d[1]], components=2,
+                         tap=lambda G, w, k: [G[0] * w[0], G[1] * w[0] * w[0]])
+        ids = dict(A.PROG_SPEC)
+        for kind, spv, prog, tapes in (
+                ('gather', 'gather', g, dict(gather=(g._tape.instrs, g._tape.literals))),
+                ('scatter', 'scatter_af_grp', s, dict(scatter=(s._tape.instrs, s._tape.literals),
+                                                       tap=(s._tap_tape.instrs, s._tap_tape.literals)))):
+            base = P._load_spv(spv)
+            declared = set(reflect(spv)['spec'])
+            r = reflect(_spirv.bake(_spirv.splice(base, **tapes),
+                                    {ids[f]: v for f, v in prog._fixed.items()}))
+            with self.subTest(kind):
+                self.assertEqual(set(prog._fixed), set(A.PROG_PROGRAM_FIELDS))
+                self.assertEqual(set(r['spec']), declared & set(A.PROG_CALL_SPEC_IDS))
+                for f, v in prog._fixed.items():
+                    if ids[f] in declared:
+                        self.assertEqual(r['named'][SPEC_GLSL.get(f) or f.upper()],
+                                         v & 0xFFFFFFFF, f)
+
     def test_pack_prog_tables(self):
         """The decode below is the shader's prog_opvar / prog_vdeg / prog_nvar /
         prog_jop / prog_jch, over every dim (MAX_NDIM) and op."""
@@ -449,9 +467,11 @@ class ProgAbi(unittest.TestCase):
         vdeg = [list(rng.integers(1, 20, rng.integers(1, 5))) for _ in range(ndim)]
         opvar = [[int(rng.integers(0, len(vdeg[d]))) for d in range(ndim)] for _ in range(n_ops)]
         jet = [(int(rng.integers(0, 16)), int(rng.integers(0, 16))) for _ in range(A.PROG_MAX_JET)]
-        w = A.pack_prog_tables(opvar, vdeg, jet)
+        w = A.pack_prog_tables(opvar, vdeg)
         self.assertEqual(set(w), {f for f, _ in A.PROG_SPEC if f.startswith(
-            ('prog_nvar_', 'prog_opvar_', 'prog_vdeg_', 'prog_jetw_'))})
+            ('prog_nvar_', 'prog_opvar_', 'prog_vdeg_'))})
+        jw = A.pack_jet(jet)
+        self.assertEqual(set(jw), {f for f, _ in A.PROG_SPEC if f.startswith('prog_jetw_')})
         for j in range(n_ops):
             for d in range(ndim):
                 e = j * 32 + d
@@ -461,11 +481,11 @@ class ProgAbi(unittest.TestCase):
             for v, g in enumerate(vdeg[d]):
                 e = d * 4 + v
                 self.assertEqual((w[f'prog_vdeg_{e // 8}'] >> (4 * (e & 7))) & 15,
-                                 g if g <= 15 else 0)     # past 15: the program meta's
+                                 g if g <= 15 else 0)     # past 15: the meta's
         for e, (op, ch) in enumerate(jet):
-            b = (w[f'prog_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
+            b = (jw[f'prog_jetw_{e >> 2}'] >> (8 * (e & 3))) & 255
             self.assertEqual((b & 15, b >> 4), (op, ch))
-        for v in w.values():
+        for v in [*w.values(), *jw.values()]:
             self.assertTrue(-2 ** 31 <= v < 2 ** 31)
 
     def test_grouped_builds_have_no_integer_reductions(self):

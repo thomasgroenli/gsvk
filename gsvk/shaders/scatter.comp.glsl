@@ -37,7 +37,7 @@ layout(constant_id = 202) const int PROG_JET = 1;   /* with PROG_TAP_LINEAR: G's
 #include "walk_common.glsl"
 #include "prog_common.glsl"
 #include "scatter_head.glsl"
-layout(set = 0, binding = 2, std430) readonly buffer In2Buffer { float in2[]; };
+layout(set = 0, binding = 4, std430) readonly buffer In2Buffer { float in2[]; };
 
 layout(constant_id = 212) const int PROG_TAP_LINEAR = 0;
 /* Register-tier groups, and groups before the shared-memory tier. */
@@ -66,63 +66,6 @@ void scatter_g(uvec3 rows, float Kv[PROG_MAX_K], out float G[PROG_NG]) {
 
 #include "scatter_ops.glsl"
 
-void main() {
-    const uint chunk_size  = LANES_WG * uint(TILE_K);
-    const uint grid_stride = gl_NumWorkGroups.x * chunk_size;
-    const uint tid         = gl_LocalInvocationID.x;
-#ifdef SG_GROUP
-    bool sg_full = CLUSTER_ADD != 0
-                && subgroupBallotBitCount(subgroupBallot(true)) == gl_SubgroupSize;
-#endif
-    prog_stage_coefs(tid);
-    float Kv[PROG_MAX_K];
-    prog_load_k(Kv);
-    const uint B = uint(meta.n_channels / PROG_K);
-
-  for (uint chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : gl_WorkGroupID.x * chunk_size;
-       chunk_base < uint(meta.n_samples);
-       chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : chunk_base + grid_stride) {
-
-#include "prog_samples.glsl"
-
-    /* DIM0_CACHE: dim-0 factors per variant (merged where PROG_MERGE), i0 = j. */
-    float w0c[TILE_K][PROG_MAX_VAR][DIM0_CACHE_MAX];
-    int   p0c[TILE_K][DIM0_CACHE_MAX];
-    [[unroll]] for (int k = 0; k < TILE_K; k++) {
-        [[unroll]] for (int j = 0; j < DIM0_CACHE; j++) {
-            p0c[k][j] = 0;
-            [[unroll]] for (int v = 0; v < PROG_MAX_VAR; v++) w0c[k][v][j] = 0.0;
-            if (!valid[k]) continue;
-            [[unroll]] for (int v = 0; v < PROG_MAX_VAR; v++)
-                if (v < prog_nvar(0))
-                    w0c[k][v][j] = prog_wm(0, v, j, ix_frac[k][0], crow[k][0], ix_int[k][0]);
-            p0c[k][j] = prog_addr(0, j, ix_int[k][0]);
-        }
-    }
-
-#include "scatter_classify.glsl"
-
-    /* Group chunks of MAX_CACHED_CH / PROG_K groups, round-robin over
-     * gl_WorkGroupID.y; the tail chunk to the y it would come next to. */
-    const int CG = MAX_CACHED_CH / PROG_K;
-    int n_full_chunks = int(B) / CG;
-    int tail_start    = n_full_chunks * CG;
-    int tail          = int(B) - tail_start;
-
-    [[loop]] for (int chunk = int(gl_WorkGroupID.y); chunk < n_full_chunks;
-                 chunk += int(gl_NumWorkGroups.y)) {
-        int g_base = chunk * CG;
-        int ng = CG;
-#define CHUNK_TAIL 0
-#include "scatter_chunk.glsl"
-#undef CHUNK_TAIL
-    }
-    if (tail > 0 && int(gl_WorkGroupID.y) == n_full_chunks % int(gl_NumWorkGroups.y)) {
-        int g_base = tail_start;
-        int ng = tail;
-#define CHUNK_TAIL 1
-#include "scatter_chunk.glsl"
-#undef CHUNK_TAIL
-    }
-  } /* end grid-stride for */
-}
+#define WALK_SCATTER
+#define CHUNK_GROUPS (MAX_CACHED_CH / PROG_K)      /* MAX_CACHED_CH counts channels */
+#include "walk_main.glsl"

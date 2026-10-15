@@ -35,6 +35,8 @@
 #extension GL_EXT_scalar_block_layout : enable
 
 #define MAX_NDIM 32   /* per-call ndim cap; sizes the meta UBO's per-dim records below */
+const int PROG_MAX_VAR = 4;    /* distinct pieces a dim */
+const int PROG_MAX_K   = 16;   /* scalars a program reads */
 
 /* Spec consts. Default values are placeholders — host always sets
  * them via VkSpecializationInfo. The defaults keep the shader
@@ -168,7 +170,7 @@ shared float acc_smem[ACC_SMEM_SIZE];
  * start on chunks far behind the queue. One counter per grid row y, zeroed
  * before each dispatch. 0: the grid-stride loop. */
 layout(constant_id = 30) const int QUEUE = 0;
-layout(set = 0, binding = 12, std430) buffer QueueBuffer { uint queue[]; };
+layout(set = 0, binding = 11, std430) buffer QueueBuffer { uint queue[]; };
 shared uint s_queue_next;
 
 /* The workgroup's next chunk_base. Every invocation calls it, in uniform
@@ -180,58 +182,62 @@ uint queue_next(uint chunk_size) {
     barrier();
     return s_queue_next;
 }
-/* Meta block ships as a std430 uniform buffer at set=0, binding=5.
- * Total size: 4 scalars + MAX_NDIM records of 9 int32 = 16 + 1152 = 1168
- * bytes at MAX_NDIM=32. Comfortably under any device's
- * maxUniformBufferRange (16 KiB Vulkan-spec floor). `n_channels` rides
- * the UBO instead of a spec const (user-controlled, high-cardinality;
- * pipeline-cache hit-rate dictates this — see §1.9).
+/* The meta block: a std430 uniform buffer at binding 10, 1872 bytes at
+ * MAX_NDIM 32 (under the 16 KiB maxUniformBufferRange floor; too large for
+ * push constants, whose floor is 128 bytes). n_channels rides here rather
+ * than in a spec constant: it is user-controlled and high-cardinality, so
+ * the pipeline cache's hit rate decides (§1.9). std430 on a UBO needs
+ * Vulkan 1.2's uniformBufferStandardLayout, which gsvk/device.py enables.
  *
- * Why UBO and not push constants: the meta block is ~1.2 KB,
- * which exceeds the Vulkan-spec floor of 128 bytes for
- * `maxPushConstantsSize`. Sizing the kernel against the spec floor
- * keeps it portable to implementations that don't raise the limit.
- * std430 on UBO requires the Vulkan 1.2 core
- * `uniformBufferStandardLayout` feature, enabled at vkCreateDevice.
- * See §1.7. */
-/* `adjoint` is written by the host but read by neither module: the
- * direction is the module. The per-dim records are in shader dim order: the
- * host sorts the dims by descending order (TUNING §2.6; see x_col()). A
- * record per dim rather than an array per field keeps a call's fields
- * together, 36 bytes a dim, whatever MAX_NDIM is (§1.7). */
+ * What every call reads comes first and packed: the header and a 32-byte
+ * record per shader dim, in shader dim order (the host sorts the dims by
+ * descending order: TUNING §2.6, x_col()). A dispatch's first reads of the
+ * block are its floor's latency, a line at a time (TUNING §9.9). Then what
+ * some calls read: the other variants' pieces (prog_common.glsl), each
+ * variant's degp1 where the spec table cannot hold it (> 15), and kmap,
+ * the scalars binding's element of each scalar the programs read (as
+ * gsvk.Map, so one pipeline serves every slot assignment).
+ *
+ * total_coef_floats: every variant's pieces, the floats stage_coefs
+ * copies. coef_offset and var_off: the offset of a variant's pieces in the
+ * coefs binding (floats), variant 0's and variant v's ([d][v - 1]). */
 struct DimMeta {
     int coef_period;
     int order;
-    int degp1;
     int stride;
     int table_period;
     int primal_extent;
     int pstride;
-    int coef_offset;
     int table_offset;
+    int coef_offset;
 };
-layout(set = 0, binding = 5, std430) uniform Meta {
+layout(set = 0, binding = 10, std430) uniform Meta {
     int     n_samples;
     int     n_channels;
     int     num_combos;
-    int     adjoint;
+    int     total_coef_floats;
     DimMeta dim[MAX_NDIM];
+    int     var_off[MAX_NDIM][PROG_MAX_VAR - 1];
+    int     var_degp1[MAX_NDIM][PROG_MAX_VAR];
+    int     kmap[PROG_MAX_K];
 } meta;
 
-/* SSBO bindings, the same set for both modules (gsvk/_abi.py has the
- * whole map, the programs' bindings included):
+/* Bindings, one numbering for both modules (gsvk/_abi.py has the whole
+ * map; the call's tensors are declared by each module):
  *   0: x      — encoded (n_samples, NDIM) uvec2: .x the fraction's float
  *              bits, .y the int32 interval (gsvk.ENCODED); consumed
  *              sequentially
  *   1: primal — coefficient grid; read by the gather, added to atomically
- *              by the scatter (declared by each module)
- *   3: coefs  — concatenated polynomial pieces (one buffer for all dims;
- *              the program meta's var_off picks each piece)
- *   4: table  — concatenated int32 per-dim tables (one buffer for all
- *              dims; meta.dim[d].table_offset picks per-dim slice). */
+ *              by the scatter
+ *   2-4: in0 .. in2, 5-6: the gather's out0, out1, 7: the scalars
+ *   8: coefs  — concatenated polynomial pieces (one buffer for all dims
+ *              and variants; the meta's offsets pick each piece)
+ *   9: table  — concatenated int32 per-dim tables (one buffer for all
+ *              dims; meta.dim[d].table_offset picks per-dim slice)
+ *   10: meta, 11: the chunk queue's counters (QUEUE). */
 layout(set = 0, binding = 0, std430) readonly buffer XBuffer { uvec2 x[]; };
-layout(set = 0, binding = 3, std430) readonly buffer CoefsBuffer  { float coefs[];      };
-layout(set = 0, binding = 4, std430) readonly buffer TableBuffer  { int   table_data[]; };
+layout(set = 0, binding = 8, std430) readonly buffer CoefsBuffer  { float coefs[];      };
+layout(set = 0, binding = 9, std430) readonly buffer TableBuffer  { int   table_data[]; };
 
 /* coefs at smem[0..total_coefs). */
 float read_coef(int idx) {
@@ -278,21 +284,12 @@ int positive_modulo(int a, int b) {
     return int((a < 0) ? (uint(b) - 1u - r) : r);
 }
 
-/* Stage the coefficients in shared memory once per workgroup (USE_SMEM);
- * the grid-stride loop reuses them for every chunk. NDIM is a spec const,
- * so the size loop unrolls; coef_period / order / degp1 come from the meta
- * UBO but the multiplications are cheap. Storage is sized by coef_period
- * (= the pieces' shape[0]), not the axis-side intervals. Called from main
- * in uniform control flow (it has a barrier). */
+/* Stage the coefficients (every variant's pieces) in shared memory once
+ * per workgroup (USE_SMEM); the grid-stride loop reuses them for every
+ * chunk. Called from main in uniform control flow (it has a barrier). */
 void stage_coefs(uint tid) {
-    int total_coefs_floats = 0;
-    [[unroll]] for (int d = 0; d < NDIM; d++) {
-        total_coefs_floats += meta.dim[d].coef_period * meta.dim[d].order * meta.dim[d].degp1;
-    }
     if (USE_SMEM) {
-        for (uint i = tid; i < uint(total_coefs_floats); i += WG_SIZE) {
-            smem[i] = coefs[i];
-        }
+        for (uint i = tid; i < uint(meta.total_coef_floats); i += WG_SIZE) smem[i] = coefs[i];
         barrier();
         memoryBarrierShared();
     }

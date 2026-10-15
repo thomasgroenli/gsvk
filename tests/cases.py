@@ -97,7 +97,7 @@ CASES = {
                        program=lambda E, p, k: [E[0][0] * E[1][1] - E[2][0] - p[0],
                                                 E[3][1] + E[2][1] * E[0][1] - p[1]]),
     # Pieces of degp1 17, past the spec table's 15: the Horner loop, its
-    # degree from the meta (variant 0) and the program meta (variant 1).
+    # degree from the meta's var_degp1 (variants 0 and 1).
     '2d_degp1_17': dict(extents=(9, 5), orders=(3, 2), C=2, n=600, P=2, degp1=17,
                         variants=[[0, 0], [1, 0], [0, 1]],
                         program=lambda E, p, k: [E[0][0] * E[1][1] - E[2][0] - p[0],

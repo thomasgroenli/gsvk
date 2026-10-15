@@ -215,7 +215,7 @@ class Knobs(unittest.TestCase):
                 self.assertEqual(gsvk._pipeline.required_subgroup_ops(
                     gsvk._pipeline._load_spv(name)), 0)
             pk = k
-            ca = gsvk._abi.PROG_SPEC_FIELDS.index('cluster_add')
+            ca = gsvk._abi.PROG_CALL_SPEC_FIELDS.index('cluster_add')
             variants = identity._T._slots[pk].variants
             self.assertTrue(variants)
             self.assertTrue(all(spec[ca] == 0 for spec in variants))

@@ -30,7 +30,7 @@ import numpy as np
 import gsvk
 from gsvk import knobs
 from gsvk import identity
-from gsvk._abi import PROG_SPEC_FIELDS
+from gsvk._abi import PROG_CALL_SPEC_FIELDS
 from gsvk._progkernel import prog_kernel_for
 from tests.common import (device_under_test, expected, knob_env, last_variant, random_problem,
                           rel_err, reset_knobs, run_isolated, upload_tpb)
@@ -132,7 +132,7 @@ class GroupedAdjoint(unittest.TestCase):
             results = run_cases(self.dev, cases)
             k = prog_kernel_for(gsvk.kernel.kernel_for(self.dev))
             for s in scatter_variants(k):   # forced on, unless the module refuses it
-                v = dict(zip(PROG_SPEC_FIELDS, s))
+                v = dict(zip(PROG_CALL_SPEC_FIELDS, s))
                 self.assertEqual(v['cluster_add'], int(k.cluster_add_ok), v)
         for case, err in results:
             with self.subTest(env=env, case=case):
@@ -175,7 +175,7 @@ class GroupedAdjoint(unittest.TestCase):
                         with self.subTest(case=case):
                             self.assertLess(err, TOL)
                     for s in scatter_variants(k):
-                        self.assertEqual(dict(zip(PROG_SPEC_FIELDS, s))['sg_full'], want)
+                        self.assertEqual(dict(zip(PROG_CALL_SPEC_FIELDS, s))['sg_full'], want)
 
     def test_plain_module(self):
         k = self.check({'GSVK_GROUP_REDUCE': '0'})

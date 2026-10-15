@@ -398,7 +398,8 @@ gsvk/_trace.py     programs: the graph, tapes, the float64 evaluator
 gsvk/identity.py   interpolate, spread: the identity programs (one tpb, K = 1)
 gsvk/map.py        Map: traced programs over aligned tensors, with reductions (docs/MAP.md)
 gsvk/_mapkernel.py map pipelines, partials and recordings per device
-gsvk/_spirv.py     programs written into the gather, scatter and map modules as straight-line SPIR-V
+gsvk/_spirv.py     programs written into the gather, scatter and map modules as straight-line SPIR-V,
+                   with the spec constants a program fixes made constants
 gsvk/ops.py        the program language's functions
 gsvk/capture.py    Capture: calls recorded into one command buffer and replayed (docs/CAPTURE.md)
 gsvk/knobs.py      GSVK_* env knobs and the default pickers

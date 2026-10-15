@@ -83,8 +83,7 @@ class _Arena:
         size = -(-nbytes // self.align) * self.align
         if not self.chunks or self.used + size > self.chunks[-1][3]:
             n = max(_ARENA_CHUNK, size)
-            buf, mem, raw, _ = self.dev._create_host_visible(
-                n, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+            buf, mem, raw, _ = self.dev._create_meta(n)
             self.chunks.append((buf, mem, raw, n))
             self.used = 0
         buf, _, raw, _ = self.chunks[-1]

@@ -16,14 +16,21 @@ from ._abi import (
     _AM,
     _PROG_BINDINGS,
     INT32_MAX,
+    PROG_COEFS_BINDING,
+    PROG_FIELD_BINDING,
+    PROG_IN_BINDINGS,
     PROG_MAX_VAR,
-    PROG_META_DEGP1,
+    PROG_META_INTS,
     PROG_META_KMAP,
-    PROG_META_TOTAL,
+    PROG_META_VAR_DEGP1,
+    PROG_META_VAR_OFF,
+    PROG_OUT_BINDINGS,
     PROG_QUEUE_BINDING,
-    PROG_SPEC_FIELDS,
+    PROG_SCALARS_BINDING,
+    PROG_CALL_SPEC_FIELDS,
+    PROG_TABLE_BINDING,
+    PROG_X_BINDING,
     QUEUE_ROWS,
-    WALK_META_INTS,
     pack_identity_mask,
     pack_prog_tables,
     pack_x_col,
@@ -137,7 +144,7 @@ def call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, table
          masked: str | None = None):
     """Validate, prepare (cached) and queue one call. False when a table a
     nonlinear tap's merge depends on changed since it was read: read again;
-    'zero' when a scatter with no samples must clear out (a transfer: the
+    'zero' when a scatter with no samples must clear primal (a transfer: the
     caller does it, outside the device lock)."""
     op = 'Gather' if kind == 'gather' else 'Scatter'
     if not isinstance(x, Tensor):
@@ -146,7 +153,7 @@ def call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, table
     dev = x.device
     with dev._lock:
         epoch = dev._free_epoch                  # before the liveness checks
-        for name, t in (('x', x), ('primal' if kind == 'gather' else 'out', field)):
+        for name, t in (('x', x), ('primal', field)):
             if not isinstance(t, Tensor):
                 raise InvalidError(f'{op}: {name}: expected gsvk.Tensor, got {type(t).__name__}')
         tensors = [x, field] + list(outs) + list(ins) + ([k] if isinstance(k, Tensor) else [])
@@ -158,17 +165,16 @@ def call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, table
                 raise InvalidError(f'{op}: a tensor has been freed')
         if x.dtype != ENCODED:
             raise InvalidError(f'{op}: x: dtype {x.dtype}, expected gsvk.ENCODED')
-        fname = 'primal' if kind == 'gather' else 'out'
         if field.dtype != _F32:
-            raise InvalidError(f'{op}: {fname}: dtype {field.dtype}, expected float32')
+            raise InvalidError(f'{op}: primal: dtype {field.dtype}, expected float32')
         ndim = field.ndim - 1
         if ndim < 1:
-            raise ShapeError(f'{op}: {fname}: shape {field.shape}, expected (*extents, channels)')
+            raise ShapeError(f'{op}: primal: shape {field.shape}, expected (*extents, channels)')
         if ndim > MAX_NDIM:
             raise ShapeError(f'{op}: {ndim} dims, at most {MAX_NDIM}')
         C = field.shape[-1]
         if C == 0 or C % prog.K:
-            raise ShapeError(f'{op}: {fname} has {C} channels, not a multiple of the '
+            raise ShapeError(f'{op}: primal has {C} channels, not a multiple of the '
                              f'program\'s {prog.K} components')
         B = C // prog.K                                  # groups
         if x.ndim != 2 or x.shape[1] != ndim:
@@ -224,10 +230,10 @@ def call(prog, kind, tpbs, x, field, outs, ins, k, at, shared, accumulate, table
         if kind == 'scatter':
             _writable(field, op)
             if any(field.aliases(t) for t in ins) or field.aliases(x):
-                raise InvalidError(f'{op}: out is an input or x')
+                raise InvalidError(f'{op}: primal is an input or x')
         kmap = scalar_slots(prog.names, k, at, outs + ([field] if kind == 'scatter' else []), op)
         if prog.names and kind == 'scatter' and field.aliases(k):
-            raise InvalidError(f'{op}: k must not be out')
+            raise InvalidError(f'{op}: k must not be primal')
         for t in tensors:
             if t.nbytes > dev.max_ssbo_bytes:
                 raise InvalidError(f'{op}: a tensor exceeds maxStorageBufferRange')
@@ -365,7 +371,7 @@ class _Prep:
     """A call's derived state. No tensor references: ``parts`` names the
     concat's sources as (tpb, dim, 'pieces' | 'table', byte offset), taken
     from the call's tpbs when it runs."""
-    __slots__ = ('uid', 'pipe', 'meta', 'pmeta', 'parts', 'concat_key', 'concat_bytes',
+    __slots__ = ('uid', 'pipe', 'meta', 'parts', 'concat_key', 'concat_bytes',
                  'coefs_bytes', 'table_base', 'table_bytes', 'groups', 'queue', 'variant',
                  'direct')
 
@@ -446,19 +452,20 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     nact = max(1, sum(1 for o in orders if o > 1))
 
     # Coefficient / table concat: every variant of every dim, then the tables.
-    pmeta = np.zeros(pk.meta_ints - pk.pmeta_off // 4, np.int32)
+    meta = np.zeros(PROG_META_INTS, np.int32)
     parts, srcs, nc = [], [], 0
     for i, vs in enumerate(variants):
         d = perm[i]
         for v, c in enumerate(vs):
-            pmeta[i * PROG_MAX_VAR + v] = nc
-            pmeta[PROG_META_DEGP1 + i * PROG_MAX_VAR + v] = c.shape[2]
+            if v == 0:
+                meta[_AM['coef_offset']][i] = nc
+            else:
+                meta[PROG_META_VAR_OFF + i * (PROG_MAX_VAR - 1) + v - 1] = nc
+            meta[PROG_META_VAR_DEGP1 + i * PROG_MAX_VAR + v] = c.shape[2]
             j = next(ops[oi] for oi in range(len(ops)) if opvar[oi][i] == v)
             parts.append((c, 4 * nc))
             srcs.append((j, d, 'pieces', 4 * nc))
             nc += c.nbytes // 4
-    pmeta[PROG_META_TOTAL] = nc
-    pmeta[PROG_META_KMAP:PROG_META_KMAP + len(kmap)] = kmap
     table_base = -(-4 * nc // k.ssbo_align) * k.ssbo_align
     table_offs, nt = [], 0
     tables = [table_of(b, dev) for b in b0]
@@ -470,7 +477,7 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
         nt += tb.nbytes // 4
     p = _Prep()
     p.uid = next(_uids)
-    p.parts, p.pmeta = srcs, pmeta
+    p.parts = srcs
     p.concat_key = ('prog', tuple(t.uid for t, _ in parts))
     p.concat_bytes = table_base + 4 * nt
     p.coefs_bytes, p.table_base, p.table_bytes = 4 * nc, table_base, 4 * nt
@@ -480,18 +487,16 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     if p.concat_bytes > dev.max_ssbo_bytes:
         raise InvalidError(f'{kind}: coefficients and tables exceed maxStorageBufferRange')
 
-    meta = np.zeros(WALK_META_INTS, np.int32)
-    meta[0], meta[1], meta[2], meta[3] = n, C, combos, int(adjoint)
+    meta[:4] = n, C, combos, nc
+    meta[PROG_META_KMAP:PROG_META_KMAP + len(kmap)] = kmap
     for i, d in enumerate(perm):
         b = b0[d]
         meta[_AM['coef_period']][i] = b.pieces.shape[0]
         meta[_AM['order']][i] = orders[i]
-        meta[_AM['degp1']][i] = vdeg[i][0]
         meta[_AM['stride']][i] = b.stride
         meta[_AM['table_period']][i] = tables[d].shape[0]
         meta[_AM['primal_extent']][i] = field.shape[d]
         meta[_AM['pstride']][i] = field.strides[d]
-        meta[_AM['coef_offset']][i] = pmeta[i * PROG_MAX_VAR]
         meta[_AM['table_offset']][i] = table_offs[i]
     p.meta = meta
 
@@ -527,7 +532,6 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     out_cols = B * prog.widths[0] if kind == 'gather' else C
     coalesce = knobs.coalesce_dual(out_cols, ndim, adjoint, mcc, reg, cpu)
     cs0, cs1 = knobs.combo_split(ndim, adjoint, n, orders, tk, wg, mcc, reg, cpu)
-    npre = len(prog._pre) if kind == 'gather' else 0
     if kind == 'gather' and (coalesce or cs0 * cs1 > 1):
         # The staging tile holds a row of every group's jet a lane; acc_smem's
         # one float and s_queue_next besides (_check_resources).
@@ -562,23 +566,16 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
              **pack_x_col(perm),
              coalesce_dual=coalesce, combo_split0=cs0, combo_split1=cs1,
              cluster_add=cluster_add, runs=0, sg_full=0,
-             prog_k=K, prog_nops=len(ops), prog_jet=max(J, 1),
-             prog_ng=getattr(prog, '_n_g', 1), prog_nk=len(kmap),
-             prog_nout0=prog.widths[0] if kind == 'gather' else 1,
-             prog_nout1=(prog.widths[1] if len(prog.widths) > 1 else 0) if kind == 'gather'
-             else 0,
              prog_nin0=(widths + [1, 1, 1])[0], prog_nin1=(widths + [1, 1, 1])[1],
              prog_nin2=(widths + [1, 1, 1])[2], prog_grouped=grouped,
-             prog_merge=merge if adjoint else 0,
-             prog_tap_linear=int(adjoint and prog._tap_linear),
-             prog_mask_zero=int(mask_zero), prog_npre=npre,
-             **pack_prog_tables(opvar, vdeg, jet))
+             prog_merge=merge if adjoint else 0, prog_mask_zero=int(mask_zero),
+             **pack_prog_tables(opvar, vdeg), **prog._fixed)
     if adjoint:
         v['sg_full'] = knobs.full_subgroups(wg, pk.subgroup_size, cluster_add, pk.group_reduce)
         v['runs'] = knobs.runs_scatter(cluster_add, pk.group_reduce, tk, spc, pk.subgroup_size)
     check_resources(pk, v, unit, kind)
     p.variant = v
-    p.pipe = prog._slot(pk).get(tuple(v[f] for f in PROG_SPEC_FIELDS))
+    p.pipe = prog._slot(pk).get(tuple(v[f] for f in PROG_CALL_SPEC_FIELDS))
     p.groups = (group_x, group_y)
     p.queue = bool(queue)
     return p
@@ -636,33 +633,22 @@ def run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> Non
             if capturing else ())             # a capture records what the call reads
 
     def record(slot):
-        mv = slot.meta_view
-        mv[:WALK_META_INTS] = p.meta
-        off = pk.pmeta_off // 4
-        mv[off:off + len(p.pmeta)] = p.pmeta
+        slot.meta_view[:PROG_META_INTS] = p.meta
         items = slot.dbi_items
-        dummy = x.buffer
-        if adjoint:
-            bound = {0: x, 1: field, 6: ins[0] if len(ins) > 0 else None,
-                     9: ins[1] if len(ins) > 1 else None, 2: ins[2] if len(ins) > 2 else None}
-        else:
-            bound = {0: x, 1: field, 2: outs[0], 10: outs[1] if len(outs) > 1 else None,
-                     6: ins[0] if len(ins) > 0 else None, 9: ins[1] if len(ins) > 1 else None,
-                     11: ins[2] if len(ins) > 2 else None}
-        bound[7] = kt
-        for b in (0, 1, 2, 6, 7, 9, 10, 11):
+        bound = {PROG_X_BINDING: x, PROG_FIELD_BINDING: field, PROG_SCALARS_BINDING: kt,
+                 **dict(zip(PROG_IN_BINDINGS, ins)),
+                 **({} if adjoint else dict(zip(PROG_OUT_BINDINGS, outs)))}
+        for b in range(PROG_COEFS_BINDING):            # the call's tensors
             t = bound.get(b)
             items[b].buffer, items[b].offset, items[b].range = \
-                (t.buffer if t is not None else dummy), 0, _WHOLE
+                (t.buffer if t is not None else x.buffer), 0, _WHOLE
+        cf, tbl = items[PROG_COEFS_BINDING], items[PROG_TABLE_BINDING]
         if p.direct is not None:
-            items[3].buffer, items[3].offset, items[3].range = cb.buffer, 0, _WHOLE
-            items[4].buffer, items[4].offset, items[4].range = tb.buffer, 0, _WHOLE
+            cf.buffer, cf.offset, cf.range = cb.buffer, 0, _WHOLE
+            tbl.buffer, tbl.offset, tbl.range = tb.buffer, 0, _WHOLE
         else:
-            items[3].buffer, items[3].offset, items[3].range = c.buf, 0, max(p.coefs_bytes, 4)
-            items[4].buffer, items[4].offset, items[4].range = c.buf, p.table_base, \
-                max(p.table_bytes, 4)
-        items[8].buffer, items[8].offset, items[8].range = \
-            slot.meta_ubo, slot.meta_offset + pk.pmeta_off, 4 * len(p.pmeta)
+            cf.buffer, cf.offset, cf.range = c.buf, 0, max(p.coefs_bytes, 4)
+            tbl.buffer, tbl.offset, tbl.range = c.buf, p.table_base, max(p.table_bytes, 4)
         q = items[PROG_QUEUE_BINDING]
         q.buffer, q.offset, q.range = pk.chunk_queue.buf, 0, _WHOLE
         cmd = slot.cmd

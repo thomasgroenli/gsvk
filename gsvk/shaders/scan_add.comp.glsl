@@ -32,25 +32,14 @@
  * Binding 3 is bound to a dummy buffer by the host (DSL parity).
  */
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "encode_common.glsl"
 
-#extension GL_EXT_control_flow_attributes : enable
-#extension GL_EXT_scalar_block_layout : enable
-
-#define MAX_NDIM 32
 #define WG_SIZE  256
 #define SCAN_TILE 4096          /* MUST match scan_reduce / scan / host */
 #define PER_THREAD (SCAN_TILE / WG_SIZE)
 #define SW(i) ((i) ^ (((i) >> 5) & 15))
 layout(local_size_x = WG_SIZE) in;
-
-layout(set = 0, binding = 4, std430) uniform Meta {
-    int   n_samples;
-    int   B;
-    int   n_channels;
-    int   _pad1;
-    int   n_knots  [MAX_NDIM];
-    int   kv_offset[MAX_NDIM];
-} meta;
 
 layout(set = 0, binding = 0, std430) readonly buffer Counts   { int counts  []; };
 layout(set = 0, binding = 1, std430)          buffer Offsets  { int offsets []; };

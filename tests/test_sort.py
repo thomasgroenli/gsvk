@@ -1,4 +1,4 @@
-"""encode / histogram / permute and the sorted apply path."""
+"""encode / histogram / permute and the sorted interpolate path."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ class Encode(unittest.TestCase):
         E = self.dev.zeros(x.shape, gsvk.ENCODED)
         gsvk.encode([gsvk.upload_axis(self.dev, kv) for kv in kvs], self.dev.tensor(x), E)
         got = E.numpy()
-        for d, kv in enumerate(kvs):   # what apply relies on: in range, or a NaN fraction
+        for d, kv in enumerate(kvs):   # what the walk relies on: in range, or a NaN fraction
             i, f = got['interval'][:, d], got['frac'][:, d]
             self.assertTrue(((i >= 0) & (i < len(kv) - 1)).all())
             self.assertTrue((np.isnan(f) | ((f >= 0) & (f <= 1))).all())
@@ -370,8 +370,9 @@ class Permute(unittest.TestCase):
         np.testing.assert_array_equal(B.numpy(), src)
 
 
-class SortedApply(unittest.TestCase):
-    """encode → histogram → permute → apply → unpermute equals raw apply."""
+class SortedInterpolate(unittest.TestCase):
+    """encode → histogram → permute → interpolate → inverse permute equals
+    the unsorted interpolate."""
 
     def setUp(self):
         self.dev = device_under_test()

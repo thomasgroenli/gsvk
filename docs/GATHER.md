@@ -26,7 +26,7 @@ g(tpbs, x, primal, [out0, out1], ins=[payload], k=S, at={'nu': 3})
 
 # Scatter: per sample a G, per tap the default tap sum_j G[(j, c)] w[j].
 s = gsvk.Scatter(lambda r, k: {(0, 0): r[0], (1, 1): k.nu * r[1]}, components=2, k=('nu',))
-s(tpbs, x, out, ins=[out0], k=S, at={'nu': 3})      # out (+)= ...
+s(tpbs, x, primal, ins=[out0], k=S, at={'nu': 3})   # primal (+)= ...
 
 # A tap program that is not linear in w: taps that share a coefficient merge first.
 sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
@@ -66,13 +66,13 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
   - With `tap(G, w, k)`, `fn` returns a list G (at most 128 values), and the
     tap program returns the value added per component: a list of K, or a
     dict `{c: value}`.
-- **`s(tpbs, x, out, ins=(), k=None, at=None, accumulate=True, shared=())`**:
-  `out` has the primal's shape, `(*extents, B·K)`; the program runs per
+- **`s(tpbs, x, primal, ins=(), k=None, at=None, accumulate=True, shared=())`**:
+  `primal` is the grid, `(*extents, B·K)`, as the gather's; the program runs per
   sample and group, its inputs per group or shared as the gather's, and
   group b's component c scatters into channel b·K + c. `accumulate=False`
-  clears `out` first, in the same submission. A masked sample adds nothing.
+  clears `primal` first, in the same submission. A masked sample adds nothing.
 - **`gsvk.reference.gather(prog, tpbs, x, primal, outs, ins, k, at, shared, masked)`**
-  and **`gsvk.reference.scatter(prog, tpbs, x, out, ins, k, at, accumulate, shared)`**
+  and **`gsvk.reference.scatter(prog, tpbs, x, primal, ins, k, at, accumulate, shared)`**
   are the float64 oracles. They take the call's own arguments, tensors or
   numpy arrays alike (a tpb's `Basis1D` may hold arrays), and return the
   arrays the call leaves in the tensors it writes.
@@ -273,9 +273,13 @@ were the fit kernels).
 | `gsvk/_spirv.py` | programs written into the modules as straight-line SPIR-V |
 | `gsvk/_progkernel.py` | per-device modules, limits, the recording ring, timestamps, order statistics |
 | `gsvk/ops.py` | the program language's functions |
-| `gsvk/shaders/prog_common.glsl` | spec constants, tables, the per-tpb stack |
+| `gsvk/shaders/walk_common.glsl` | the walk's spec constants, the meta UBO and bindings, coefficient staging, the chunk queue |
+| `gsvk/shaders/prog_common.glsl` | the programs' spec constants, tables, the per-tpb stack |
+| `gsvk/shaders/walk_main.glsl` | `main()` of both modules: the sample loop, the dim-0 cache, the group chunks |
 | `gsvk/shaders/prog_samples.glsl` | a chunk's samples: positions, offsets, the order-1 tails |
+| `gsvk/shaders/combo_open.glsl`, `combo_close.glsl` | the combo odometer around each module's combo body |
 | `gsvk/shaders/gather.comp.glsl`, `gather_chunk.glsl` | the gather; one chunk of groups |
 | `gsvk/shaders/scatter.comp.glsl`, `scatter_chunk.glsl` | the scatter, six builds; one chunk |
-| `tests/test_gather.py` | the oracles, a least-squares composition, semantics, validation, knob grid, ABI |
+| `tests/test_gather.py` | the oracles, a least-squares composition, semantics, validation, knob grid |
+| `tests/test_abi.py` | bindings, meta layouts and spec ids against the committed SPIR-V |
 | `tests/test_ad.py`, `tests/test_program.py` | differentiation; the program language |

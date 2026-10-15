@@ -55,7 +55,7 @@ def main():
     import numpy as np
     import gsvk
     from gsvk import _launch, identity
-    from gsvk._abi import PROG_SPEC_FIELDS
+    from gsvk._abi import PROG_CALL_SPEC_FIELDS
     from gsvk._kernel import kernel_for
     from gsvk._progkernel import prog_kernel_for
 
@@ -87,7 +87,7 @@ def main():
         short = (f'tk={v["tile_k"]} wg={v["wg_size"]} mcc={v["max_cached_ch"]}/'
                  f'{v["max_register_ch"]} ca={v["cluster_add"]} co={v["coalesce_dual"]} '
                  f'cs={v["combo_split0"]}x{v["combo_split1"]} d0={v["dim0_cache"]}')
-        for st in prog._slot(pk).stats(tuple(v[f] for f in PROG_SPEC_FIELDS)):
+        for st in prog._slot(pk).stats(tuple(v[f] for f in PROG_CALL_SPEC_FIELDS)):
             if any(c in st for c in COLUMNS):
                 cells = '  '.join(f'{st.get(c, "-")!s:>18s}' for c in COLUMNS)
             else:  # other vendors name their statistics differently

@@ -1,9 +1,9 @@
 /* One chunk of the scatter's groups: a textual fragment
- * scatter.comp.glsl includes twice, for the full chunks
+ * walk_main.glsl includes twice, for the full chunks
  * (CHUNK_TAIL 0) and the tail chunk (CHUNK_TAIL 1: `ng` groups). From
  * main(): the sample state, the dim-0 cache, the group classification,
- * Kv, B, g_base and ng. Channels: ch_base = g_base * PROG_K, nch = ng *
- * PROG_K. */
+ * Kv, B, g_base and ng (walk_main.glsl). Channels: ch_base = g_base *
+ * PROG_K, nch = ng * PROG_K. */
 {
     int ch_base = g_base * PROG_K;
     int nch = ng * PROG_K;
@@ -51,35 +51,7 @@
         }
     }
 
-    /* Combo loop: as the gather's; every lane steps the same combos, so the
-     * loop control around the scatter's subgroup operations is uniform. */
-    int n_outer = (NACT == 1) ? 1
-                : (meta.dim[0].order > 0 ? meta.num_combos / meta.dim[0].order : 0);
-    int idx_d[NACT];
-    [[unroll]] for (int d = 0; d < NACT; d++) idx_d[d] = 0;
-    float wpart[PROG_NOPS][NACT][TILE_K];
-    int   ppart[NACT][TILE_K];
-    int top = NACT - 1;
-
-    [[loop]] for (int o = 0; o < n_outer; o++) {
-        if (top > 1) {
-            [[unroll]] for (int d = NACT - 1; d >= 2; d--)
-                if (d <= top) prog_stack(d, idx_d[d], wpart, ppart, valid, ix_int, ix_frac, crow,
-                                         w_tail, p_tail);
-        }
-        if (NACT > 1)
-            prog_stack(1, idx_d[min(1, NACT - 1)], wpart, ppart, valid, ix_int, ix_frac, crow,
-                       w_tail, p_tail);
-        float wrest[PROG_NOPS][TILE_K];
-        int   prest[TILE_K];
-        [[unroll]] for (int k = 0; k < TILE_K; k++) {
-            prest[k] = (NACT > 1) ? ppart[min(1, NACT - 1)][k] : p_tail[k];
-            [[unroll]] for (int j = 0; j < PROG_NOPS; j++)
-                wrest[j][k] = (NACT > 1) ? wpart[j][min(1, NACT - 1)][k] : w_tail[j][k];
-        }
-        [[loop]] for (int i0b = 0; i0b < meta.dim[0].order; i0b += I0_UNROLL)
-        [[unroll]] for (int j0 = 0; j0 < I0_UNROLL; j0++) {
-            int i0 = i0b + j0;
+#include "combo_open.glsl"
             float wop[TILE_K][PROG_NOPS];
             float weight[TILE_K];
             int   prim[TILE_K];
@@ -163,12 +135,5 @@
                     }
                 }
             }
-        }
-        [[unroll]] for (int d = 1; d < NACT; d++) {
-            top = d;
-            idx_d[d]++;
-            if (idx_d[d] < meta.dim[d].order) break;
-            idx_d[d] = 0;
-        }
-    }
+#include "combo_close.glsl"
 }

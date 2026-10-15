@@ -29,15 +29,17 @@ from . import _spirv, knobs
 from ._abi import (
     _PROG_BINDINGS,
     ORDER_MAX_KEYS,
+    PROG_META_BINDING,
+    PROG_CALL_SPEC_IDS,
     PROG_META_INTS,
+    PROG_SPEC,
     PROG_SPEC_IDS,
     QUEUE_ROWS,
-    WALK_META_INTS,
 )
 from ._encode import require_push_descriptor
 from ._orderkernel import order_kernel_for
 from ._pipeline import PipelineSlot, _load_spv, required_subgroup_ops, strip_nan_preserve
-from ._ring import RingSlot, _align_up, _Scratch
+from ._ring import RingSlot, _Scratch
 from ._vk import void_ptr
 from .device import Tensor
 from .order import window_starts
@@ -121,17 +123,12 @@ class ProgKernel:
         self.layout = PipelineSlot(dev, 'gather', _PROG_BINDINGS, True, k.pipeline_cache,
                                    stats, spv=self.base['gather'], spec_ids=PROG_SPEC_IDS)
         self.programs: dict[bytes, PipelineSlot] = {}
-        # Recordings (a key-indexed LRU). Each slot's meta UBO holds the walk
-        # meta (binding 5) and, from pmeta_off bytes on, the program meta
-        # (binding 8).
-        align = max(16, int(limits.minUniformBufferOffsetAlignment))
-        self.pmeta_off = _align_up(4 * WALK_META_INTS, align)
-        self.meta_ints = self.pmeta_off // 4 + PROG_META_INTS
-        # Slot i owns timestamp queries 2i, 2i + 1 of query_pool.
-        self.ring = [RingSlot(dev, k.cmd_pool, self.meta_ints, len(_PROG_BINDINGS), i)
+        # Recordings (a key-indexed LRU), each with its meta UBO. Slot i
+        # owns timestamp queries 2i, 2i + 1 of query_pool.
+        self.ring = [RingSlot(dev, k.cmd_pool, PROG_META_INTS, len(_PROG_BINDINGS), i)
                      for i in range(PROG_RECORDINGS)]
         for s in self.ring:
-            s.preset(_PROG_BINDINGS, 5)
+            s.preset(_PROG_BINDINGS, PROG_META_BINDING)
         self.index: dict = {}
         # The chunk queue's counters (QUEUE), one per grid row, zeroed by
         # each recording that uses them.
@@ -168,19 +165,23 @@ class ProgKernel:
         #: device's free epoch when validated]: a repeated call skips validation.
         self.calls: dict = {}
 
-    def program(self, kind: str, **tapes) -> PipelineSlot:
+    def program(self, kind: str, fixed: dict, **tapes) -> PipelineSlot:
         """The pipeline slot of a program: module ``kind`` ('gather' or
-        'scatter') with its stubs replaced by the tapes (gsvk/_spirv.py
-        splice), one slot per distinct module, sharing the layout slot's
-        layouts."""
-        spv = _spirv.splice(self.base[kind], **tapes)
+        'scatter') with its stubs replaced by the tapes and the spec
+        constants it fixes (``fixed``, by field) made constants
+        (gsvk/_spirv.py splice, bake), one slot per distinct module, sharing
+        the layout slot's layouts; its pipelines take the call's spec
+        constants (PROG_CALL_SPEC_IDS)."""
+        ids = dict(PROG_SPEC)
+        spv = _spirv.bake(_spirv.splice(self.base[kind], **tapes),
+                          {ids[f]: v for f, v in fixed.items()})
         key = hashlib.sha1(spv).digest()
         slot = self.programs.get(key)
         if slot is None:
             name = 'gather' if kind == 'gather' else self.scatter_spv_name
             slot = self.programs[key] = PipelineSlot(
                 self.dev, name, _PROG_BINDINGS, True, self.k.pipeline_cache, self.stats,
-                spv=spv, spec_ids=PROG_SPEC_IDS, layout_of=self.layout)
+                spv=spv, spec_ids=PROG_CALL_SPEC_IDS, layout_of=self.layout)
         return slot
 
     # ---- order statistics for the launch rules -----------------------------------------

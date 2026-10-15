@@ -21,9 +21,8 @@
  * PROG_NIN0 / 1 / 2 floats a group, or a sample when shared by the groups:
  * PROG_GROUPED bit n clear) and the gather's two outputs (rows of
  * PROG_NOUT0 / 1 floats a group). The programs' scalars K[j] are
- * kc[kmap[j]], the call's scalar tensor through the slot map in the
- * program meta (as gsvk.Map), so one pipeline serves every slot
- * assignment.
+ * kc[meta.kmap[j]], the call's scalar tensor through the meta's slot map
+ * (as gsvk.Map), so one pipeline serves every slot assignment.
  *
  * Everything structural is a spec constant: the tables (per dim, which
  * variant each op uses; each variant's degp1; the jet's ops and components)
@@ -37,9 +36,6 @@
  * both instructions at load (gsvk/_pipeline.py strip_nan_preserve). */
 #extension GL_EXT_spirv_intrinsics : require
 spirv_execution_mode(capabilities = [4466], 4461, 32);
-
-const int PROG_MAX_VAR = 4;    /* distinct pieces a dim */
-const int PROG_MAX_K   = 16;   /* scalars a program reads */
 
 /* PROG_K and PROG_JET are declared by the module before the includes (the
  * gather sizes walk_common.glsl's shared tier by its jet). */
@@ -130,41 +126,14 @@ layout(constant_id = 278) const int PROG_JETW_13 = 0;
 layout(constant_id = 279) const int PROG_JETW_14 = 0;
 layout(constant_id = 280) const int PROG_JETW_15 = 0;
 
-layout(set = 0, binding = 6, std430) readonly buffer In0Buffer   { float in0[]; };
+layout(set = 0, binding = 2, std430) readonly buffer In0Buffer   { float in0[]; };
+layout(set = 0, binding = 3, std430) readonly buffer In1Buffer   { float in1[]; };
 layout(set = 0, binding = 7, std430) readonly buffer ConstBuffer { float kc[]; };
-/* var_off: coefficient offset (floats, into the coefs binding) of variant v
- * of shader dim d, entry d * PROG_MAX_VAR + v; var_degp1 its degp1, read
- * where the spec table cannot hold it (> 15). total_coef_floats: every
- * variant's coefficients, the range prog_stage_coefs stages. kmap: kc's
- * element of each scalar the programs read. */
-layout(set = 0, binding = 8, std430) uniform ProgMeta {
-    int var_off[MAX_NDIM * PROG_MAX_VAR];
-    int var_degp1[MAX_NDIM * PROG_MAX_VAR];
-    int total_coef_floats;
-    int kmap[PROG_MAX_K];
-} pmeta;
-layout(set = 0, binding = 9, std430) readonly buffer In1Buffer { float in1[]; };
 
 /* The programs' scalars, loaded once per invocation. */
 void prog_load_k(out float Kv[PROG_MAX_K]) {
     [[unroll]] for (int j = 0; j < PROG_MAX_K; j++)
-        Kv[j] = (j < PROG_NK) ? kc[pmeta.kmap[j]] : 0.0;
-}
-
-/* Whether every dim has one variant: the walk meta then describes every
- * piece (coef_offset, degp1), and the program meta's var_off and total are
- * not read. */
-const bool PROG_ONE_VAR = (PROG_NVAR_0 | PROG_NVAR_1) == 0;
-
-/* stage_coefs for every variant (the walk meta describes variant 0 only). */
-void prog_stage_coefs(uint tid) {
-    if (PROG_ONE_VAR) {
-        stage_coefs(tid);
-    } else if (USE_SMEM) {
-        for (uint i = tid; i < uint(pmeta.total_coef_floats); i += WG_SIZE) smem[i] = coefs[i];
-        barrier();
-        memoryBarrierShared();
-    }
+        Kv[j] = (j < PROG_NK) ? kc[meta.kmap[j]] : 0.0;
 }
 
 int prog_nvar(int d) {
@@ -200,11 +169,11 @@ int prog_vdeg(int d, int v) {
 }
 
 /* degp1 of variant v of dim d: the spec table's, or past 15 (where the
- * table holds 0) the meta's, variant 0's in the walk meta. */
+ * table holds 0) the meta's. */
 int prog_degp1(int d, int v) {
     int g = prog_vdeg(d, v);
     if (g != 0) return g;
-    return (v == 0) ? meta.dim[d].degp1 : pmeta.var_degp1[d * PROG_MAX_VAR + v];
+    return meta.var_degp1[d][v];
 }
 
 int prog_jetw(int e) {
@@ -236,7 +205,7 @@ bool prog_first_of_component(int e) {
  * in the spec table (<= 15), a loop past it. */
 float prog_w(int d, int v, int idx, float frac, ivec2 cr) {
     int g = prog_degp1(d, v);
-    int p = (v == 0) ? cr.y + idx * g : pmeta.var_off[d * PROG_MAX_VAR + v] + (cr.x + idx) * g;
+    int p = (v == 0) ? cr.y + idx * g : meta.var_off[d][max(v - 1, 0)] + (cr.x + idx) * g;
     return horner(p, prog_vdeg(d, v), g - 1, frac);
 }
 

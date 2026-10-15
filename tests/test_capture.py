@@ -29,7 +29,7 @@ def build(dev, seed: int = 0):
     """Everything one body uses, identical for the same seed: a nonlinear
     gather (tables that are not the identity), a scatter through the
     default tap and one through a squaring tap (merged taps), a Map moving
-    the primal, a 2D apply (concat), a sort (encode, histogram, permute)
+    the primal, a 2D interpolate (concat), a sort (encode, histogram, permute)
     and copies."""
     rng = np.random.default_rng(seed)
     w = types.SimpleNamespace()

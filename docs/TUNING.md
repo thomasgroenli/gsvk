@@ -414,6 +414,8 @@ over twice the bytes, and the 1D adjoint ran 1.6–1.8% slower on both GPUs
 with SASS identical except for the constant offsets. Now each dim's nine
 fields are one 36-byte record (`meta.dim[d]`), so the bytes a call reads
 no longer depend on MAX_NDIM. Encode's two per-dim arrays stay arrays.
+(The gather and scatter's one meta keeps eight fields a record, 32 bytes,
+with what only some calls read after the records: §9.9.)
 
 **Cost of the raise, measured.** RTX 3090 and RTX A6000, 1e6 sorted
 samples, GPU median of interleaved bursts, both builds in one process, and

@@ -26,7 +26,9 @@ from . import _trace as T
 # SPIR-V opcodes used here.
 _OpName, _OpMemberName, _OpExtInstImport, _OpExtInst = 5, 6, 11, 12
 _OpTypeBool, _OpTypeInt, _OpTypeFloat, _OpTypeStruct, _OpTypePointer = 20, 21, 22, 30, 32
-_OpConstant, _OpFunction, _OpFunctionParameter, _OpFunctionEnd = 43, 54, 55, 56
+_OpConstant, _OpSpecConstant = 43, 50
+_OpFunction, _OpFunctionParameter, _OpFunctionEnd = 54, 55, 56
+_SpecId = 1
 _OpVariable, _OpLoad, _OpStore, _OpAccessChain, _OpDecorate, _OpMemberDecorate = 59, 61, 62, 65, 71, 72
 _OpFNegate, _OpIAdd, _OpFAdd, _OpFSub, _OpFMul, _OpFDiv = 127, 128, 129, 131, 133, 136
 _OpIsNan, _OpLogicalOr, _OpSelect = 156, 166, 169
@@ -279,38 +281,22 @@ def _inputs_body(m: _Module, pre, params) -> list:
     return b.out
 
 
-def _tape_body(m: _Module, instrs, literals, phase: str, params, pre=()) -> list:
-    """The per-sample phase: 'gather' (prog_gather: E, P, Kv, O0, O1) or
-    'scatter' (prog_scatter: Kv, i0, i1, i2, G). LDP / LDA / LDS a load column a of the
-    group's row in input 0 / 1 / 2: the scatter's from the buffer, the
-    gather's from P, which prog_inputs filled (slot pre.index((n, a))). STS /
-    ST1 a write O0[a] / O1[a], the group's output values, STG a writes G[a],
-    LDK a reads the scalar Kv[a]."""
-    b = _Body(m)
-    u = m.ty['uint']
-    if phase == 'gather':
-        jet, P, K, O0, O1 = params
-        G = None
-        slot = {e: i for i, e in enumerate(pre)}
-    else:
-        jet, K, G = None, params[0], params[4]
-        i0, i1, i2 = (b.emit(_OpLoad, u, x) for x in params[1:4])
-        O0 = O1 = None
+_LOADS = frozenset({T.OP_LDE, T.OP_LDP, T.OP_LDA, T.OP_LDS})
+_STORES = frozenset({T.OP_STS, T.OP_ST1, T.OP_STG})
+
+
+def _emit(m: _Module, b: _Body, instrs, literals, K, load, store) -> list:
+    """A tape into ``b``, the same for every stub: literals, moves, the
+    scalars (LDK a reads Kv[a], ``K``) and arithmetic here; the stub's own
+    leaves through ``load(op, a)`` (the jet, an input, a weight) and its
+    outputs through ``store(op, a, value)``."""
     reg = {}
     zero = m.fconst(0.0)
     for op, dst, a, bb in instrs:
-        if op == T.OP_STS:
-            b.store('fn_float', O0, m.const('int', a), value=reg[bb])
-        elif op == T.OP_ST1:
-            b.store('fn_float', O1, m.const('int', a), value=reg[bb])
-        elif op == T.OP_STG:
-            b.store('fn_float', G, m.const('int', a), value=reg[bb])
-        elif op == T.OP_LDE:
-            reg[dst] = b.load('fn_float', jet, m.const('int', a))
-        elif op in _IN_OPS and phase == 'gather':
-            reg[dst] = b.load('fn_float', P, m.const('int', slot[(_IN_OPS[op], a)]))
-        elif op in _IN_OPS:
-            reg[dst] = b.load('sb_float', *b.buf(f'in{_IN_OPS[op]}', (i0, i1, i2)[_IN_OPS[op]], a))
+        if op in _STORES:
+            store(op, a, reg[bb])
+        elif op in _LOADS:
+            reg[dst] = load(op, a)
         elif op == T.OP_LDK:
             reg[dst] = b.load('fn_float', K, m.const('int', a))
         elif op == T.OP_LIT:
@@ -320,72 +306,81 @@ def _tape_body(m: _Module, instrs, literals, phase: str, params, pre=()) -> list
         else:
             reg[dst] = b.arith(op, reg.get(a, zero), reg.get(bb, zero), reg.get(dst, zero))
     return b.out
+
+
+def _tape_body(m: _Module, instrs, literals, phase: str, params, pre=()) -> list:
+    """The per-sample phase: 'gather' (prog_gather: E, P, Kv, O0, O1) or
+    'scatter' (prog_scatter: Kv, i0, i1, i2, G). LDE a reads the jet's E[a];
+    LDP / LDA / LDS a load column a of the group's row in input 0 / 1 / 2:
+    the scatter's from the buffer, the gather's from P, which prog_inputs
+    filled (slot pre.index((n, a))). STS / ST1 a write O0[a] / O1[a], the
+    group's output values, STG a writes G[a]."""
+    b = _Body(m)
+    if phase == 'gather':
+        jet, P, K, O0, O1 = params
+        slot = {e: i for i, e in enumerate(pre)}
+
+        def load(op, a):
+            if op == T.OP_LDE:
+                return b.load('fn_float', jet, m.const('int', a))
+            return b.load('fn_float', P, m.const('int', slot[(_IN_OPS[op], a)]))
+
+        def store(op, a, v):
+            b.store('fn_float', O0 if op == T.OP_STS else O1, m.const('int', a), value=v)
+    else:
+        K, G = params[0], params[4]
+        rows = [b.emit(_OpLoad, m.ty['uint'], x) for x in params[1:4]]
+
+        def load(op, a):
+            n = _IN_OPS[op]
+            return b.load('sb_float', *b.buf(f'in{n}', rows[n], a))
+
+        def store(op, a, v):
+            b.store('fn_float', G, m.const('int', a), value=v)
+    return _emit(m, b, instrs, literals, K, load, store)
 
 
 def _tap_tape_body(m: _Module, instrs, literals, params) -> list:
     """A traced tap program (prog_tap: G, W, Kv, D): LDE a loads G[a], LDA
-    a the tap's weight in op a (W[a]), LDK a the scalar Kv[a]; STS c writes
-    the value to D[c], the tap's scatter value for component c. The kernel
-    zeroes D; a component's first STS assigns, as 0 + x does not fold under
-    the IEEE-exact mode (one add a component, combo and group), and a later
-    one adds."""
+    a the tap's weight in op a (W[a]); STS c writes the value to D[c], the
+    tap's scatter value for component c. The kernel zeroes D; a component's
+    first STS assigns, as 0 + x does not fold under the IEEE-exact mode (one
+    add a component, combo and group), and a later one adds."""
     b = _Body(m)
     G, W, K, D = params
-    reg = {}
-    zero = m.fconst(0.0)
     written = set()
-    for op, dst, a, bb in instrs:
-        if op == T.OP_STS:
-            idx = m.const('int', a)
-            if a in written:
-                old = b.load('fn_float', D, idx)
-                b.store('fn_float', D, idx, value=b.fop(_OpFAdd, old, reg[bb]))
-            else:
-                b.store('fn_float', D, idx, value=reg[bb])
-                written.add(a)
-        elif op == T.OP_LDE:
-            reg[dst] = b.load('fn_float', G, m.const('int', a))
-        elif op == T.OP_LDA:
-            reg[dst] = b.load('fn_float', W, m.const('int', a))
-        elif op == T.OP_LDK:
-            reg[dst] = b.load('fn_float', K, m.const('int', a))
-        elif op == T.OP_LIT:
-            reg[dst] = m.const('float', literals[a] & 0xFFFFFFFF)
-        elif op == T.OP_MOV:
-            reg[dst] = reg[a]
-        else:
-            reg[dst] = b.arith(op, reg.get(a, zero), reg.get(bb, zero), reg.get(dst, zero))
-    return b.out
+
+    def load(op, a):
+        return b.load('fn_float', G if op == T.OP_LDE else W, m.const('int', a))
+
+    def store(op, a, v):
+        idx = m.const('int', a)
+        if a in written:
+            v = b.fop(_OpFAdd, b.load('fn_float', D, idx), v)
+        written.add(a)
+        b.store('fn_float', D, idx, value=v)
+    return _emit(m, b, instrs, literals, K, load, store)
 
 
 def _map_body(m: _Module, instrs, literals, slots_in, slots_out, params) -> list:
     """A map program (map.comp.glsl's map_prog: i, K, red): LDP j loads input j
-    at element i from its tensor's binding (slots_in[j]), LDK j the scalar
-    K[j]; STS m stores output m (binding slots_out[m]), STG the value the
-    call reduces."""
+    at element i from its tensor's binding (slots_in[j]); STS m stores output
+    m (binding slots_out[m]), STG the value the call reduces."""
     b = _Body(m)
     i_p, K, red = params
     i = b.emit(_OpLoad, m.ty['uint'], i_p)
     member = m.const('int', 0)
     t = lambda s: m.blocks[f'T{s}Buffer']
-    reg = {}
-    zero = m.fconst(0.0)
-    for op, dst, a, bb in instrs:
-        if op == T.OP_STS:
-            b.store('sb_float', t(slots_out[a]), member, i, value=reg[bb])
-        elif op == T.OP_STG:
-            b.out.append([_OpStore, red, reg[bb]])
-        elif op == T.OP_LDP:
-            reg[dst] = b.load('sb_float', t(slots_in[a]), member, i)
-        elif op == T.OP_LDK:
-            reg[dst] = b.load('fn_float', K, m.const('int', a))
-        elif op == T.OP_LIT:
-            reg[dst] = m.const('float', literals[a] & 0xFFFFFFFF)
-        elif op == T.OP_MOV:
-            reg[dst] = reg[a]
+
+    def load(op, a):
+        return b.load('sb_float', t(slots_in[a]), member, i)
+
+    def store(op, a, v):
+        if op == T.OP_STG:
+            b.out.append([_OpStore, red, v])
         else:
-            reg[dst] = b.arith(op, reg.get(a, zero), reg.get(bb, zero), reg.get(dst, zero))
-    return b.out
+            b.store('sb_float', t(slots_out[a]), member, i, value=v)
+    return _emit(m, b, instrs, literals, K, load, store)
 
 
 def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
@@ -395,6 +390,31 @@ def splice_map(spv: bytes, instrs, literals, slots_in, slots_out) -> bytes:
     m = _Module(spv)
     m.replace_body(_STUBS['map'], lambda p: _map_body(m, instrs, literals, slots_in, slots_out, p))
     return m.bytes()
+
+
+def bake(spv: bytes, values: dict) -> bytes:
+    """The module with the 32-bit spec constants of the ids in ``values``
+    made constants of those values (OpSpecConstant to OpConstant, their
+    SpecId dropped): what a program fixes is in its module, and a
+    pipeline's specialisation carries only what varies by call."""
+    w = array.array('I')
+    w.frombytes(spv)
+    by_id, i = {}, 5
+    while i < len(w):
+        n, op = w[i] >> 16, w[i] & 0xFFFF
+        if op == _OpDecorate and w[i + 2] == _SpecId and w[i + 3] in values:
+            by_id[w[i + 1]] = values[w[i + 3]] & 0xFFFFFFFF
+        i += n
+    out, i = w[:5], 5
+    while i < len(w):
+        n, op = w[i] >> 16, w[i] & 0xFFFF
+        if op == _OpSpecConstant and w[i + 2] in by_id:
+            assert n == 4, 'a 32-bit spec constant'
+            out.extend(((4 << 16) | _OpConstant, w[i + 1], w[i + 2], by_id[w[i + 2]]))
+        elif not (op == _OpDecorate and w[i + 2] == _SpecId and w[i + 1] in by_id):
+            out.extend(w[i:i + n])
+        i += n
+    return out.tobytes()
 
 
 def splice(spv: bytes, gather=None, scatter=None, tap=None) -> bytes:

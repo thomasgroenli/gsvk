@@ -9,9 +9,9 @@
     #   (an input's row: its group's W columns, or the row of a shared one)
 
     s = gsvk.Scatter(fn, components=4, tap=None, k=())
-    s(tpbs, x, out, ins=(), k=S, at={}, accumulate=True, shared=())
+    s(tpbs, x, primal, ins=(), k=S, at={}, accumulate=True, shared=())
     # per sample s and group b:  G = fn(*[t[s] for t in ins], k)
-    # per tap i:  out[i, b K + c] += tap(G, w, k)[c]               w[j]: tpb j's weight
+    # per tap i:  primal[i, b K + c] += tap(G, w, k)[c]            w[j]: tpb j's weight
     #             default tap (G a dict {(j, c): value}): sum_j G[(j, c)] * w[j]
 
 A program is a Python function in the program language (gsvk/_trace.py:
@@ -63,7 +63,7 @@ import numpy as np
 
 from . import _program as P
 from . import _spirv
-from ._abi import PROG_MAX_COMP, PROG_MAX_JET, PROG_MAX_K, PROG_MAX_OPS
+from ._abi import PROG_MAX_COMP, PROG_MAX_JET, PROG_MAX_K, PROG_MAX_OPS, pack_jet
 from ._args import tensors
 from ._launch import call, fast, merge_tables
 from ._trace import _ARITH, MAX_G, OP_LDA, OP_LDE, OP_LDK, OP_LDP, OP_LDS, Graph, Sym, Tape
@@ -105,6 +105,17 @@ def _components(K, what: str) -> int:
             or not 1 <= K <= PROG_MAX_COMP:
         raise InvalidError(f'{what}: components must be an int in 1..{PROG_MAX_COMP}, not {K!r}')
     return int(K)
+
+
+def _fixed(K, ops, jet, n_g, n_k, nout0, nout1, tap_linear, npre) -> dict:
+    """The spec constants a program fixes, by field (gsvk/_abi.py
+    PROG_PROGRAM_FIELDS); its module holds them as constants. The jet's
+    entries name their tpb by its place among the program's (``ops``)."""
+    opmap = {j: i for i, j in enumerate(ops)}
+    return dict(prog_k=K, prog_nops=len(ops), prog_jet=max(len(jet), 1), prog_ng=n_g,
+                prog_nk=n_k, prog_nout0=nout0, prog_nout1=nout1,
+                prog_tap_linear=int(tap_linear), prog_npre=npre,
+                **pack_jet([(opmap[j], c) for j, c in jet]))
 
 
 def _linear_in_w(nodes, outs) -> bool:
@@ -202,6 +213,8 @@ class Gather:
         #: The (input, column) pairs the program reads: the kernel loads them
         #: into P (gsvk/_spirv.py prog_inputs) before the walk where it can.
         self._pre = _spirv.input_slots(self._tape.instrs)
+        self._fixed = _fixed(K, self._ops, self.jet, 1, len(self.names), self.widths[0],
+                             self.widths[1] if len(self.widths) > 1 else 0, False, len(self._pre))
         self._uid = next(_uids)
         self._slots = weakref.WeakKeyDictionary()   # ProgKernel -> its pipeline slot
 
@@ -212,7 +225,8 @@ class Gather:
     def _slot(self, pk):
         s = self._slots.get(pk)
         if s is None:
-            s = self._slots[pk] = pk.program('gather', gather=(self._tape.instrs, self._tape.literals))
+            s = self._slots[pk] = pk.program('gather', self._fixed,
+                                             gather=(self._tape.instrs, self._tape.literals))
         return s
 
     def __call__(self, tpbs, x, primal, outs, ins=(), k=None, at=None, shared=(),
@@ -338,6 +352,8 @@ class Scatter:
         # (tpb, component) are then the kernel's jet table.
         self._tap_linear = tap is None and len(self._ops) == 1
         self.jet = keys if self._tap_linear else []
+        self._fixed = _fixed(self.K, self._ops, self.jet, self._n_g, len(self.names), 1, 0,
+                             self._tap_linear, 0)
         self._uid = next(_uids)
         self._slots = weakref.WeakKeyDictionary()
 
@@ -350,16 +366,16 @@ class Scatter:
         s = self._slots.get(pk)
         if s is None:
             s = self._slots[pk] = pk.program(
-                'scatter', scatter=(self._tape.instrs, self._tape.literals),
+                'scatter', self._fixed, scatter=(self._tape.instrs, self._tape.literals),
                 tap=(self._tap_tape.instrs, self._tap_tape.literals))
         return s
 
-    def __call__(self, tpbs, x, out, ins=(), k=None, at=None, accumulate=True,
+    def __call__(self, tpbs, x, primal, ins=(), k=None, at=None, accumulate=True,
                  shared=()) -> None:
-        """out[i, c] (+)= the program's taps (module docstring). Returns once
+        """primal[i, c] (+)= the program's taps (module docstring). Returns once
         the work is queued."""
-        if self.linear and fast(self, 'scatter', tpbs, x, out, (), ins, k, at, shared,
-                                accumulate, None, (out,)):
+        if self.linear and fast(self, 'scatter', tpbs, x, primal, (), ins, k, at, shared,
+                                accumulate, None, (primal,)):
             return
         ins = tensors(ins, 'ins', 'Scatter')
         tables = None
@@ -367,12 +383,12 @@ class Scatter:
             if not self.linear:
                 # Which dims can map two taps of a sample to one coefficient:
                 # read from the tables (a transfer: outside the device lock).
-                tables = merge_tables(tpbs, out, self._ops)
+                tables = merge_tables(tpbs, primal, self._ops)
                 for t in tables:
                     t.read()
-            done = call(self, 'scatter', tpbs, x, out, [], ins, k, at, shared, accumulate,
+            done = call(self, 'scatter', tpbs, x, primal, [], ins, k, at, shared, accumulate,
                         tables)
             if done == 'zero':                       # no samples, accumulate=False
-                out.zero()
+                primal.zero()
             if done:
                 return

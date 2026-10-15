@@ -12,10 +12,11 @@ builds scan_add differently and 14.0 most modules. tests/test_shaders.py
 checks that the committed .spv match their GLSL.
 
 Every shader builds once with no defines. Gather and Scatter
-(gsvk/gather.py) are gather and scatter, sharing
-walk_common.glsl, prog_common.glsl and
-prog_samples.glsl (#include, resolved next to the including file);
-their program stubs are replaced at pipeline creation (gsvk/_spirv.py).
+(gsvk/gather.py) are gather and scatter, sharing walk_common.glsl,
+prog_common.glsl, walk_main.glsl (main), prog_samples.glsl and the combo
+odometer (combo_open.glsl, combo_close.glsl) (#include, resolved next to
+the including file); their program stubs are replaced at pipeline
+creation (gsvk/_spirv.py).
 The gather needs no subgroup or atomic capability, so it has one build.
 The scatter (with scatter_head.glsl, scatter_ops.glsl
 and scatter_classify.glsl) builds again with -DUSE_ATOMIC_FLOAT (_af:
@@ -26,7 +27,8 @@ needs subgroup shuffle and ballot). The host loads the first of _grp,
 plain, _nosg whose declared subgroup operations the device supports.
 
 map (gsvk.Map) has one build; its program stub is replaced at
-pipeline creation, as the gather's.
+pipeline creation, as the gather's. The encode family shares
+encode_common.glsl; permute's inverse is a spec constant (INVERSE).
 """
 
 from __future__ import annotations
@@ -57,7 +59,6 @@ VARIANTS = [
     ('scan_add',    'scan_add',    []),
     ('indices',     'indices',     []),
     ('permute',     'permute',     []),
-    ('unpermute',   'unpermute',   []),
     ('order_changes', 'order_changes', []),
     ('order_mark',  'order_mark',  []),
     ('order_dilate', 'order_dilate', []),

@@ -55,10 +55,10 @@ const int RGN = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;
 const int OUT0_N = PROG_NOUT0 > 0 ? PROG_NOUT0 : 1;
 const int OUT1_N = PROG_NOUT1 > 0 ? PROG_NOUT1 : 1;
 
-layout(set = 0, binding = 1,  std430) readonly buffer PrimalBuffer { float primal[]; };
-layout(set = 0, binding = 2,  std430) writeonly buffer Out0Buffer { float out0[]; };
-layout(set = 0, binding = 10, std430) writeonly buffer Out1Buffer { float out1[]; };
-layout(set = 0, binding = 11, std430) readonly buffer In2Buffer { float in2[]; };
+layout(set = 0, binding = 1, std430) readonly buffer PrimalBuffer { float primal[]; };
+layout(set = 0, binding = 4, std430) readonly buffer In2Buffer { float in2[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer Out0Buffer { float out0[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer Out1Buffer { float out1[]; };
 
 float read_primal(uint idx) { return primal[idx]; }
 
@@ -196,61 +196,7 @@ void gather_coop(uint chunk_base, int g_base, int ng, uint B, float Kv[PROG_MAX_
     barrier();
 }
 
-void main() {
-    const uint chunk_size  = LANES_WG * uint(TILE_K);
-    const uint grid_stride = gl_NumWorkGroups.x * chunk_size;
-    const uint tid         = gl_LocalInvocationID.x;
-    const int  split_slot  = int(tid % SPLIT_CS);
-    const int  st0         = split_slot % COMBO_SPLIT0;
-    const int  st1         = split_slot / COMBO_SPLIT0;
-    prog_stage_coefs(tid);
-    float Kv[PROG_MAX_K];
-    prog_load_k(Kv);
-    const uint B = uint(meta.n_channels / PROG_K);
-
-  for (uint chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : gl_WorkGroupID.x * chunk_size;
-       chunk_base < uint(meta.n_samples);
-       chunk_base = (QUEUE != 0) ? queue_next(chunk_size) : chunk_base + grid_stride) {
-
+/* Sample slot k's sample: SPLIT_CS consecutive invocations share one. */
 #define SAMPLE_OF(k) (chunk_base + uint(k) * LANES_WG + tid / SPLIT_CS)
-#include "prog_samples.glsl"
-
-    /* DIM0_CACHE: this lane's dim-0 factors per variant, i0 = st0 + j *
-     * COMBO_SPLIT0, and offsets, once per sample. */
-    float w0c[TILE_K][PROG_MAX_VAR][DIM0_CACHE_MAX];
-    int   p0c[TILE_K][DIM0_CACHE_MAX];
-    [[unroll]] for (int k = 0; k < TILE_K; k++) {
-        [[unroll]] for (int j = 0; j < DIM0_CACHE; j++) {
-            p0c[k][j] = 0;
-            [[unroll]] for (int v = 0; v < PROG_MAX_VAR; v++) w0c[k][v][j] = 0.0;
-            if (!valid[k]) continue;
-            [[unroll]] for (int v = 0; v < PROG_MAX_VAR; v++)
-                if (v < prog_nvar(0))
-                    w0c[k][v][j] = prog_w(0, v, st0 + j * COMBO_SPLIT0, ix_frac[k][0], crow[k][0]);
-            p0c[k][j] = prog_addr(0, st0 + j * COMBO_SPLIT0, ix_int[k][0]);
-        }
-    }
-
-    /* Group chunks go round-robin over gl_WorkGroupID.y; the tail chunk
-     * belongs to the y it would come next to. */
-    int n_full_chunks = int(B) / MAX_CACHED_CH;
-    int tail_start    = n_full_chunks * MAX_CACHED_CH;
-    int tail          = int(B) - tail_start;
-
-    [[loop]] for (int chunk = int(gl_WorkGroupID.y); chunk < n_full_chunks;
-                 chunk += int(gl_NumWorkGroups.y)) {
-        int g_base = chunk * MAX_CACHED_CH;
-        int ng = MAX_CACHED_CH;
-#define CHUNK_TAIL 0
-#include "gather_chunk.glsl"
-#undef CHUNK_TAIL
-    }
-    if (tail > 0 && int(gl_WorkGroupID.y) == n_full_chunks % int(gl_NumWorkGroups.y)) {
-        int g_base = tail_start;
-        int ng = tail;
-#define CHUNK_TAIL 1
-#include "gather_chunk.glsl"
-#undef CHUNK_TAIL
-    }
-  } /* end grid-stride for */
-}
+#define CHUNK_GROUPS MAX_CACHED_CH                 /* MAX_CACHED_CH counts groups */
+#include "walk_main.glsl"

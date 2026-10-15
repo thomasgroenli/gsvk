@@ -194,8 +194,7 @@ class RingSlot(_Writes):
         self.cmd_handle = self.cmd.value   # raw handle for Device._enqueue
         self.signal_value = 0                   # 0 = never submitted
         self.ts_pending = None                  # (adjoint, ndim, n_samples, idx) awaiting readback
-        self.meta_ubo, self.meta_mem, raw, _ = dev._create_host_visible(
-            4 * meta_ints, vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        self.meta_ubo, self.meta_mem, raw, _ = dev._create_meta(4 * meta_ints)
         self.meta_view = raw[:4 * meta_ints].view(np.int32)
         self.meta_bytes = 4 * meta_ints
         self.meta_offset = 0

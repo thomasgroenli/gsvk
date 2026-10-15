@@ -1,7 +1,7 @@
 """Seeded differential stress test: gsvk on the device vs a numpy mirror.
 
 Interleaves write, zero, copy_, encode, histogram, permute / unpermute,
-apply (fwd/adj, accumulate/overwrite, ndim 1-3, negative strides and
+interpolate / spread (accumulate/overwrite, ndim 1-3, negative strides and
 tables, call periods 1-5), free (plus use of a freed tensor), in-place
 coefficient / table / knot rewrites, coefficient-tensor swaps, stride
 mutation and gsvk.wait_idle(). Every numpy() read is compared with the
@@ -36,7 +36,7 @@ F32 = np.float32
 N_BIG = 20000
 READ_EVERY = 0.04
 OPS = (('write_x', 2), ('encode', 5), ('histogram', 4), ('permute', 4), ('unpermute', 3),
-       ('permute_dual', 3), ('apply_episode', 12), ('zero', 3), ('copy', 3), ('write', 2),
+       ('permute_dual', 3), ('identity_episode', 12), ('zero', 3), ('copy', 3), ('write', 2),
        ('free', 1.5), ('mutation', 3), ('wait_idle', 0.7), ('kv_write', 1))
 
 
@@ -273,7 +273,7 @@ class Problem:
         P = (self.Pa if adjoint else self.P)[int(rng.integers(2))]
         return X, P, D, adjoint, acc
 
-    def do_apply(self, spec):
+    def do_identity(self, spec):
         s = self.s
         X, P, D, adjoint, acc = spec
         out = P if adjoint else D
@@ -286,16 +286,16 @@ class Problem:
         else:
             d = ref.interpolate(self.host_tpb(), s.M[X.uid], p, d, accumulate=True).astype(F32)
         s.M[out.uid] = p if adjoint else d
-        s.counts['apply_ad' if adjoint else 'apply_fw'] += 1
+        s.counts['spread' if adjoint else 'interpolate'] += 1
 
-    def op_apply_episode(self):
+    def op_identity_episode(self):
         s = self.s
         period = int(s.rng.integers(1, 6))
         specs = [self.call_spec() for _ in range(period)]
         for _ in range(int(s.rng.integers(1, 5))):
             for spec in specs:
-                self.do_apply(spec)
-                s.hist.append(f'nd{self.ndim} apply adj={int(spec[3])} acc={int(spec[4])} '
+                self.do_identity(spec)
+                s.hist.append(f'nd{self.ndim} identity adj={int(spec[3])} acc={int(spec[4])} '
                               f'X={spec[0].shape[0]}')
             if s.rng.random() < 0.3:
                 self.random_mutation()
@@ -382,7 +382,7 @@ class Problem:
             b.pieces.free()
             try:
                 gsvk.interpolate(self.tpb, X, P, D, accumulate=True)
-                s.fail('MISMATCH: apply with a freed coefficient tensor did not raise')
+                s.fail('MISMATCH: interpolate with a freed coefficient tensor did not raise')
             except gsvk.InvalidError:
                 s.counts['freed_rejected'] += 1
             b.pieces = s.T(self.rand_coef(d))

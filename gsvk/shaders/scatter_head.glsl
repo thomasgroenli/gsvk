@@ -50,6 +50,8 @@ layout(constant_id = 21) const int SG_FULL = 0;
 layout(constant_id = 28) const int RUNS = 0;
 
 /* One invocation per sample (COMBO_SPLIT is forward only). */
+const int  COMBO_SPLIT0 = 1;
+const int  COMBO_SPLIT1 = 1;
 const uint SPLIT_CS = 1u;
 const uint LANES_WG = WG_SIZE;
 

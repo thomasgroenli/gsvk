@@ -11,6 +11,7 @@ from . import knobs
 from ._abi import (
     _EM_KV_OFFSET,
     _EM_N_KNOTS,
+    _EM_STRIDE,
     _ENCODE_BINDINGS,
     ENCODE_META_INTS,
     INT32_MAX,
@@ -69,7 +70,7 @@ class EncodeKernel:
         self.slots = {name: PipelineSlot(dev, name, _ENCODE_BINDINGS, True, k.pipeline_cache,
                                          k.stats_fns)
                       for name in ('encode', 'count', 'scan', 'scan_reduce', 'scan_add',
-                                   'indices', 'permute', 'unpermute')}
+                                   'indices', 'permute')}
         # Histogram scratch, shared by every histogram recording.
         self.hist_cursors = _Scratch(dev)    # per-bucket cursors (indices, atomic mode)
         self.hist_rank = _Scratch(dev)       # per-sample rank (rank mode)
@@ -89,7 +90,7 @@ class EncodeKernel:
     def _meta(self, n_samples: int, B: int = 0, stride: int = 0) -> np.ndarray:
         em = self._emeta
         em[:] = 0
-        em[0], em[1], em[3] = n_samples, B, stride
+        em[0], em[1], em[_EM_STRIDE] = n_samples, B, stride
         return em
 
     def _run(self, name: str, key, op: str, uses, writes, record) -> None:
@@ -236,7 +237,7 @@ class EncodeKernel:
         ``lanes`` = 4-byte elements per row (validate_permute_inputs)."""
         op = 'unpermute' if inverse else 'permute'
         k = self.k
-        pslot = self.slots[op]
+        pslot = self.slots['permute']
         n_samples = src.shape[0]
         if n_samples == 0:
             return
@@ -247,7 +248,7 @@ class EncodeKernel:
         def record(slot):
             slot.write_meta(self._meta(n_samples, stride=lanes))
             cmd = slot.cmd
-            _vkCmdBindPipeline(cmd, _COMPUTE, pslot.get())
+            _vkCmdBindPipeline(cmd, _COMPUTE, pslot.get((int(inverse),)))   # INVERSE
             push5(k, cmd, slot, pslot.pll, src.buffer, sample_indices.buffer, dst.buffer,
                   src.buffer)
             _vkCmdDispatch(cmd, groups, 1, 1)

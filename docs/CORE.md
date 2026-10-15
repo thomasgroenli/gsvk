@@ -638,6 +638,59 @@ Nothing was built.
   and the merge would give the tuned gather a second mode to save one
   small kernel's code. `Map` stays its own kernel.
 
+### 7.7 The cleanup (2026-10-15)
+
+An audit of the tree at 91ebd48 (the contract, layout, structure, and
+patterns that could be general), worked through in its order on branch
+`cleanup`:
+
+1. **No API change** (7ed5e2b): dead code (four spec ids and five shader
+   functions read by nothing, tracer opcodes and the pre-SPIR-V tape
+   encoding, host leftovers), apply- and Fit-era leftovers, docs that
+   described older code, the recording-cache test bounded by the wrong ring.
+2. **The API** (8bf04f4, ae9fd26):
+   - `interpolate` / `spread`, the identity programs, are public (one copy;
+     the tests' `apply` shim is gone);
+   - `SortPlan` is the sort (`x_sorted`, `sample_indices`, `update`);
+   - the oracles take their call's own arguments;
+   - `Basis1D.pieces`, and identity addressing is the basis's (`table=None`),
+     not a flag on a tensor;
+   - one error per kind, `GSVK_*` knobs, `Device` / `Tensor` / `Capture`
+     narrowed to the contract, `Kron.tune` explicit.
+3. **Internals** (de3e629): one tracing front-end over generic leaves
+   (`_program.py`), one dispatch path (`Kernel.run`), the kernel's families
+   split out of `_kernel.py`, launch planning out of `gather.py`; the ABI
+   tests complete (the order family, the program meta, spec ids nothing
+   reads).
+4. **A value type for the tpbs' shared addressing: not built.** It would
+   have described each dim's order, coef_period, stride and table once for
+   all tpbs of a call. With identity addressing on the basis, what is left
+   is one rule, "the same table tensor, or None for each", which the call's
+   check states and `Space.on` meets by construction (uploads deduplicated
+   by content). A type would be a second way to describe a tpb for that one
+   case. Revisit if hand-built chains like rowsolve's grow.
+5. **Shaders** (TUNING §9.9): one meta UBO, in device-local memory where
+   the device has it (the dispatch floor 0.5–0.6 µs lower), with one
+   binding numbering for the gather and the scatter; one walk (`main()`,
+   the combo odometer); the encode family's shared declarations and
+   `permute`'s inverse as a spec constant (19 modules); one SPIR-V
+   emitter; the spec constants a program fixes baked into its module
+   (identical SASS); the scatter's grid named `primal`, as everywhere else.
+
+Not done, and why:
+
+- **A generated ABI header.** Every value mirrored between `_abi.py` and
+  the GLSL is checked by `tests/test_abi.py`, reflected from the committed
+  SPIR-V or read from the GLSL; a header would carry only the eight or so
+  numeric constants.
+- **One stub protocol** (the memory traffic in GLSL, the stubs taking
+  arrays alike). The emitter is one; the scatter and `Map` still load their
+  inputs in the emitted code. Moving them changes the compiled adjoint for
+  consistency alone, and `Map`'s cost is unmeasured.
+- **Sorting as composition** (`x @ A` holding a permutation, so `M.T @ r`
+  runs sorted: 0.89 against 4.50 ms in the README's table). Not in the
+  audit's order; when to sort is a policy to measure first.
+
 ## 8. Risks
 
 - **Performance of the split passes.**

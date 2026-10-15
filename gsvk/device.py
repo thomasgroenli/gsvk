@@ -35,7 +35,7 @@ from ._pool import DevicePool, PoolAlloc
 from ._vk import (RAW_SUCCESS, RAW_TIMEOUT, UINT64_MAX, VOID_P, check, check_raw, cstr,
                   device_command, ptr_to, void_ptr)
 from .encoded import ENCODED
-from .errors import InvalidError, ShapeError
+from .errors import InvalidError, ShapeError, VulkanError
 
 if TYPE_CHECKING:
     from .capture import Capture
@@ -70,6 +70,7 @@ _DTYPES = (np.dtype(np.float32), np.dtype(np.int32), ENCODED)
 
 _HV = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
 _HC = vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+_DL = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
 _HCACHED = vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT
 #: Readback staging, preferred first: cached reads run ~70x faster than
 #: write-combined ones; a non-coherent cached type needs an invalidate.
@@ -571,6 +572,18 @@ class Device:
             check(r, 'vkMapMemory')
         view = np.ctypeslib.as_array((ctypes.c_uint8 * max(int(size), 4)).from_address(p.value))
         return buf, mem, view, got
+
+    def _create_meta(self, size: int):
+        """A kernel's meta UBO, as _create_host_visible: in device-local
+        host-visible memory where the device has it (a discrete GPU's BAR),
+        which a dispatch reads without crossing the bus (its floor about 0.6
+        µs lower on an RTX 3090, TUNING §9.9), else in system memory (also
+        when that heap is full)."""
+        usage = vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+        try:
+            return self._create_host_visible(size, usage, _DL | _HV | _HC, _HV | _HC)
+        except VulkanError:
+            return self._create_host_visible(size, usage)
 
     def _destroy_buffer(self, buf, mem) -> None:
         if buf:

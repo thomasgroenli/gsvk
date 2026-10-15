@@ -89,7 +89,7 @@ class Tensors(unittest.TestCase):
             for i in range(3):
                 Dt.write(dual)                       # copy engine
                 gsvk.interpolate(tpb, X, P, Dt, accumulate=True)   # compute, after the write
-                got = Dt.numpy()                     # copy engine, after the apply
+                got = Dt.numpy()                     # copy engine, after the interpolate
                 want = expected(coefs, strides, tables, x, primal, dual, False) + dual
                 assert np.abs(got - want).max() <= 2e-5 * np.abs(want).max(), i
                 Dt.zero()                            # compute queue
@@ -289,8 +289,8 @@ class Views(unittest.TestCase):
         self.assertEqual(t.version, v.version)
         self.assertFalse(v.numpy().any())
 
-    def test_chained_applies(self):
-        """An apply's dual, viewed as the next apply's primal (Kron's passes),
+    def test_chained_calls(self):
+        """An interpolate's output, viewed as the next one's primal (Kron's passes),
         and caches that see a write through the other name."""
         dev = self.dev
         rng = np.random.default_rng(5)
@@ -305,7 +305,7 @@ class Views(unittest.TestCase):
         gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
         want = ref.interpolate([gsvk.Basis1D(tent_coefficients(16))], x2.numpy(), mid.numpy())
         np.testing.assert_allclose(out.numpy(), want, rtol=1e-6)
-        mid.view((16,)).fill(1.0)                      # a write the next apply must see
+        mid.view((16,)).fill(1.0)                      # a write the next call must see
         gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
         np.testing.assert_allclose(out.numpy(), 1.0, rtol=1e-6)
 

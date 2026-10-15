@@ -3,7 +3,7 @@
     gsvk.interpolate(tpb, x, primal, dual)       reference.interpolate(tpb, x, primal, dual)
     gsvk.spread(tpb, x, primal, dual)            reference.spread(tpb, x, primal, dual)
     g(tpbs, x, primal, outs, ins=..., k=S, at=)  reference.gather(g, tpbs, x, primal, outs, ...)
-    s(tpbs, x, out, ins=..., k=S, at=)           reference.scatter(s, tpbs, x, out, ...)
+    s(tpbs, x, primal, ins=..., k=S, at=)        reference.scatter(s, tpbs, x, primal, ...)
     m(outs, ins, k=S, at=)                       reference.map(m, outs, ins, k=S, at=)
     gsvk.order_stats(tpb, x, shape, windows)     reference.order_stats(tpb, x, shape, windows)
 
@@ -162,16 +162,16 @@ def gather(prog, tpbs, x, primal, outs=None, ins=(), k=None, at=None, shared=(),
     return out
 
 
-def scatter(prog, tpbs, x, out, ins=(), k=None, at=None, accumulate: bool = True,
+def scatter(prog, tpbs, x, primal, ins=(), k=None, at=None, accumulate: bool = True,
             shared=()) -> np.ndarray:
-    """Float64 oracle of the :class:`gsvk.Scatter` call ``prog(tpbs, x, out,
-    ins, k, at, accumulate, shared)``: ``out`` (``(*extents, channels)``)
+    """Float64 oracle of the :class:`gsvk.Scatter` call ``prog(tpbs, x, primal,
+    ins, k, at, accumulate, shared)``: ``primal`` (``(*extents, channels)``)
     after the call, its taps added per group of the program's components. A
     tap that is not linear in w sees each coefficient once per sample, with
     the summed weight of the sample's taps that address it."""
     from ._trace import evaluate
     x = _encoded(x)
-    base_out = _host(out)
+    base_out = _host(primal)
     shape = base_out.shape
     C = shape[-1]
     K = prog.K
