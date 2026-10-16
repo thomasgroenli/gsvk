@@ -12,7 +12,7 @@ scatter through tpbs**. Everything else belongs at a higher level. The aim
 is a kernel surface that is small, testable primitive by primitive, and easy
 to tune and optimise.
 
-gsvk is also what a user downloads to interpolate, to write their own
+gsvk is also what a user downloads to evaluate, to write their own
 programs, or to sit under a higher-level fitting library. Both of those
 need bases: a knot vector, a space, its derivatives, and `x @ A @ c`. So
 gsvk is one package in **two layers**:
@@ -649,8 +649,9 @@ patterns that could be general), worked through in its order on branch
    encoding, host leftovers), apply- and Fit-era leftovers, docs that
    described older code, the recording-cache test bounded by the wrong ring.
 2. **The API** (8bf04f4, ae9fd26):
-   - `interpolate` / `spread`, the identity programs, are public (one copy;
-     the tests' `apply` shim is gone);
+   - `evaluate` / `spread` (named `interpolate` until 2026-10-16), the
+     identity programs, are public (one copy; the tests' `apply` shim is
+     gone);
    - `SortPlan` is the sort (`x_sorted`, `sample_indices`, `update`);
    - the oracles take their call's own arguments;
    - `Basis1D.pieces`, and identity addressing is the basis's (`table=None`),

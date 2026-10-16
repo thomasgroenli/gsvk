@@ -1,5 +1,5 @@
 """gsvk.Space1D / gsvk.Space: the invariants, device residency, and
-hand-built spaces through encode and interpolate (docs/SPACES.md §3, §7)."""
+hand-built spaces through encode and evaluate (docs/SPACES.md §3, §7)."""
 
 from __future__ import annotations
 
@@ -249,8 +249,8 @@ def _ghost_pieces(rng, kv, coef_period, order, degp1):
 
 class HandBuilt(unittest.TestCase):
     """Mixed hand-built spaces through on(dev), gsvk.encode and
-    gsvk.interpolate, against KnotVector.encode and
-    gsvk.reference.interpolate."""
+    gsvk.evaluate, against KnotVector.encode and
+    gsvk.reference.evaluate."""
 
     def setUp(self):
         self.dev = device_under_test()
@@ -272,8 +272,8 @@ class HandBuilt(unittest.TestCase):
         dual = self.rng.standard_normal((len(x), n_ch)).astype(np.float32)
 
         out = dev.zeros(dual.shape)
-        gsvk.interpolate(tpb, xe, dev.tensor(primal), out, accumulate=True)
-        want = ref.interpolate(host_tpb(coefs, strides, tables), x, primal)
+        gsvk.evaluate(tpb, xe, dev.tensor(primal), out, accumulate=True)
+        want = ref.evaluate(host_tpb(coefs, strides, tables), x, primal)
         self.assertLess(rel_err(out.numpy(), want), TOL)
 
         out = dev.zeros(primal.shape)

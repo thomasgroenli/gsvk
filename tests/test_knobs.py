@@ -56,7 +56,7 @@ class Knobs(unittest.TestCase):
         tpb = upload_tpb(dev, coefs, strides, tables)
         X = dev.tensor(x)
         D = dev.zeros(dual.shape)
-        gsvk.interpolate(tpb, X, dev.tensor(primal), D, accumulate=True)
+        gsvk.evaluate(tpb, X, dev.tensor(primal), D, accumulate=True)
         P = dev.zeros(primal.shape)
         gsvk.spread(tpb, X, P, dev.tensor(dual))
         gsvk.wait_idle()
@@ -245,7 +245,7 @@ class Knobs(unittest.TestCase):
             tpb, X, coefs, strides, tables, x, primal, dual = self.probe()
             D2 = self.dev.zeros(dual.shape)
             for _ in range(9):
-                gsvk.interpolate(tpb, X, self.dev.tensor(primal), D2, accumulate=True)
+                gsvk.evaluate(tpb, X, self.dev.tensor(primal), D2, accumulate=True)
             gsvk.wait_idle()
             want = 9 * expected(coefs, strides, tables, x, primal, dual, False)
             self.assertLess(rel_err(D2.numpy(), want), 2e-5)
@@ -261,7 +261,7 @@ class Knobs(unittest.TestCase):
             n = gsvk._progkernel.PROG_RECORDINGS  # each call misses: up to n in flight
             for _ in range(10 * n):
                 d = dev.empty(dual.shape)
-                gsvk.interpolate(tpb, X, P, d, accumulate=True)
+                gsvk.evaluate(tpb, X, P, d, accumulate=True)
                 del d
             self.assertLessEqual(len(dev._graveyard), n + 2)
             gsvk.wait_idle()
@@ -272,7 +272,7 @@ class Knobs(unittest.TestCase):
         with self.knob_env({'GSVK_ASYNC': '0'}):
             tpb, X, *_, primal, dual = self.probe()
             D = self.dev.zeros(dual.shape)
-            gsvk.interpolate(tpb, X, self.dev.tensor(primal), D, accumulate=True)
+            gsvk.evaluate(tpb, X, self.dev.tensor(primal), D, accumulate=True)
             self.assertEqual(self.dev._completed_value(), self.dev._last_signal)
 
     def test_wait_modes(self):

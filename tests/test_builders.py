@@ -325,8 +325,8 @@ class OnDevice(unittest.TestCase):
         tables = [s.table for s in space]
         primal = self.rng.standard_normal((*space.shape, 2)).astype(np.float32)
         out = dev.zeros((n, 2))
-        gsvk.interpolate(tpb, xe, dev.tensor(primal), out, accumulate=True)
-        want = ref.interpolate(host_tpb(coefs, [1, 1, 1], tables), xg, primal)
+        gsvk.evaluate(tpb, xe, dev.tensor(primal), out, accumulate=True)
+        want = ref.evaluate(host_tpb(coefs, [1, 1, 1], tables), xg, primal)
         self.assertLess(rel_err(out.numpy(), want), 2e-5)
 
 

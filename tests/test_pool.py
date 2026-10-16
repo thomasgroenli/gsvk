@@ -87,12 +87,12 @@ class Pool(unittest.TestCase):
         X, P = self.dev.tensor(x), self.dev.tensor(primal)
         for _ in range(3):
             D = self.dev.zeros(dual.shape)
-            gsvk.interpolate(tpb, X, P, D, accumulate=True)           # queued (async); writes D
+            gsvk.evaluate(tpb, X, P, D, accumulate=True)           # queued (async); writes D
             D.free()
             fresh = self.dev.tensor(np.full(dual.shape, 7.0, np.float32))
             np.testing.assert_array_equal(fresh.numpy(), 7.0)
         out = self.dev.zeros(dual.shape)
-        gsvk.interpolate(tpb, X, P, out, accumulate=True)
+        gsvk.evaluate(tpb, X, P, out, accumulate=True)
         want = expected(coefs, strides, tables, x, primal, dual, False)
         self.assertLess(rel_err(out.numpy(), want), 2e-5)
 

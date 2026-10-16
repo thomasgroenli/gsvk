@@ -412,7 +412,7 @@ class Groups(unittest.TestCase):
 
 
 class Identity(unittest.TestCase):
-    """gsvk.interpolate and gsvk.spread, the identity programs the spline
+    """gsvk.evaluate and gsvk.spread, the identity programs the spline
     layer and Kron run: the gather of E plus the output row (masked rows
     kept) accumulating, of E alone overwriting, the default-tap scatter of
     the row the transpose; against the float64 oracle of A(x)."""
@@ -434,8 +434,8 @@ class Identity(unittest.TestCase):
                 P = dev.tensor(p0)
                 for accumulate in (True, False):
                     d = dev.tensor(d0)
-                    gsvk.interpolate(tpb, c.x, P, d, accumulate=accumulate)
-                    want = ref.interpolate(host, c.x_np, p0, d0, accumulate=accumulate)
+                    gsvk.evaluate(tpb, c.x, P, d, accumulate=accumulate)
+                    want = ref.evaluate(host, c.x_np, p0, d0, accumulate=accumulate)
                     self.assertLess(rel_err(d.numpy(), want), tol, ('fwd', accumulate))
                     p = dev.tensor(p0)
                     gsvk.spread(tpb, c.x, p, dev.tensor(d0), accumulate=accumulate)
@@ -627,10 +627,10 @@ class Knobs(unittest.TestCase):
             p0 = (0.5 * rng.standard_normal((*c.primal.shape[:-1], C))).astype(np.float32)
             d0 = rng.standard_normal((c.n, C)).astype(np.float32)
             gd, pg = dev.tensor(d0), dev.zeros(p0.shape)
-            gsvk.interpolate(tpb, c.x, dev.tensor(p0), gd, accumulate=True)
+            gsvk.evaluate(tpb, c.x, dev.tensor(p0), gd, accumulate=True)
             gsvk.spread(tpb, c.x, pg, dev.tensor(d0))
             note()
-            fwd = ref.interpolate(c.host_tpbs[0], c.x_np, p0)
+            fwd = ref.evaluate(c.host_tpbs[0], c.x_np, p0)
             adj = ref.spread(c.host_tpbs[0], c.x_np, np.zeros_like(p0), d0)
             worst = keep(worst, [rel_err(gd.numpy(), d0 + fwd)], f'{{name}}/identity')
             worst_s = keep(worst_s, [rel_err(pg.numpy(), adj)], f'{{name}}/identity')

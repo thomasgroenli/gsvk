@@ -1,6 +1,6 @@
-"""Interpolation and its transpose through one tpb: the identity programs.
+"""A tpb's operator at sample positions and its transpose: the identity programs.
 
-    gsvk.interpolate(tpb, x, primal, dual)          # dual = A(x) primal
+    gsvk.evaluate(tpb, x, primal, dual)          # dual = A(x) primal
     gsvk.spread(tpb, x, primal, dual)               # primal += A(x)^T dual
 
 ``A(x)`` is the tpb at the encoded positions ``x`` (``(n, ndim)``,
@@ -19,17 +19,18 @@ from __future__ import annotations
 
 from .gather import Gather, Scatter
 
-__all__ = ['interpolate', 'spread']
+__all__ = ['evaluate', 'spread']
 
 _ADD = Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)
 _PUT = Gather(lambda E, k: [E[0][0]], components=1)
 _T = Scatter(lambda d, k: {(0, 0): d[0]}, components=1)
 
 
-def interpolate(tpb, x, primal, dual, accumulate: bool = False) -> None:
+def evaluate(tpb, x, primal, dual, accumulate: bool = False) -> None:
     """``dual = A(x) primal`` (``dual += A(x) primal`` with ``accumulate``):
-    ``dual[s, c]`` is the tpb's value at ``x[s]`` on channel ``c`` of
-    ``primal``. A masked sample's row keeps what it held. Returns once
+    ``dual[s, c]`` is channel ``c`` of ``primal`` expanded in the tpb's
+    functions, at ``x[s]`` (a value, a derivative, ...: whatever the pieces
+    are). A masked sample's row keeps what it held. Returns once
     queued."""
     if accumulate:
         _ADD([tpb], x, primal, [dual], ins=[dual], masked='keep')

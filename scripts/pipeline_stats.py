@@ -1,5 +1,5 @@
 """Compile-time pipeline statistics of the identity programs' variants
-(gsvk.interpolate and gsvk.spread: the gather and the scatter with one
+(gsvk.evaluate and gsvk.spread: the gather and the scatter with one
 tpb, K = 1), without dispatching.
 
 Uses VK_KHR_pipeline_executable_properties to report what the driver's

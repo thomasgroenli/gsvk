@@ -88,8 +88,8 @@ class Tensors(unittest.TestCase):
             X, P, Dt = dev.tensor(x), dev.tensor(primal), dev.zeros(dual.shape)
             for i in range(3):
                 Dt.write(dual)                       # copy engine
-                gsvk.interpolate(tpb, X, P, Dt, accumulate=True)   # compute, after the write
-                got = Dt.numpy()                     # copy engine, after the interpolate
+                gsvk.evaluate(tpb, X, P, Dt, accumulate=True)   # compute, after the write
+                got = Dt.numpy()                     # copy engine, after the evaluate
                 want = expected(coefs, strides, tables, x, primal, dual, False) + dual
                 assert np.abs(got - want).max() <= 2e-5 * np.abs(want).max(), i
                 Dt.zero()                            # compute queue
@@ -131,7 +131,7 @@ class Tensors(unittest.TestCase):
         b = gsvk.upload_basis(self.dev, tent_coefficients(4))
         x = other.tensor(gsvk.pack_encoded(np.array([[0.5]])))
         with self.assertRaises(gsvk.DeviceMismatchError):
-            gsvk.interpolate([b], x, self.dev.zeros((4, 1)), other.zeros((1, 1)))
+            gsvk.evaluate([b], x, self.dev.zeros((4, 1)), other.zeros((1, 1)))
         with self.assertRaises(gsvk.DeviceMismatchError):
             gsvk.permute(self.dev.zeros((4, 1)), other.zeros((4, 1)),
                          self.dev.zeros((4,), np.int32))
@@ -254,10 +254,10 @@ class FreedTensors(unittest.TestCase):
         dev.max_ssbo_bytes = 512  # x is 2048 bytes, dual 1024
         try:
             with self.assertRaises(gsvk.InvalidError):
-                gsvk.interpolate([b], x, p, d, accumulate=True)
+                gsvk.evaluate([b], x, p, d, accumulate=True)
         finally:
             dev.max_ssbo_bytes = limit
-        gsvk.interpolate([b], x, p, d, accumulate=True)
+        gsvk.evaluate([b], x, p, d, accumulate=True)
 
 
 class Views(unittest.TestCase):
@@ -290,7 +290,7 @@ class Views(unittest.TestCase):
         self.assertFalse(v.numpy().any())
 
     def test_chained_calls(self):
-        """An interpolate's output, viewed as the next one's primal (Kron's passes),
+        """An evaluate's output, viewed as the next one's primal (Kron's passes),
         and caches that see a write through the other name."""
         dev = self.dev
         rng = np.random.default_rng(5)
@@ -298,15 +298,15 @@ class Views(unittest.TestCase):
         x = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 4, (16, 1))))
         primal = dev.tensor(rng.standard_normal((4, 1)).astype(np.float32))
         mid = dev.zeros((16, 1))
-        gsvk.interpolate([tent], x, primal, mid, accumulate=True)
+        gsvk.evaluate([tent], x, primal, mid, accumulate=True)
         x2 = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 16, (5, 1))))
         cells = gsvk.upload_basis(dev, tent_coefficients(16))
         out = dev.zeros((5, 1))
-        gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
-        want = ref.interpolate([gsvk.Basis1D(tent_coefficients(16))], x2.numpy(), mid.numpy())
+        gsvk.evaluate([cells], x2, mid.view((16, 1)), out)
+        want = ref.evaluate([gsvk.Basis1D(tent_coefficients(16))], x2.numpy(), mid.numpy())
         np.testing.assert_allclose(out.numpy(), want, rtol=1e-6)
         mid.view((16,)).fill(1.0)                      # a write the next call must see
-        gsvk.interpolate([cells], x2, mid.view((16, 1)), out)
+        gsvk.evaluate([cells], x2, mid.view((16, 1)), out)
         np.testing.assert_allclose(out.numpy(), 1.0, rtol=1e-6)
 
     def test_lifetime(self):
@@ -439,7 +439,7 @@ class Reference(unittest.TestCase):
         c = tent_coefficients(4)
         x = gsvk.pack_encoded([[0.5], [1.5], [2.5], [3.5]])
         p = np.array([[10], [20], [30], [40]], np.float32)
-        out = ref.interpolate(host_tpb([c], [1], [np.array([[0, 1]], np.int32)]), x, p)
+        out = ref.evaluate(host_tpb([c], [1], [np.array([[0, 1]], np.int32)]), x, p)
         np.testing.assert_allclose(out[:, 0], [15, 25, 35, 25])
 
     def test_adjoint_is_transpose(self):
@@ -449,7 +449,7 @@ class Reference(unittest.TestCase):
         x = gsvk.pack_encoded(np.stack([rng.uniform(0, 5, 200), rng.uniform(0, 4, 200)], 1))
         p = rng.standard_normal((5, 4, 2)).astype(np.float32)
         d = rng.standard_normal((200, 2)).astype(np.float32)
-        Ap = ref.interpolate(host_tpb(coefs, [1, 1], tables), x, p)
+        Ap = ref.evaluate(host_tpb(coefs, [1, 1], tables), x, p)
         Atd = ref.spread(host_tpb(coefs, [1, 1], tables), x, np.zeros_like(p), d)
         self.assertAlmostEqual(float((Ap * d).sum()), float((p * Atd).sum()), places=2)
 

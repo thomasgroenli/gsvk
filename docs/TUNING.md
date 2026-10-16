@@ -118,7 +118,7 @@ GPU minimum against K=1:
     lanes stay a workgroup apart: there 1D / 2D run K=2 on per-lane atomics,
     and adjacent samples' stride-2 loads cost them 6–7%.
   - The bench's extents gave 244+ samples per cell, where none of this
-    shows; `bench_interp.py --spc` (then `bench_apply.py`) sweeps it (found by another session,
+    shows; `bench_evaluate.py --spc` (then `bench_apply.py`) sweeps it (found by another session,
     gsvk-53).
 - **Few channels, many dims.** K=2 halves the trees, not the per-sample
   column loads, which grow with ndim. With at most 4 channels K=2 stops at
@@ -1638,7 +1638,7 @@ cache is the deterministic check now (§9.8).
 | `GSVK_L2_BYTES` | `knobs.L2_BYTES_BY_NAME` (6 MiB on GA102), else unknown | bytes | *New in gsvk.* The L2 size the adjoint's residency rule compares the working set with; unknown leaves the natural grid. See §1.4 |
 | `GSVK_DEBUG` | unset | any value enables | Print per-call GPU time via timestamp queries |
 | `GSVK_CACHE_DIR` | unset | directory path | Persist the per-device `VkPipelineCache` blob across runs. File name `gsvk_pipeline_cache_v<vendor>_d<device>_dv<driver>.bin` under the given dir. Saves ~5 ms × first-call-per-variant of cold-start SPIR-V → SASS compile after the first run. Driver validates and silently rejects stale blobs on load |
-| `GSVK_ASYNC` | on (gsvk; the C kernel defaults to off) | `0` disables | Kernel calls submit and return; the next reuse of a ring slot waits on its prior signal. Every submission waits on the previous one's timeline value, so outputs are safe to read without `wait_idle` (a read waits for the work before it). `0` waits after every call, as the C kernel does. Wall-clock loops measure throughput under async and per-call latency under `0`; `bench/bench_interp.py --mode sync async` reports both next to GPU time. The C kernel kept sync as the default because of the §3.1 DEVICE_LOST reports, which came from a failing card, not a driver bug |
+| `GSVK_ASYNC` | on (gsvk; the C kernel defaults to off) | `0` disables | Kernel calls submit and return; the next reuse of a ring slot waits on its prior signal. Every submission waits on the previous one's timeline value, so outputs are safe to read without `wait_idle` (a read waits for the work before it). `0` waits after every call, as the C kernel does. Wall-clock loops measure throughput under async and per-call latency under `0`; `bench/bench_evaluate.py --mode sync async` reports both next to GPU time. The C kernel kept sync as the default because of the §3.1 DEVICE_LOST reports, which came from a failing card, not a driver bug |
 | `GSVK_SPIN_US` | 500 (timed wait) / 64 (poll) | ≥ 0 | *New in gsvk.* How long a host wait spins before blocking. Where the driver spins inside a timed `vkWaitSemaphores` (probed per device; NVIDIA does for timeouts up to ~500 µs) the wait is one timed call with the GIL released, and waits expected to run longer than the spin sleep first. Elsewhere gsvk polls from Python, holding the GIL between polls |
 | `GSVK_WAIT_MODE` | auto | `timed`, `poll` | *New in gsvk.* Overrides the per-device probe that picks the wait strategy above |
 | `GSVK_FORCE_CAS` | unset | any non-zero value enables | Force the `atomicCompSwap`-on-uint adjoint-scatter fallback even when `VK_EXT_shader_atomic_float` is available. Bench-only knob for re-measuring AF vs CAS on new hardware (see §2.2.1) |

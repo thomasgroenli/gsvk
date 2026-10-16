@@ -10,7 +10,7 @@
  * combo split, staged store and channel tiers, with groups for channels.
  * MAX_CACHED_CH / MAX_REGISTER_CH count groups; a group's jet is PROG_JET
  * accumulators. With one tpb, one component and the identity program it is
- * interpolation.
+ * gsvk.evaluate, A(x) c.
  * Declarations shared with the scatter are in prog_common.glsl.
  * No subgroup or atomic capability: one build for every device. */
 #version 460

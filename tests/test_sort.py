@@ -1,4 +1,4 @@
-"""encode / histogram / permute and the sorted interpolate path."""
+"""encode / histogram / permute and the sorted evaluate path."""
 
 from __future__ import annotations
 
@@ -371,8 +371,8 @@ class Permute(unittest.TestCase):
 
 
 class SortedInterpolate(unittest.TestCase):
-    """encode → histogram → permute → interpolate → inverse permute equals
-    the unsorted interpolate."""
+    """encode → histogram → permute → evaluate → inverse permute equals
+    the unsorted evaluate."""
 
     def setUp(self):
         self.dev = device_under_test()
@@ -393,7 +393,7 @@ class SortedInterpolate(unittest.TestCase):
                                    atol=1e-6)
         gsvk.histogram(axes, xe, si, bo)
         gsvk.permute(xe, xs, si)
-        gsvk.interpolate(tpb, xs, primal, dual_s, accumulate=True)
+        gsvk.evaluate(tpb, xs, primal, dual_s, accumulate=True)
         gsvk.permute(dual_s, dual, si, inverse=True)
         np.testing.assert_allclose(dual.numpy()[:, 0], [25, 15, 35, 25], rtol=1e-6)
 
@@ -418,7 +418,7 @@ class SortedInterpolate(unittest.TestCase):
 
         # forward
         P, Ds, D = dev.tensor(primal), dev.zeros(dual.shape), dev.zeros(dual.shape)
-        gsvk.interpolate(tpb, xs, P, Ds, accumulate=True)
+        gsvk.evaluate(tpb, xs, P, Ds, accumulate=True)
         gsvk.permute(Ds, D, si, inverse=True)
         want = expected(coefs, strides, tables, x_enc, primal, dual, False)
         self.assertLess(rel_err(D.numpy(), want), 2e-5)
@@ -433,14 +433,14 @@ class SortedInterpolate(unittest.TestCase):
 
 def through(plan, tpb, P, D, adjoint=False, accumulate=True):
     """One tpb on the plan's sorted positions with ``D`` in the caller's
-    order: permute D in, interpolate or spread on x_sorted, permute back."""
+    order: permute D in, evaluate or spread on x_sorted, permute back."""
     dev = plan.device
     Ds = dev.empty(D.shape)
     gsvk.permute(D, Ds, plan.sample_indices)
     if adjoint:
         gsvk.spread(tpb, plan.x_sorted, P, Ds, accumulate=accumulate)
         return
-    gsvk.interpolate(tpb, plan.x_sorted, P, Ds, accumulate=accumulate)
+    gsvk.evaluate(tpb, plan.x_sorted, P, Ds, accumulate=accumulate)
     gsvk.permute(Ds, D, plan.sample_indices, inverse=True)
 
 
@@ -518,7 +518,7 @@ class SortPlanTests(unittest.TestCase):
         b = dual
         r_s = dev.empty(b.shape)
         gsvk.permute(dev.tensor(-b), r_s, plan.sample_indices)   # -b, sorted
-        gsvk.interpolate(tpb, plan.x_sorted, dev.tensor(primal), r_s, accumulate=True)    # r = A p - b, sorted
+        gsvk.evaluate(tpb, plan.x_sorted, dev.tensor(primal), r_s, accumulate=True)    # r = A p - b, sorted
         g = dev.zeros(primal.shape)
         gsvk.spread(tpb, plan.x_sorted, g, r_s)       # g = Aᵀ r
         r = expected(coefs, strides, tables, x_enc, primal, b, False) - b

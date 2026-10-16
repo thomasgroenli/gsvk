@@ -1,7 +1,7 @@
 """Seeded differential stress test: gsvk on the device vs a numpy mirror.
 
 Interleaves write, zero, copy_, encode, histogram, permute / unpermute,
-interpolate / spread (accumulate/overwrite, ndim 1-3, negative strides and
+evaluate / spread (accumulate/overwrite, ndim 1-3, negative strides and
 tables, call periods 1-5), free (plus use of a freed tensor), in-place
 coefficient / table / knot rewrites, coefficient-tensor swaps, stride
 mutation and gsvk.wait_idle(). Every numpy() read is compared with the
@@ -277,16 +277,16 @@ class Problem:
         s = self.s
         X, P, D, adjoint, acc = spec
         out = P if adjoint else D
-        (gsvk.spread if adjoint else gsvk.interpolate)(self.tpb, X, P, D, accumulate=acc)
+        (gsvk.spread if adjoint else gsvk.evaluate)(self.tpb, X, P, D, accumulate=acc)
         p, d = s.M[P.uid].copy(), s.M[D.uid].copy()
         if not acc:
             (p if adjoint else d)[...] = 0
         if adjoint:
             p = ref.spread(self.host_tpb(), s.M[X.uid], p, d).astype(F32)
         else:
-            d = ref.interpolate(self.host_tpb(), s.M[X.uid], p, d, accumulate=True).astype(F32)
+            d = ref.evaluate(self.host_tpb(), s.M[X.uid], p, d, accumulate=True).astype(F32)
         s.M[out.uid] = p if adjoint else d
-        s.counts['spread' if adjoint else 'interpolate'] += 1
+        s.counts['spread' if adjoint else 'evaluate'] += 1
 
     def op_identity_episode(self):
         s = self.s
@@ -376,13 +376,13 @@ class Problem:
             d = int(s.rng.integers(self.ndim))
             b = self.tpb[d]
             X, P, D = self.xr, self.P[0], self.D[0]
-            gsvk.interpolate(self.tpb, X, P, D, accumulate=True)   # warm any identity-keyed cache with it
-            M[D.uid] = ref.interpolate(self.host_tpb(), M[X.uid], M[P.uid], M[D.uid],
+            gsvk.evaluate(self.tpb, X, P, D, accumulate=True)   # warm any identity-keyed cache with it
+            M[D.uid] = ref.evaluate(self.host_tpb(), M[X.uid], M[P.uid], M[D.uid],
                                        accumulate=True).astype(F32)
             b.pieces.free()
             try:
-                gsvk.interpolate(self.tpb, X, P, D, accumulate=True)
-                s.fail('MISMATCH: interpolate with a freed coefficient tensor did not raise')
+                gsvk.evaluate(self.tpb, X, P, D, accumulate=True)
+                s.fail('MISMATCH: evaluate with a freed coefficient tensor did not raise')
             except gsvk.InvalidError:
                 s.counts['freed_rejected'] += 1
             b.pieces = s.T(self.rand_coef(d))

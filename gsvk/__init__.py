@@ -7,7 +7,7 @@
     x = dev.tensor(gsvk.pack_encoded(x_interval_units))  # (n_samples, ndim) ENCODED
     primal = dev.tensor(grid)                             # (*extents, n_channels)
     dual = dev.zeros((n_samples, n_channels))
-    gsvk.interpolate([basis], x, primal, dual)            # dual = A(x) primal
+    gsvk.evaluate([basis], x, primal, dual)            # dual = A(x) primal
     values = dual.numpy()
 
 gsvk.Gather and gsvk.Scatter (docs/GATHER.md) run programs of your own
@@ -25,7 +25,7 @@ from .errors import (DeviceMismatchError, GsError, InvalidError, ShapeError, Uns
 from .kernel import encode, flush, histogram, permute, release, wait_idle
 from .ad import Derivatives, jvp, vjp
 from .gather import Gather, Scatter
-from .identity import interpolate, spread
+from .identity import evaluate, spread
 from .map import Map
 from .capture import Capture
 from .order import OrderStats, order_stats
@@ -40,7 +40,7 @@ __version__ = '0.1.0'
 
 __all__ = [
     'Axis', 'Basis1D', 'Capture', 'Derivatives', 'Device', 'ENCODED', 'Gather', 'Map',
-    'Scatter', 'Tensor', 'interpolate', 'jvp', 'spread', 'vjp',
+    'Scatter', 'Tensor', 'evaluate', 'jvp', 'spread', 'vjp',
     'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
     'KnotVector', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
     'shutdown', 'SortPlan', 'Space', 'Space1D', 'SpaceMatrix', 'Spline', 'bspline',

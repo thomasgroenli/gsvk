@@ -12,8 +12,8 @@
  * group classification and scatters (the grouped trees, runs, per-lane
  * atomics; scatter_head.glsl, scatter_ops.glsl, scatter_classify.glsl).
  * MAX_CACHED_CH / MAX_REGISTER_CH count channels (groups x PROG_K). With one
- * tpb, one component and the identity program it is the transpose of
- * interpolation.
+ * tpb, one component and the identity program it is gsvk.spread, the
+ * transpose A(x)ᵀ.
  *
  * Builds: the grouped scatter (_grp: subgroup basic, vote, arithmetic, ballot
  * and shuffle) and -DNO_SUBGROUP (_nosg: no subgroup operations, per-lane

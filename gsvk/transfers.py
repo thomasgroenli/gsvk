@@ -25,7 +25,7 @@ from .device import Device, Tensor
 from .encoded import ENCODED
 from .errors import DeviceMismatchError, InvalidError, ShapeError
 from .kernel import wait_idle
-from .identity import interpolate
+from .identity import evaluate
 from .knot_vector import unreached
 from .space import Space, Space1D
 from .validate import MAX_NDIM
@@ -457,7 +457,7 @@ class _Plan:
         for k, (primal, grid, bases, n, buf) in enumerate(passes):
             last = buf is None
             out = dst.view((n, self.n_ch)) if last else buf
-            interpolate(bases, grid, cur.view(primal), out, accumulate and last)
+            evaluate(bases, grid, cur.view(primal), out, accumulate and last)
             cur = out
 
     def choose_order(self, src: Tensor) -> None:

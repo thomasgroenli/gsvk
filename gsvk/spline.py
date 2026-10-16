@@ -12,7 +12,7 @@
 masked (NaN, or ±∞ on a periodic axis) reads NaN and adds nothing to
 ``Aᵀ(x) r``. In loops, ``M.apply`` / ``M.T.apply`` write into a given
 tensor, accumulating unless ``accumulate=False``. Both run
-gsvk.interpolate and gsvk.spread. The first version does not sort: both
+gsvk.evaluate and gsvk.spread. The first version does not sort: both
 directions run over the positions in the caller's order.
 """
 
@@ -25,7 +25,7 @@ import numpy as np
 from .device import Tensor
 from .encoded import ENCODED
 from .errors import InvalidError, ShapeError
-from .identity import interpolate, spread
+from .identity import evaluate, spread
 from .kernel import encode
 from .space import Space
 
@@ -51,11 +51,11 @@ def _coefficients(space: Space, c, what: str) -> Tensor:
     return c
 
 
-def _evaluate(tpb, x_encoded: Tensor, c: Tensor) -> Tensor:
+def _new_values(tpb, x_encoded: Tensor, c: Tensor) -> Tensor:
     """f(x) into a new tensor; NaN where the position is masked."""
     out = c.device.empty((x_encoded.shape[0], c.shape[-1]))
     out.fill(math.nan)
-    interpolate(tpb, x_encoded, c, out)
+    evaluate(tpb, x_encoded, c, out)
     return out
 
 
@@ -98,12 +98,12 @@ class SpaceMatrix:
 
     def __matmul__(self, c) -> Tensor:
         """``f(x)``: a new ``(n, n_ch)`` tensor, NaN where a position is masked."""
-        return _evaluate(self._tpb, self.x_encoded, _coefficients(self.space, c, 'M @ c'))
+        return _new_values(self._tpb, self.x_encoded, _coefficients(self.space, c, 'M @ c'))
 
     def apply(self, c: Tensor, out: Tensor, accumulate: bool = True) -> None:
         """``out += A(x) c`` (``out = A(x) c`` with ``accumulate=False``): a
         masked sample's row keeps what it held."""
-        interpolate(self._tpb, self.x_encoded, _coefficients(self.space, c, 'M.apply'), out,
+        evaluate(self._tpb, self.x_encoded, _coefficients(self.space, c, 'M.apply'), out,
                     accumulate)
 
     def update(self, x) -> None:
@@ -183,7 +183,7 @@ class Spline:
         axes, tpb = self.space.on(dev)
         enc = dev.empty(x.shape, ENCODED)
         encode(axes, x, enc)
-        return _evaluate(tpb, enc, self.coefficients)
+        return _new_values(tpb, enc, self.coefficients)
 
     def __repr__(self):
         return f'Spline(space={self.space!r}, coefficients={self.coefficients!r})'

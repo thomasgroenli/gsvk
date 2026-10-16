@@ -26,15 +26,15 @@ def _worker(dev, tpb, coefs, primal, primal_np, seed, iters, errors):
     x_np = gsvk.pack_encoded(rng.uniform(0, 12, (n, 2)))
     d_np = rng.standard_normal((n, 3)).astype(np.float32)
     tables = [np.arange(4, dtype=np.int32)[None]] * 2
-    want_f = ref.interpolate(host_tpb(coefs, [1, 1], tables), x_np, primal_np)
+    want_f = ref.evaluate(host_tpb(coefs, [1, 1], tables), x_np, primal_np)
     want_a = ref.spread(host_tpb(coefs, [1, 1], tables), x_np, np.zeros_like(primal_np), d_np)
     try:
         X, D = dev.tensor(x_np), dev.zeros(d_np.shape)
         Dual, G = dev.tensor(d_np), dev.zeros(primal_np.shape)
         for _ in range(iters):
             D.zero()
-            gsvk.interpolate(tpb, X, primal, D, accumulate=True)
-            gsvk.interpolate(tpb, X, primal, D, accumulate=True)
+            gsvk.evaluate(tpb, X, primal, D, accumulate=True)
+            gsvk.evaluate(tpb, X, primal, D, accumulate=True)
             f = D.numpy()
             G.zero()
             gsvk.spread(tpb, X, G, Dual)

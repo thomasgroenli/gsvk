@@ -35,7 +35,7 @@ class RecordingCacheHits(unittest.TestCase):
 
     def run_n(self, n, D=None):
         for _ in range(n):
-            gsvk.interpolate(self.tpb, self.X, self.P, D or self.D, accumulate=True)
+            gsvk.evaluate(self.tpb, self.X, self.P, D or self.D, accumulate=True)
 
     def test_steady_state_resubmits(self):
         """Fresh tensors: at most one recording per ring slot, then pure resubmits."""
@@ -118,17 +118,17 @@ class RecordingCacheHits(unittest.TestCase):
                     tables[0] = tables[0][::-1].copy()
                     tpb[0].table.write(tables[0])
                 D.zero()
-                gsvk.interpolate(tpb, X, P, D, accumulate=True)
+                gsvk.evaluate(tpb, X, P, D, accumulate=True)
                 want = expected(coefs, strides, tables, x, primal, dual, False)
                 with self.subTest(ndim=ndim, step=step, change=change):
                     self.assertLess(rel_err(D.numpy(), want), 2e-5)
 
     def run_all(self, duals):
         for d in duals:
-            gsvk.interpolate(self.tpb, self.X, self.P, d, accumulate=True)
+            gsvk.evaluate(self.tpb, self.X, self.P, d, accumulate=True)
 
     def test_sort_iteration_replays(self):
-        """encode -> histogram -> permute -> interpolate -> inverse permute, repeated with
+        """encode -> histogram -> permute -> evaluate -> inverse permute, repeated with
         the same tensors, records nothing after the first iteration."""
         dev = self.dev
         if K.kernel_for(dev).push_descriptor is None:
@@ -144,7 +144,7 @@ class RecordingCacheHits(unittest.TestCase):
             gsvk.encode(axes, xw, xe)
             gsvk.histogram(axes, xe, si, bo)
             gsvk.permute(xe, xs, si)
-            gsvk.interpolate(self.tpb, xs, self.P, ds, accumulate=True)
+            gsvk.evaluate(self.tpb, xs, self.P, ds, accumulate=True)
             gsvk.permute(ds, d, si, inverse=True)
         iteration()
         self.assertEqual(recordings(lambda: [iteration() for _ in range(3)]), 0)
@@ -167,7 +167,7 @@ class VariantCount(unittest.TestCase):
             for nch in (1, 2, 3, 4):   # one MAX_CACHED_CH tier
                 x = gsvk.pack_encoded(rng.uniform(0, 5, (n_samples, 2)))
                 P = dev.zeros((6, 5, nch))
-                gsvk.interpolate(tpb, dev.tensor(x), P, dev.zeros((n_samples, nch)), accumulate=True)
+                gsvk.evaluate(tpb, dev.tensor(x), P, dev.zeros((n_samples, nch)), accumulate=True)
                 if before is None:
                     before = len(variants)
         self.assertEqual(len(variants), before)

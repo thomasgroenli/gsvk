@@ -35,18 +35,18 @@ x_enc  = dev.tensor(gsvk.pack_encoded(x))             # (n_samples, ndim) gsvk.E
 primal = dev.tensor(grid)                              # (*extents, n_channels)
 dual   = dev.zeros((n_samples, n_channels))
 
-gsvk.interpolate(tpb, x_enc, primal, dual)            # dual    = A(x) primal
+gsvk.evaluate(tpb, x_enc, primal, dual)            # dual    = A(x) primal
 gsvk.spread(tpb, x_enc, primal, dual)                 # primal += Aᵀ(x) dual
 values = dual.numpy()
 ```
 
-`interpolate` and `spread` are the identity programs: a gsvk.Gather and a
+`evaluate` and `spread` are the identity programs: a gsvk.Gather and a
 gsvk.Scatter with one tpb, one component and every channel on its own.
 Programs of your own run through the same kernels (below, and
 docs/GATHER.md):
 
 ```python
-A = gsvk.Gather(lambda E, k: [E[0][0]], components=1)   # the same as interpolate
+A = gsvk.Gather(lambda E, k: [E[0][0]], components=1)   # the same as evaluate
 A([tpb], x_enc, primal, [dual])
 ```
 
@@ -56,11 +56,11 @@ fraction has full float32 precision at any interval index (genspline's C
 ABI stores one float32 `interval + frac`, which keeps 24 − log2(interval)
 bits of the fraction). `gsvk.pack_encoded(x)` splits `interval + frac`
 coordinates, in float64 if you have them; `gsvk.unpack_encoded` joins them.
-A NaN fraction masks a sample: `interpolate` leaves its dual row as it
+A NaN fraction masks a sample: `evaluate` leaves its dual row as it
 was, a gather writes zeros for its rows (`masked='keep'` leaves them), and a
 scatter adds nothing for it. `encode` gives one to NaN world coordinates.
 
-A gather writes its outputs (`interpolate(..., accumulate=True)` adds);
+A gather writes its outputs (`evaluate(..., accumulate=True)` adds);
 in a program of your own, read the output as an input too:
 `gsvk.Gather(lambda E, d, k: [E[0][0] + d[0]], components=1)` called with
 `ins=[dual]`, `[dual]` as the output and `masked='keep'`. A scatter
@@ -85,7 +85,7 @@ gsvk.histogram(axes, x_enc, si, bo)                    # counting sort, composit
 gsvk.permute(x_enc, x_sorted, si)                      # x into sort order
 gsvk.permute(dual, dual_sorted, si)                    # per-sample tensors too
 gsvk.spread(tpb, x_sorted, grad, dual_sorted)          # grad += Aᵀ(x) dual
-gsvk.interpolate(tpb, x_sorted, primal, dual_sorted)
+gsvk.evaluate(tpb, x_sorted, primal, dual_sorted)
 gsvk.permute(dual_sorted, dual, si, inverse=True)      # back to the caller's order
 ```
 
@@ -232,7 +232,7 @@ hold arrays, a `Space`'s dims are bases), and returns what the call writes:
 
 ```python
 want = gsvk.reference.gather(pde, tpbs, x_col, primal, [r], ins=[f])[0]
-want = gsvk.reference.interpolate(tpb, x_enc, primal, dual)
+want = gsvk.reference.evaluate(tpb, x_enc, primal, dual)
 ```
 
 **Differentiation** stays with the op set: `gsvk.vjp` and `gsvk.jvp` in any
@@ -318,7 +318,7 @@ notes.
 - **Waits and the device lock.** Transfers (`Tensor.numpy`, `write`, `zero`, `fill`,
   `copy_from`) and `wait_idle` wait outside the device lock, so a large
   `numpy()` in one thread does not stall another thread's kernel calls. On
-  an RTX 3090, an async loop of interpolation calls (then `gsvk.apply`)
+  an RTX 3090, an async loop of forward calls (then `gsvk.apply`)
   went from 25–28k to 56–60k calls/s next to a thread reading 16 MB in a
   loop.
 - **Sync mode.** With `GSVK_ASYNC=0`, kernel calls wait under the
@@ -395,7 +395,7 @@ gsvk/_args.py      call arguments every program kernel validates alike (tensors,
 gsvk/ad.py         vjp, jvp, Derivatives: differentiation of programs
 gsvk/_program.py   tracing a program: the proxies its function sees, its leaves by name
 gsvk/_trace.py     programs: the graph, tapes, the float64 evaluator
-gsvk/identity.py   interpolate, spread: the identity programs (one tpb, K = 1)
+gsvk/identity.py   evaluate, spread: the identity programs (one tpb, K = 1)
 gsvk/map.py        Map: traced programs over aligned tensors, with reductions (docs/MAP.md)
 gsvk/_mapkernel.py map pipelines, partials and recordings per device
 gsvk/_spirv.py     programs written into the gather, scatter and map modules as straight-line SPIR-V,
@@ -417,7 +417,7 @@ gsvk/shaders/      GLSL sources: the gather and scatter, their shared includes, 
 gsvk/shaders/spirv/  committed SPIR-V builds (scatter: _grp and _nosg, each also _af); scripts/build_shaders.py writes them
 scripts/build_shaders.py   GLSL → SPIR-V (glslangValidator 16.5 from $GLSLANG or PATH)
 scripts/pipeline_stats.py  per-variant registers / shared memory / spill, compile-only
-bench/bench_interp.py      interpolate / spread, steady state: wall, GPU time, overhead (--mode, --json)
+bench/bench_evaluate.py      evaluate / spread, steady state: wall, GPU time, overhead (--mode, --json)
 bench/bench_host.py        per-call host cost with the GPU stubbed out
 bench/bench_map.py         gsvk.Map against vkCmdCopyBuffer (docs/MAP.md §4)
 bench/bench_capture.py     a CG solve issued call by call against replayed (docs/CAPTURE.md §4)
@@ -430,7 +430,7 @@ tests/                     unittest suite; GSVK_TEST_DEVICE picks the device
 python -m unittest discover tests                      # device $GSVK_TEST_DEVICE (default 0)
 GSVK_TEST_DEVICE=3 python -m unittest discover tests   # e.g. llvmpipe
 GLSLANG=/path/to/glslangValidator python scripts/build_shaders.py   # after editing GLSL
-python bench/bench_interp.py --device 0 --ndim 4 --mode sync async  # wall + GPU columns
+python bench/bench_evaluate.py --device 0 --ndim 4 --mode sync async  # wall + GPU columns
 python bench/bench_host.py --device 0                              # host cost only
 ```
 

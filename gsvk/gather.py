@@ -28,8 +28,8 @@ Channels are K components (the program's, ``components=K``) by B groups:
 the primal has B * K channels, components innermost, and the program runs
 for each group. The groups go through the channel loop: chunks of groups
 over the grid's y, register and shared-memory tiers (TUNING §9.7). With
-one tpb, K = 1 and the identity program the pair is the plain
-interpolation and its transpose (gsvk/_identity.py).
+one tpb, K = 1 and the identity program the pair is A(x) and its
+transpose, gsvk.evaluate and gsvk.spread (gsvk/identity.py).
 
 - **tpbs** share their addressing in every dim (order, coef_period,
   stride, the same table tensor) and may differ in their pieces; one walk

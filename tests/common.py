@@ -78,12 +78,12 @@ def host_tpb(coefs, strides, tables):
 
 
 def expected(coefs, strides, tables, x, primal, dual, adjoint):
-    """Oracle result of one interpolate (adjoint: spread) into a zeroed
+    """Oracle result of one evaluate (adjoint: spread) into a zeroed
     output."""
     tpb = host_tpb(coefs, strides, tables)
     if adjoint:
         return ref.spread(tpb, x, np.zeros_like(primal), dual)
-    return ref.interpolate(tpb, x, primal)
+    return ref.evaluate(tpb, x, primal)
 
 
 FRAC_TOL = 1e-6   # the encode shader's fraction against the oracle's: float32 rounding

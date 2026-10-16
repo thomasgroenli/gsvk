@@ -19,9 +19,9 @@ TOL = 2e-5
 
 
 def reference_forward(space, x_encoded, c):
-    """f(x) from gsvk.reference.interpolate (a Space's dims are bases), NaN
+    """f(x) from gsvk.reference.evaluate (a Space's dims are bases), NaN
     where a position is masked."""
-    want = ref.interpolate(list(space), x_encoded, c)
+    want = ref.evaluate(list(space), x_encoded, c)
     want[np.isnan(x_encoded['frac']).any(axis=1)] = np.nan
     return want
 

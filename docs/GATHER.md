@@ -77,13 +77,13 @@ sq = gsvk.Scatter(lambda r, k: [r[0]], components=1,
   numpy arrays alike (a tpb's `Basis1D` may hold arrays), and return the
   arrays the call leaves in the tensors it writes.
 
-**The identity programs** are interpolation and its transpose, what
+**The identity programs** are A(x) and its transpose, what
 `gsvk.apply` did until it was pruned (CORE.md §7.5): one tpb, K = 1, so every
-channel is a group. `gsvk.interpolate` and `gsvk.spread` are these
+channel is a group. `gsvk.evaluate` and `gsvk.spread` are these
 (`gsvk/identity.py`):
 
 ```python
-gsvk.interpolate(tpb, x, c, dual)                  # dual  = A(x) c (accumulate=True: +=)
+gsvk.evaluate(tpb, x, c, dual)                  # dual  = A(x) c (accumulate=True: +=)
 gsvk.spread(tpb, x, c, dual)                       # c    += Aᵀ(x) dual (accumulate=False: =)
 # the same, as programs:
 A   = gsvk.Gather(lambda E, k: [E[0][0]], components=1)              # dual  = A(x) c
@@ -94,7 +94,7 @@ Add([tpb], x, c, [dual], ins=[dual], masked='keep')
 AT([tpb], x, c, ins=[dual])
 ```
 
-A masked sample keeps its dual row in `interpolate` and adds nothing in
+A masked sample keeps its dual row in `evaluate` and adds nothing in
 `spread`. The spline layer (`M @ c`, `M.apply`, `M.T.apply`, `Kron`) runs
 them.
 

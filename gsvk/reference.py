@@ -1,6 +1,6 @@
 """Float64 oracles: one per kernel, taking that kernel's own arguments.
 
-    gsvk.interpolate(tpb, x, primal, dual)       reference.interpolate(tpb, x, primal, dual)
+    gsvk.evaluate(tpb, x, primal, dual)       reference.evaluate(tpb, x, primal, dual)
     gsvk.spread(tpb, x, primal, dual)            reference.spread(tpb, x, primal, dual)
     g(tpbs, x, primal, outs, ins=..., k=S, at=)  reference.gather(g, tpbs, x, primal, outs, ...)
     s(tpbs, x, primal, ins=..., k=S, at=)        reference.scatter(s, tpbs, x, primal, ...)
@@ -33,7 +33,7 @@ from .encoded import ENCODED
 from .errors import InvalidError
 
 __all__ = ['bspline', 'bucket_keys', 'dx', 'fd', 'gather', 'integral', 'integral_transform',
-           'interpolate', 'ispline', 'map', 'order_stats', 'scatter', 'spread']
+           'evaluate', 'ispline', 'map', 'order_stats', 'scatter', 'spread']
 
 
 def _host(a, dtype=np.float64) -> np.ndarray:
@@ -134,7 +134,7 @@ def gather(prog, tpbs, x, primal, outs=None, ins=(), k=None, at=None, shared=(),
     width)`` each (B = channels / components groups). A masked sample's rows
     are zeros (``masked='zero'``) or ``outs``' (``'keep'``; zeros without
     ``outs``)."""
-    from ._trace import evaluate
+    from ._trace import evaluate as run_tape
     x = _encoded(x)
     n = x.shape[0]
     primal = _host(primal)
@@ -155,7 +155,7 @@ def gather(prog, tpbs, x, primal, outs=None, ins=(), k=None, at=None, shared=(),
             E[(j, c)] = sum(w[j] * pflat[prim, b * prog.K + c] for prim, w in combos)
         base = _program_leaf(ins, kvals, rows, b, B, shared)
         leaf = lambda t: E[t[1:]] if t[0] == 'E' else base(t)
-        vals = evaluate(tp.g, [o[2] for o in tp.outs], leaf, len(rows))
+        vals = run_tape(tp.g, [o[2] for o in tp.outs], leaf, len(rows))
         for (kind, c, _), v in zip(tp.outs, vals):
             o = 0 if kind == 'sts' else 1
             out[o][rows, b * prog.widths[o] + c] = v
@@ -169,7 +169,7 @@ def scatter(prog, tpbs, x, primal, ins=(), k=None, at=None, accumulate: bool = T
     after the call, its taps added per group of the program's components. A
     tap that is not linear in w sees each coefficient once per sample, with
     the summed weight of the sample's taps that address it."""
-    from ._trace import evaluate
+    from ._trace import evaluate as run_tape
     x = _encoded(x)
     base_out = _host(primal)
     shape = base_out.shape
@@ -190,7 +190,7 @@ def scatter(prog, tpbs, x, primal, ins=(), k=None, at=None, accumulate: bool = T
                   for j in prog._ops}
     for b in range(B):
         base = _program_leaf(ins, kvals, rows, b, B, shared)
-        G = np.stack(evaluate(tp.g, [o[2] for o in tp.outs], base, len(rows)), 1) \
+        G = np.stack(run_tape(tp.g, [o[2] for o in tp.outs], base, len(rows)), 1) \
             if tp.outs else np.zeros((len(rows), 0))
 
         def tap(sel, weights):
@@ -202,7 +202,7 @@ def scatter(prog, tpbs, x, primal, ins=(), k=None, at=None, accumulate: bool = T
                 if t[0] == 'k':
                     return kvals[t[1]]
                 raise KeyError(t)
-            return evaluate(tt.g, [o[2] for o in tt.outs], leaf, len(sel))
+            return run_tape(tt.g, [o[2] for o in tt.outs], leaf, len(sel))
         if prog.linear:
             everyone = np.arange(len(rows))
             for prim, w in combos:
@@ -221,7 +221,7 @@ def map(prog, outs, ins, k=None, at=None) -> tuple:
     float64; with ``sum=('hi', 'lo')`` hi its float32 rounding and lo the
     rest; max and min propagate NaN, and are -inf / +inf over no elements),
     or None when the program reduces nothing."""
-    from ._trace import evaluate
+    from ._trace import evaluate as run_tape
     xs = [_host(t).reshape(-1) for t in ins]
     shapes = [_host(t).shape for t in outs]
     n = len(xs[0]) if xs else int(np.prod(shapes[0])) if shapes else 0
@@ -234,7 +234,7 @@ def map(prog, outs, ins, k=None, at=None) -> tuple:
         if t[0] == 'k':
             return kvals[t[1]]
         raise KeyError(t)
-    vals = evaluate(tp.g, [o[2] for o in tp.outs], leaf, n)
+    vals = run_tape(tp.g, [o[2] for o in tp.outs], leaf, n)
     res, red = [None] * prog.n_out, None
     for (kind, m, _), v in zip(tp.outs, vals):
         if kind == 'sts':
@@ -266,8 +266,8 @@ def map(prog, outs, ins, k=None, at=None) -> tuple:
     return res, knew
 
 
-def interpolate(tpb, x, primal, dual=None, accumulate: bool = False) -> np.ndarray:
-    """Float64 oracle of :func:`gsvk.interpolate`: ``dual`` after the call,
+def evaluate(tpb, x, primal, dual=None, accumulate: bool = False) -> np.ndarray:
+    """Float64 oracle of :func:`gsvk.evaluate`: ``dual`` after the call,
     ``(n, C)``. A masked sample's row keeps ``dual``'s (zeros without one)."""
     x = _encoded(x)
     primal = _host(primal)

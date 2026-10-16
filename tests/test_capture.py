@@ -29,7 +29,7 @@ def build(dev, seed: int = 0):
     """Everything one body uses, identical for the same seed: a nonlinear
     gather (tables that are not the identity), a scatter through the
     default tap and one through a squaring tap (merged taps), a Map moving
-    the primal, a 2D interpolate (concat), a sort (encode, histogram, permute)
+    the primal, a 2D evaluate (concat), a sort (encode, histogram, permute)
     and copies."""
     rng = np.random.default_rng(seed)
     w = types.SimpleNamespace()
@@ -77,7 +77,7 @@ def body(w):
     w.square(c.tpbs, c.x, w.dg, ins=[w.r], accumulate=False)
     w.upd([w.P], [w.P, w.g], k=w.S, at={'lr': 0})          # the primal moves
     w.gather(c.tpbs, c.x, w.P, [w.r2, w.sq], ins=[c.payload], k=w.K, at={'a': 0})
-    gsvk.interpolate(w.tpb, w.x, w.pa, w.da)
+    gsvk.evaluate(w.tpb, w.x, w.pa, w.da)
     gsvk.spread(w.tpb, w.x, w.pb, w.da, accumulate=False)
     gsvk.encode(w.axes, w.xw, w.xe)
     gsvk.histogram(w.axes, w.xe, w.si, w.bo)
@@ -141,7 +141,7 @@ class CaptureReplay(unittest.TestCase):
 
         def run(w):
             scale([w.tpb[1].pieces], [w.tpb[1].pieces])
-            gsvk.interpolate(w.tpb, w.x, w.pa, w.da)
+            gsvk.evaluate(w.tpb, w.x, w.pa, w.da)
         run(a)
         with dev.capture() as cg:
             run(b)
@@ -161,7 +161,7 @@ class CaptureReplay(unittest.TestCase):
         a, b = build(dev, 3), build(dev, 3)
 
         def run(w):
-            gsvk.interpolate(w.tpb, w.x, w.pa, w.da)
+            gsvk.evaluate(w.tpb, w.x, w.pa, w.da)
             gsvk.histogram(w.axes, w.xe, w.si, w.bo)
         for w in (a, b):
             gsvk.encode(w.axes, w.xw, w.xe)
@@ -172,7 +172,7 @@ class CaptureReplay(unittest.TestCase):
         for _ in range(9):
             tpb = [gsvk.upload_basis(dev, rng.standard_normal((e, 4, 4)).astype(np.float32))
                    for e in (9, 8)]
-            gsvk.interpolate(tpb, a.x, a.pa, dev.zeros(a.da.shape), accumulate=True)
+            gsvk.evaluate(tpb, a.x, a.pa, dev.zeros(a.da.shape), accumulate=True)
         n = 50_000
         big = dev.tensor(gsvk.pack_encoded(rng.uniform(0, 8, (n, 2))))
         gsvk.histogram(a.axes, big, dev.zeros((n,), np.int32), dev.zeros(a.bo.shape, np.int32))

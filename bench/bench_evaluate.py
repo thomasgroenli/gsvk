@@ -1,5 +1,5 @@
-"""Steady-state cost of interpolating and spreading through a tpb on sorted
-input (gsvk.interpolate, gsvk.spread: gsvk.Gather / gsvk.Scatter with one
+"""Steady-state cost of evaluating and spreading through a tpb on sorted
+input (gsvk.evaluate, gsvk.spread: gsvk.Gather / gsvk.Scatter with one
 tpb, K = 1): wall clock, GPU time and host overhead.
 
 Encode, histogram and permute run once per config, outside the timed region;
@@ -31,7 +31,7 @@ the adjoint's TILE_K, CLUSTER_ADD and residency defaults all turn on density
 and the samples' order (TUNING §1.1, §1.4, §1.11; docs/ORDER.md), so sweep
 it, e.g. --spc 1 16 32 64 256.
 
-    python bench/bench_interp.py --device 1 --ndim 1 2 3 4 --channels 4 32 \\
+    python bench/bench_evaluate.py --device 1 --ndim 1 2 3 4 --channels 4 32 \\
         --mode sync async --json out.json
 """
 
@@ -156,17 +156,17 @@ class Problem:
         tpb, primal = self.tpb, self.primal
         if adjoint:
             return lambda: gsvk.spread(tpb, x, primal, dual)
-        return lambda: gsvk.interpolate(tpb, x, primal, dual, accumulate=True)
+        return lambda: gsvk.evaluate(tpb, x, primal, dual, accumulate=True)
 
     def gate(self, dev) -> tuple[float, float]:
         """(forward rel err on GATE_ROWS rows, adjoint dot-test rel err)."""
         x_host = self.x.numpy()
         y = dev.zeros(self.dual.shape)
-        gsvk.interpolate(self.tpb, self.x, self.primal, y, accumulate=True)
+        gsvk.evaluate(self.tpb, self.x, self.primal, y, accumulate=True)
         y = y.numpy()
         rows = np.random.default_rng(1).choice(self.n, min(GATE_ROWS, self.n), replace=False)
         host = [gsvk.Basis1D(c) for c in self.coefs]          # identity tables, stride 1
-        want = ref.interpolate(host, x_host[rows], self.p_host)
+        want = ref.evaluate(host, x_host[rows], self.p_host)
         fwd = float(np.abs(y[rows] - want).max() / max(np.abs(want).max(), 1e-30))
         g = dev.zeros(self.primal.shape)
         gsvk.spread(self.tpb, self.x, g, self.dual)

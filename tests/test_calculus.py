@@ -288,8 +288,8 @@ class Spaces(unittest.TestCase):
         gsvk.encode(axes, dev.tensor(x), xe)
         primal = self.rng.standard_normal((*A.shape, 1)).astype(np.float32)
         out = dev.zeros((300, 1))
-        gsvk.interpolate(dtpb, xe, dev.tensor(primal), out, accumulate=True)
-        want = ref.interpolate(list(D), xe.numpy(), primal)
+        gsvk.evaluate(dtpb, xe, dev.tensor(primal), out, accumulate=True)
+        want = ref.evaluate(list(D), xe.numpy(), primal)
         self.assertLess(rel_err(out.numpy(), want), 2e-5)
 
 
