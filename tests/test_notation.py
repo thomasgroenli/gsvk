@@ -180,6 +180,97 @@ class Notation(unittest.TestCase):
             self.A, enc, np.ones((len(self.x), 2), np.float32))), TOL)
 
 
+class SortedNotation(unittest.TestCase):
+    """M.sorted(): the same results as M (the forward bit for bit, the
+    adjoint to its addition order), rows in the caller's order."""
+
+    def setUp(self):
+        Notation.setUp(self)
+        self.M = self.X @ self.A
+        self.Ms = self.M.sorted()
+
+    def test_sorted(self):
+        M, Ms = self.M, self.Ms
+        self.assertIsNone(M.plan)
+        self.assertIs(Ms.sorted(), Ms)
+        self.assertIsNot(Ms.x_encoded, M.x_encoded)        # its own copy
+        a, b = Ms.x_encoded.numpy(), M.x_encoded.numpy()
+        for field in ('interval', 'frac'):                  # NaN fractions compare equal
+            np.testing.assert_array_equal(a[field], b[field])
+        keys = ref.bucket_keys([s.kv for s in self.A], Ms.plan.x_sorted.numpy())
+        self.assertTrue((np.diff(keys) >= 0).all())
+        self.assertIn('sorted', repr(Ms))
+
+    def test_sorted_forward(self):
+        with dirty_empty():
+            got = (self.Ms @ self.C).numpy()
+        np.testing.assert_array_equal(got, (self.M @ self.C).numpy())
+
+    def test_sorted_apply(self):
+        """apply, accumulating and not: as M's, masked rows keeping what they
+        held."""
+        for accumulate in (True, False):
+            with self.subTest(accumulate=accumulate):
+                a = self.dev.empty((len(self.x), 2)).fill(1.5)
+                b = self.dev.empty((len(self.x), 2)).fill(1.5)
+                self.M.apply(self.C, a, accumulate)
+                self.Ms.apply(self.C, b, accumulate)
+                np.testing.assert_array_equal(b.numpy(), a.numpy())
+
+    def test_sorted_adjoint(self):
+        r = self.rng.standard_normal((len(self.x), 3)).astype(np.float32)
+        R = self.dev.tensor(r)
+        want = (self.M.T @ R).numpy()
+        with dirty_empty():
+            got = self.Ms.T @ R
+        self.assertLess(rel_err(got.numpy(), want), TOL)
+        out = self.dev.empty(got.shape).fill(7.0)
+        self.Ms.T.apply(R, out, accumulate=False)
+        self.assertLess(rel_err(out.numpy(), want), TOL)
+        self.Ms.T.apply(R, out)
+        self.assertLess(rel_err(out.numpy(), 2 * want), TOL)
+
+    def test_sorted_update_and_derivatives(self):
+        """Ms.dx shares the sort; Ms.update re-sorts the bundle and leaves
+        M as it was."""
+        M, Ms = self.M, self.Ms
+        D = Ms.dx(1)
+        self.assertIs(D.plan, Ms.plan)
+        f = self.A @ self.C
+        X2 = self.dev.tensor(self.x[::-1].copy())
+        before = (M @ self.C).numpy()
+        Ms.update(X2)
+        np.testing.assert_array_equal((Ms @ self.C).numpy(), (X2 @ f).numpy())
+        np.testing.assert_array_equal((D @ self.C).numpy(), (X2 @ f.dx(1)).numpy())
+        np.testing.assert_array_equal((M @ self.C).numpy(), before)
+
+    def test_sorted_validation(self):
+        Ms = self.Ms
+        with self.assertRaises(gsvk.ShapeError):
+            Ms.apply(self.C, self.dev.empty((len(self.x) - 1, 2)))
+        with self.assertRaises(gsvk.ShapeError):
+            Ms.T.apply(self.dev.empty((len(self.x) - 1, 2)), self.dev.zeros((*self.A.shape, 2)))
+        with self.assertRaises(gsvk.InvalidError):
+            Ms.T @ np.zeros((len(self.x), 2), np.float32)
+
+    def test_sorted_capture(self):
+        """Ms @ c and Ms.T.apply record into a capture and replay."""
+        dev = self.dev
+        r = dev.tensor(self.rng.standard_normal((len(self.x), 2)).astype(np.float32))
+        g = dev.zeros((*self.A.shape, 2))
+        with dev.capture() as cap:
+            y = self.Ms @ self.C
+            self.Ms.T.apply(r, g, accumulate=False)
+        c2 = (2 * self.c - 1).astype(np.float32)
+        self.C.write(c2)
+        r.write(np.ones((len(self.x), 2), np.float32))
+        cap.replay()
+        enc = self.M.x_encoded.numpy()
+        np.testing.assert_array_equal(y.numpy(), (self.M @ self.C).numpy())
+        self.assertLess(rel_err(g.numpy(), reference_adjoint(
+            self.A, enc, np.ones((len(self.x), 2), np.float32))), TOL)
+
+
 class Fill(unittest.TestCase):
 
     def test_fill(self):

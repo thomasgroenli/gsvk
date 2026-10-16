@@ -155,6 +155,7 @@ y = M @ c                                             # f(x): a new tensor
 g = M.T @ r                                           # Aᵀ(x) r: a new tensor
 M.apply(c, d)                                         # d += f(x)
 gx = M.dx(0) @ c                                      # ∂f/∂x₀ on the same encoded positions
+Ms = M.sorted()                                       # the same matrix, positions sorted by cell
 f = A @ c; y = x_eval @ f                             # one-shot evaluation; x_eval may be numpy
 axes, tpb = A.on(dev)                                 # what encode, Gather and Scatter take
 ```
@@ -175,8 +176,24 @@ axes, tpb = A.on(dev)                                 # what encode, Gather and 
   antiderivative in that space (SPACES.md §3.2).
 - **`@` allocates** and costs ~150 µs of host time per call at small sizes;
   loops should use `M.apply` / `M.T.apply` or a capture. A masked position
-  reads NaN. This version does not sort, so `M.T @ r` runs the unsorted
-  adjoint ("When sorting pays").
+  reads NaN.
+- **Sorting is explicit.** `M.sorted()` gives the same results, rows in the
+  caller's order, with each call's rows permuted into and out of cell
+  order. The adjoint then takes the grouped scatter; the forward gains only
+  on large grids. Keep both matrices to choose per direction (`Ms.update`
+  re-sorts; `Ms.plan` is the sort, for working in sorted space). RTX 3090,
+  ms per call, 1e6 uniform random positions, 4 channels, cubic B-splines
+  (`M.apply` / `M.T.apply`, overwriting):
+
+  | | forward `M` | forward `Ms` | adjoint `M` | adjoint `Ms` | sort |
+  |---|---:|---:|---:|---:|---:|
+  | 1D, 1000 cells | 0.10 | 0.29 | 0.72 | 0.16 | 0.24 |
+  | 1D, 1e5 cells | 0.61 | 0.30 | 0.99 | 0.19 | 0.30 |
+  | 2D, 64² cells | 0.23 | 0.32 | 1.35 | 0.20 | 0.28 |
+  | 3D, 16³ cells | 0.76 | 0.44 | 5.38 | 0.40 | 0.34 |
+  | 3D, 64³ cells | 4.37 | 0.47 | 16.2 | 1.11 | 0.38 |
+
+  "sort" is `Ms.update` (encode, histogram, permute).
 - **Oracles.** `gsvk.reference.bspline`, `ispline`, `dx` and `integral` are
   genspline's scalar builders, ported with fixes to their numerics
   (SPACES.md §6).

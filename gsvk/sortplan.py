@@ -9,7 +9,8 @@ and the permutation. A caller runs its gathers and scatters on
 ``x_sorted``, with its per-sample tensors permuted into sorted order (or
 kept there) by :func:`gsvk.permute` and ``sample_indices``. ``update``
 re-sorts new positions into the same tensors, which keeps every recording
-cache hot.
+cache hot. Positions may come encoded already (gsvk.ENCODED): the plan
+copies them and sorts, as gsvk.SpaceMatrix.sorted does.
 """
 
 from __future__ import annotations
@@ -34,11 +35,11 @@ class SortPlan:
     - ``bucket_offsets``: the histogram's exclusive prefix sum of cell counts.
     """
 
-    def __init__(self, axes, x_world: Tensor):
-        if not isinstance(x_world, Tensor) or len(x_world.shape) != 2:
-            raise InvalidError('sort_plan: x_world must be an (n_samples, ndim) gsvk.Tensor')
-        dev = x_world.device
-        n, ndim = x_world.shape
+    def __init__(self, axes, x: Tensor):
+        if not isinstance(x, Tensor) or len(x.shape) != 2:
+            raise InvalidError('sort_plan: x must be an (n_samples, ndim) gsvk.Tensor')
+        dev = x.device
+        n, ndim = x.shape
         if ndim != len(axes):
             raise InvalidError(f'sort_plan: {len(axes)} axes for {ndim}-dimensional samples')
         self.axes = list(axes)
@@ -47,23 +48,29 @@ class SortPlan:
         self.x_sorted = dev.zeros((n, ndim), ENCODED)
         self.sample_indices = dev.zeros((n,), np.int32)
         self.bucket_offsets = dev.zeros((bucket_count(self.axes) + 1,), np.int32)
-        self.update(x_world)
+        self.update(x)
 
     @property
     def n_samples(self) -> int:
         return self.x_sorted.shape[0]
 
-    def update(self, x_world: Tensor) -> None:
-        """Re-sort for new positions (same sample count and ndim)."""
-        if x_world.shape != self.x_encoded.shape:
-            raise InvalidError(f'sort_plan.update: positions {x_world.shape}, '
+    def update(self, x: Tensor) -> None:
+        """Re-sort for new positions (same sample count and ndim): world
+        coordinates, encoded here, or positions already encoded with these
+        axes (gsvk.ENCODED), copied."""
+        if not isinstance(x, Tensor) or x.shape != self.x_encoded.shape:
+            raise InvalidError(f'sort_plan.update: positions {getattr(x, "shape", x)}, '
                                f'plan {self.x_encoded.shape}')
-        encode(self.axes, x_world, self.x_encoded)
+        if x.dtype == ENCODED:
+            self.x_encoded.copy_from(x)
+        else:
+            encode(self.axes, x, self.x_encoded)
         histogram(self.axes, self.x_encoded, self.sample_indices, self.bucket_offsets)
         permute(self.x_encoded, self.x_sorted, self.sample_indices)
 
 
-def sort_plan(axes, x_world: Tensor) -> SortPlan:
-    """Encode and sort ``x_world`` (world coordinates, (n_samples, ndim)) by
-    cell. See :class:`SortPlan`."""
-    return SortPlan(axes, x_world)
+def sort_plan(axes, x: Tensor) -> SortPlan:
+    """Sort positions ``x`` ``(n_samples, ndim)`` by cell: world coordinates
+    (float32), encoded here, or positions already encoded with ``axes``
+    (gsvk.ENCODED), copied. See :class:`SortPlan`."""
+    return SortPlan(axes, x)

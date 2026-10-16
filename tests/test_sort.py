@@ -502,6 +502,28 @@ class SortPlanTests(unittest.TestCase):
                     self.assertLess(rel_err(G.numpy(), want_a + primal if accumulate else want_a),
                                     TOL)
 
+    def test_encoded_positions(self):
+        """sort_plan and update take positions already encoded (copied) as
+        well as world coordinates: the same sort."""
+        dev = self.dev
+        _, _, _, _, _, axes, xw, _ = self.problem([9, 7], 3000, 1)
+        world = gsvk.sort_plan(axes, dev.tensor(xw))
+        enc = dev.tensor(world.x_encoded.numpy())
+        plan = gsvk.sort_plan(axes, enc)
+        self.assertIsNot(plan.x_encoded, enc)
+        for field in ('interval', 'frac'):
+            np.testing.assert_array_equal(plan.x_encoded.numpy()[field], enc.numpy()[field])
+        np.testing.assert_array_equal(plan.bucket_offsets.numpy(), world.bucket_offsets.numpy())
+        keys = ref.bucket_keys([a.kv.numpy() for a in axes], plan.x_sorted.numpy())
+        self.assertTrue((np.diff(keys) >= 0).all())
+        xw2 = xw[::-1].copy()
+        world.update(dev.tensor(xw2))
+        plan.update(world.x_encoded)
+        for field in ('interval', 'frac'):
+            np.testing.assert_array_equal(plan.x_encoded.numpy()[field],
+                                          world.x_encoded.numpy()[field])
+        np.testing.assert_array_equal(plan.bucket_offsets.numpy(), world.bucket_offsets.numpy())
+
     def test_update_and_sorted_space_residual(self):
         """New positions through update(); the README's sorted-space residual
         recipe (r = A p - b and g = Aᵀ r without leaving sort order)."""

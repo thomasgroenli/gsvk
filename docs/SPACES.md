@@ -7,8 +7,8 @@
 notation), and the README's "Spaces" section. The transfers between
 spaces (§8, "Later") are built too: docs/TRANSFERS.md. First written
 2026-09-29; rewritten 2026-10-08 for the knot-vector boundary model. §8
-gives the build order, and §9 the decisions and what is deferred. The
-first version does not sort (§3.4).
+gives the build order, and §9 the decisions and what is deferred. Sorting
+is explicit, `M.sorted()` (§3.4, 2026-10-16).
 
 This layer sits on top of gsvk's kernel surface (`KnotVector`, `Axis`,
 `Basis1D`, `Gather`, `Scatter`, `encode`). It brings genspline's basis
@@ -260,15 +260,30 @@ the space layer with their own gsvk.Gather / gsvk.Scatter programs.
 
 ### 3.4 `SpaceMatrix` and `Spline`
 
-**First version: no sorting** (decided 2026-10-08). `SpaceMatrix` holds the
-encoded positions in the caller's order, and both directions run unsorted:
-- **Forward:** needs no permutes.
-- **Adjoint:** scatters without the grouped scatter (TUNING §1.11). README
-  "When sorting pays" measures it at 0.86 ms against 0.19 ms through a
-  sort's permutes (1D, 1000 cells), and 4.50 ms against 0.89 ms (3D, 16³ cells).
-- **`M.update(x_new)`** re-encodes in place. `M.x_encoded` holds the
-  positions; `M.dx(d, k)` is the derivative's matrix on that same tensor, so
-  an update moves the whole bundle.
+**`M = x @ A` does not sort**: it holds the encoded positions in the
+caller's order, and both directions run on them. **`M.sorted()`** (owner,
+2026-10-16: sorting is the caller's explicit choice, not a measured
+crossover) is the same matrix on the positions in cell order:
+- **The sort** is `gsvk.sort_plan(axes, M.x_encoded)`: a histogram and a
+  permute of the positions `M` already encoded, copied, so an update of
+  either matrix leaves the other as it was. `Ms.plan` exposes it for callers
+  that keep their own per-sample tensors in sorted order.
+- **The same results:** rows in the caller's order, a masked row as before.
+  The forward gathers into scratch rows on the sorted positions and permutes
+  them back (`apply` permutes `out` in first, so a masked row keeps what it
+  held): bit for bit `M`'s, since a sample's arithmetic does not depend on
+  where it sits. The adjoint permutes `r` in and spreads; the grid needs no
+  permute, and the result differs from `M`'s by its addition order.
+- **What it costs and gains** (README "Spaces"): the adjoint takes the
+  grouped scatter, 4.6–15x faster (1D, 1000 cells: 0.72 against 0.16 ms; 3D,
+  64³: 16.2 against 1.11 ms); the forward pays its permutes, slower on small
+  grids (1D, 1000 cells: 0.10 against 0.29 ms), faster on large ones (3D,
+  64³: 4.37 against 0.47 ms). Keep both matrices to choose per direction.
+- **One call at a time:** a sorted matrix's scratch rows (one tensor per
+  channel count, shared with its `dx`) are behind a lock.
+- **`M.update(x_new)`** re-encodes in place (and re-sorts a sorted matrix).
+  `M.x_encoded` holds the positions; `M.dx(d, k)` is the derivative's matrix
+  on that same tensor (and sort), so an update moves the whole bundle.
 - **Masked samples.** A position that encode masks (NaN, or ±∞ on a periodic
   axis) reads NaN in `M @ c` and `x @ f`, and adds
   nothing to `M.T @ r`. `@` fills its new output with NaN
@@ -279,13 +294,6 @@ encoded positions in the caller's order, and both directions run unsorted:
 - **Capture.** `M @ c`, `M.apply` and `M.T.apply` record into a capture and
   replay; the first `on(dev)` of a space uploads, so it must come before
   the block.
-
-Sorting comes later, behind the same API:
-- `SpaceMatrix` wraps a `SortPlan` and takes the sorted layout for the adjoint.
-- The forward layout is chosen by a measured crossover: README has 0.13 ms
-  unsorted vs 0.33 ms sorted at 1000 cells, but 0.61 vs 0.34 at 1e5 cells.
-- Sorting is lazy, on the first call that wants it, which needs `SortPlan`
-  split into encode and sort steps.
 
 `Spline` holds `(space, coefficients)`:
 - **`x @ f`** encodes into a scratch tensor and runs one forward apply with
@@ -577,11 +585,11 @@ plus CONFIG_DATA_MODEL §4.4 for stride 0 with period 1.
 2. **The builder oracle** in `gsvk.reference`, then the vectorized
    **`bspline`** and **`ispline`**, checked against it on the §4.2 recipes.
 3. **`dx` and `integral`.**
-4. **`SpaceMatrix`, `Spline` and the `@` notation,** unsorted (§3.4).
+4. **`SpaceMatrix`, `Spline` and the `@` notation,** unsorted; `sorted()`
+   since 2026-10-16 (§3.4).
 5. **README:** a section on spaces, and rows in the kernel-surface table.
 
 **Later:**
-- **Sorting** behind `SpaceMatrix` (§3.4).
 - **Refinement and transfers:** docs/TRANSFERS.md (axis matrices, exact
   prolongation and L2 projection between spaces, separable application,
   `KnotVector.refine`). The multilevel solver itself is a client.
@@ -594,7 +602,8 @@ Ruled 2026-10-08:
    pure Python, as `KnotVector.encode` is for encode.
 2. **Knot spacing:** builders ignore it, and pieces are full period (§3.1).
 3. **Dead coefficients:** builders keep the layout (§4.3).
-4. **Sorting:** none in the first version (§3.4).
+4. **Sorting:** none in the first version (§3.4). Ruled 2026-10-16: explicit,
+   `M = (x @ A).sorted()`, never chosen behind the caller's back.
 5. **`f(x)`:** no alias of `x @ f` for now.
 
 Settled before: the boundary model (the knot vector, §4, 2026-10-07) and the
