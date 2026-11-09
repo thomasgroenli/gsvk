@@ -2237,8 +2237,8 @@ past L2 (ORDER.md §4.2).
 §9.9-§9.10 and the combo split's removal, against main before them (8c3140a),
 today's picker both, RTX 3090, interleaved runs, warm:
 - the in vivo rowsolve fit (its scatters write some of K components), the
-  step loop of 35 GN steps: 4.5-4.6 s before, 3.8-4.0 s after (0.13 s a
-  step to 0.11 s), three runs each;
+  step loop of 35 GN steps: 4.5-4.6 s before, 3.8-4.0 s after (a step
+  0.11 s before, 0.09 s after), three runs each;
 - the CFD phantom (every component written), 105 GN steps: 462 s before,
   463-464 s after, 4.3 s a step both, two runs each.
 Losses and scores within their run-to-run spread.
