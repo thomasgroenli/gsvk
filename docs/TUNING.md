@@ -664,7 +664,11 @@ RTX 3090, GPU minimum against y = 1, for n = 4096 / 16384 / 65536 samples:
 
 At 262144 samples both directions are unchanged.
 
-**Combo split (`COMBO_SPLIT0` / `COMBO_SPLIT1`, spec constants 14 / 15).**
+**Combo split (`COMBO_SPLIT0` / `COMBO_SPLIT1`, spec constants 14 / 15).** *Removed
+2026-11 (owner).* A split serves calls too few to fill the GPU, and those
+are not a tuning target: a call takes the launch for many samples. At
+4M-16M samples the best split variant beat the best unsplit one on 2 of 24
+gather calls. What follows is the record of it.
 With few samples, the forward launches `ceil(n / TILE_K)` threads, too
 few to fill the GPU, and each thread walks every combo. The combo split
 instead gives each sample `CS = COMBO_SPLIT0 × COMBO_SPLIT1` consecutive
@@ -1648,7 +1652,6 @@ cache is the deterministic check now (§9.8).
 | `GSVK_UMA` | off | `1` enables | *New in gsvk.* Where the first device-local memory type is also host-visible and coherent (in practice CPU drivers; ANV, RADV and MoltenVK list a device-local-only type first), map tensors and `write` / `numpy` them in place instead of through staging copies. Each call first drains queued work, and every recording then ends with a barrier to the host. llvmpipe: 4 KB write / read 31 / 38 → 3 µs, 16 MB 1.86 / 1.95 → 0.83 / 0.95 ms. Needs the pool; read at device creation |
 | `GSVK_POOL` | on | `0` disables | *New in gsvk.* Caching tensor allocator (`gsvk/_pool.py`): sub-allocation up to 1 MiB, cached size classes above; `0` gives each tensor its own `vkAllocateMemory`. Read when the device is created |
 | `GSVK_HIST_MODE` | `smem` for small dense B, else `rank` | `smem`, `rank`, `atomic` | *New in gsvk.* Histogram count / indices strategy. See §1.12 |
-| `GSVK_COMBO_SPLIT` | aim for 32k forward threads at small n on GPUs, 1 on CPU | power of two ≤ 64 | *New in gsvk.* Invocations per sample in the forward combo loop (dims 0 and 1); 1 disables. See §1.9 |
 | `GSVK_DIM0_CACHE` | on for the forward at ndim ≥ 2; adjoint up to 8-channel chunks | `0` disables, `1` forces on | *New in gsvk.* Evaluate dim 0's factors once per sample into registers instead of once per outer combo iteration (spec constant 17). See §2.5 |
 | `GSVK_CHUNK_SPLIT` | fill ~1024 workgroups on GPUs, 1 on CPU | ≥ 1 | *New in gsvk.* Cap on the grid y dimension that channel chunks are spread over; 1 walks them serially per workgroup. See §1.9 |
 | `GSVK_COALESCE_DUAL` | on for the forward from 16 channels on GPUs (register-only tiers) | `0`, `1` | *New in gsvk.* Stage the forward write-back through shared memory so each warp stores whole rows. See §1.9 |
@@ -2185,3 +2188,53 @@ samples, order 4. Ratios are new / before.
   and 2D 256 ch (2–3%), 1D 32 ch overwriting +2.5% from the fused block,
   4D 4 ch forward ~1.5%.
 
+
+### 9.9 Components a scatter never writes, and the subgroup flag (2026-10-20)
+
+**Components a program never writes take no atomics** (`PROG_WRITES`, a
+program constant: bit c where the tap's value for component c is not the
+literal 0). A channel's component is its index mod K, because a chunk starts
+at a group, so every check folds at compile time except the quad trees'
+leader slot. Before, such a component took atomics of zeros. RTX 3090,
+2M sorted samples on 60 × 50 × 50 cells, cubic, one component of K written,
+today's variant (CLUSTER_ADD, runs, chunk K), GPU min over 30 calls, five
+interleaved repeats:
+
+| scatter | K | before | after |
+|---|---|---|---|
+| one tpb, linear (Doppler-like) | 3 | 1.52–1.60 ms | 0.86 ms |
+| | 4 | 1.51–1.56 ms | 0.77–0.80 ms |
+| three tpbs, a tap (Itoh-like) | 3 | 1.31–1.39 ms | 1.18 ms |
+| | 4 | 1.22–1.26 ms | 0.98–1.02 ms |
+
+**The full-subgroup flag is taken in each chunk** (`scatter_classify.glsl`)
+rather than once before the chunk loop. NVIDIA 595 held the flag across the
+loop as a predicate and spilled it to local memory: the K = 3 pilot's 16 B
+(one `P2R`, one `STL [RZ]` in the prologue, one `LDL` per chunk). Moving it
+does not end spills of this kind. Over 144 linear scatters (K 1-4, one or
+every component written, chunks of 1, 2 and 4 groups, 64, 96 and 128 lanes,
+runs on and off) 15 spilled before and 10 after, almost all at 96 lanes and
+40 registers: the compiler holds each of those near its register target and
+spills 16-32 B at small changes of the code's shape. Registers and spill
+move with the workgroup size (4D 32-channel adjoint, TILE_K 2, chunk 16:
+116 registers and no spill at 32 lanes, 80 and 48 B at 64-128, 96 and none
+at 192).
+
+### 9.10 The chunk queue is the only chunk loop (2026-10-21, owner)
+
+Every gather and scatter workgroup takes each chunk, its first too, from the
+queue's counters, and every dispatch zeroes its grid rows' counters; the
+`QUEUE` spec constant (id 30) is retired. Before, a capped grid took the
+queue and the natural grid a grid-stride step. Measured on the RTX 3090
+(1M samples, 1D-4D, 4-32 channels, gather and scatter): the queue against a
+grid-stride variant was faster on 18 of 37 pairs (8-40%; the 3D 32-channel
+scatter at 4 samples a cell 0.60x), within 5% on 17, and 6-7% slower on two
+single readings. Grid-stride workgroups drift apart and their window spreads
+past L2 (ORDER.md §4.2).
+
+### 9.11 End to end (2026-11-09)
+
+§9.9-§9.10 and the combo split's removal, against main before them (8c3140a),
+today's picker both: the in vivo rowsolve fit's step loop (35 GN steps) RTX
+3090, four interleaved runs each, warm: 4.4-4.8 s before, 3.9-4.0 s after
+(0.11 s a step to 0.09 s); loss and diagnostics unchanged.

@@ -3,8 +3,7 @@
 **Status: built (docs/CORE.md phases 1 and 2, 2026-10-13).** Channels as
 K components by B groups, ndim ≤ 32; the groups run through a tuned
 channel loop (chunks, register and shared-memory tiers, grid y), with the
-walk's dim handling (order-1 dims folded, dim-0 cache, combo split, chunk
-queue).
+walk's dim handling (order-1 dims folded, dim-0 cache, chunk queue).
 
 gsvk's programmable kernels. A program is a Python function in the program
 language (§2), compiled into the kernel as straight-line code. A gather

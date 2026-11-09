@@ -148,9 +148,7 @@ SPEC_GLSL = {'ndim': 'NDIM', 'max_cached_ch': 'MAX_CACHED_CH', 'tile_k': 'TILE_K
              'table_period': 'SPEC_TABLE_PERIOD', 'stride': 'SPEC_STRIDE',
              'identity_mask': 'SPEC_IDENTITY_MASK',
              'coalesce_dual': 'COALESCE_DUAL',
-             'combo_split0': 'COMBO_SPLIT0', 'combo_split1': 'COMBO_SPLIT1',
              'dim0_cache': 'DIM0_CACHE', 'nact': 'SPEC_NACT', 'sg_full': 'SG_FULL', 'runs': 'RUNS',
-             'queue': 'QUEUE',
              **{f: f'SPEC_{f.upper()}' for f in A.X_COL_FIELDS}}
 _OP_CAPABILITY, _CAP_ATOMIC_FLOAT32_ADD = 17, 6033
 
@@ -334,7 +332,7 @@ class ProgAbi(unittest.TestCase):
         """Every spec id a module declares is the host's field at that id;
         the gather declares all but the scatter's (cluster add, full
         subgroups, runs, the linear tap), the scatter all but the gather's
-        staging (coalesce, combo split, the inputs' count)."""
+        staging (coalesce, the inputs' count)."""
         self.assertEqual(len(set(A.PROG_SPEC_IDS)), len(A.PROG_SPEC_IDS))
         want = {i: SPEC_GLSL.get(f) or f.upper() for f, i in A.PROG_SPEC}
         want[3] = '?'                       # WG_SIZE: the WorkgroupSize builtin, unnamed
@@ -345,8 +343,8 @@ class ProgAbi(unittest.TestCase):
                 spec = r['spec']
                 self.assertEqual({i: n for i, n in spec.items()}, {i: want[i] for i in spec})
                 missing = set(want) - set(spec)
-                self.assertEqual(missing, {13, 14, 15, 281} if spv in SCATTER_SPVS
-                                 else {6, 21, 28, 212})
+                self.assertEqual(missing, {13, 281} if spv in SCATTER_SPVS
+                                 else {6, 21, 28, 212, 282})
 
     def test_meta_layout(self):
         """The meta UBO as gsvk/_abi.py PROG_META_* and _AM: 4 scalars, a

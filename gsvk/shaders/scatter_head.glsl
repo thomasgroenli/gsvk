@@ -37,12 +37,6 @@ layout(constant_id = 21) const int SG_FULL = 0;
  * only cost registers (TUNING §1.11). */
 layout(constant_id = 28) const int RUNS = 0;
 
-/* One invocation per sample (COMBO_SPLIT is forward only). */
-const int  COMBO_SPLIT0 = 1;
-const int  COMBO_SPLIT1 = 1;
-const uint SPLIT_CS = 1u;
-const uint LANES_WG = WG_SIZE;
-
 /* The sample a lane holds in slot k, for prog_samples.glsl in
  * main() (chunk_base, tid). */
 #ifndef NO_SUBGROUP
@@ -51,9 +45,9 @@ const uint LANES_WG = WG_SIZE;
  * rather than two runs a workgroup apart, and classifies as one or two
  * cells from about 64 samples per cell (TUNING §1.1). */
 #define SAMPLE_OF(k) (CLUSTER_ADD != 0 ? chunk_base + tid * uint(TILE_K) + uint(k) \
-                                       : chunk_base + uint(k) * LANES_WG + tid)
+                                       : chunk_base + uint(k) * WG_SIZE + tid)
 #else
-#define SAMPLE_OF(k) (chunk_base + uint(k) * LANES_WG + tid)
+#define SAMPLE_OF(k) (chunk_base + uint(k) * WG_SIZE + tid)
 #endif
 /* Register-tier width of the per-thread dv cache (1 when the tier is empty). */
 const int DV_N = MAX_REGISTER_CH > 0 ? MAX_REGISTER_CH : 1;

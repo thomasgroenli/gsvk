@@ -4,8 +4,8 @@
         }
         [[unroll]] for (int d = 1; d < NACT; d++) {
             top = d;
-            idx_d[d] += (d == 1) ? COMBO_SPLIT1 : 1;
+            idx_d[d] += 1;
             if (idx_d[d] < meta.dim[d].order) break;
-            idx_d[d] = (d == 1) ? st1 : 0;
+            idx_d[d] = 0;
         }
     }

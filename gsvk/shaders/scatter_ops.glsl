@@ -114,6 +114,7 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
     int nq = (SG_FULL != 0 || (sg_full && S >= (two ? 8u : 4u))) ? min(QUADS, nch / 4) : 0;
     [[unroll]] for (int q = 0; q < QUADS; q++) {
         if (q >= nq) break;
+        if (!prog_writes_quad(q)) continue;
         float a[4];
         [[unroll]] for (int c = 0; c < 4; c++) {
             a[c] = 0.0;
@@ -129,17 +130,18 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
                     if (MBIT(inB, k)) b[c] += dv[k][4 * q + c] * weight[k];
             }
             float t = tree8(a, b, slot);
-            if ((lane & ((S >> 3) - 1u)) == 0u)
+            if ((lane & ((S >> 3) - 1u)) == 0u && prog_writes(4 * q + int(slot & 3u)))
                 atomic_add_primal(((slot & 4u) != 0u ? pb : pa) + uint(4 * q) + (slot & 3u), t);
         } else {
             float t = tree4(a, slot);
-            if ((lane & ((S >> 2) - 1u)) == 0u) atomic_add_primal(pa + uint(4 * q) + slot, t);
+            if ((lane & ((S >> 2) - 1u)) == 0u && prog_writes(4 * q + int(slot)))
+                atomic_add_primal(pa + uint(4 * q) + slot, t);
         }
     }
     if (MAX_REGISTER_CH > 0) {
         [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
             if (ci >= nch) break;
-            if (ci < 4 * nq) continue;
+            if (ci < 4 * nq || !prog_writes(ci)) continue;
             float va = 0.0, vb = 0.0;
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 float v = dv[k][ci] * weight[k];
@@ -152,6 +154,7 @@ void scatter_group(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[T
     if (MAX_SMEM_CH > 0) {
         [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
             if (MAX_REGISTER_CH + si >= nch) break;
+            if (!prog_writes(MAX_REGISTER_CH + si)) continue;
             float va = 0.0, vb = 0.0;
             [[unroll]] for (int k = 0; k < TILE_K; k++) {
                 float v = ACC_SM(k, si) * weight[k];
@@ -191,6 +194,7 @@ void scatter_runs(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[TI
     if (MAX_REGISTER_CH > 0) {
         [[unroll]] for (int ci = 0; ci < MAX_REGISTER_CH; ci++) {
             if (ci >= nch) break;
+            if (!prog_writes(ci)) continue;
             float t = run_sum(lane_valid ? dv[0][ci] * weight[0] : 0.0, run_start);
             if (issue) atomic_add_primal(p + uint(ci), t);
         }
@@ -198,6 +202,7 @@ void scatter_runs(uint ch_base, int nch, float dv[TILE_K][DV_N], float weight[TI
     if (MAX_SMEM_CH > 0) {
         [[unroll]] for (int si = 0; si < MAX_SMEM_CH; si++) {
             if (MAX_REGISTER_CH + si >= nch) break;
+            if (!prog_writes(MAX_REGISTER_CH + si)) continue;
             float t = run_sum(lane_valid ? ACC_SM(0, si) * weight[0] : 0.0, run_start);
             if (issue) atomic_add_primal(p + uint(MAX_REGISTER_CH + si), t);
         }

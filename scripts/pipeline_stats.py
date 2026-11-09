@@ -86,7 +86,7 @@ def main():
         label = f'{nd}D {"adj" if adjoint else "fwd"} {ch:3d}ch {spc:g}spc'
         short = (f'tk={v["tile_k"]} wg={v["wg_size"]} mcc={v["max_cached_ch"]}/'
                  f'{v["max_register_ch"]} ca={v["cluster_add"]} co={v["coalesce_dual"]} '
-                 f'cs={v["combo_split0"]}x{v["combo_split1"]} d0={v["dim0_cache"]}')
+                 f'd0={v["dim0_cache"]}')
         for st in prog._slot(pk).stats(tuple(v[f] for f in PROG_CALL_SPEC_FIELDS)):
             if any(c in st for c in COLUMNS):
                 cells = '  '.join(f'{st.get(c, "-")!s:>18s}' for c in COLUMNS)

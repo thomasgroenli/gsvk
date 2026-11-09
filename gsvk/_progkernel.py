@@ -123,7 +123,7 @@ class ProgKernel:
         for s in self.ring:
             s.preset(_PROG_BINDINGS, PROG_META_BINDING)
         self.index: dict = {}
-        # The chunk queue's counters (QUEUE), one per grid row, zeroed by
+        # The chunk queue's counters, one per grid row, zeroed by
         # each recording that uses them.
         self.chunk_queue = _Scratch(dev)
         self.chunk_queue.ensure(4 * QUEUE_ROWS)

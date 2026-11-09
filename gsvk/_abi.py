@@ -23,14 +23,15 @@ _X_COL_SPEC = (('x_col_0', 18), ('x_col_1', 19), ('x_col_2', 24), ('x_col_3', 25
 X_COL_FIELDS = tuple(f for f, _ in _X_COL_SPEC)
 
 # The walk's spec constants as (field, constant_id), shared by the gather
-# and the scatter (walk_common.glsl declares 0-5, 7, 8, 10, 17-20, 24-27,
-# 30); PROG_SPEC below adds each module's own. 9, 11, 12, 16, 22 and 23 are
-# retired: they must stay unused (tests/test_abi.py).
-RETIRED_SPEC_IDS = frozenset({9, 11, 12, 16, 22, 23})
+# and the scatter (walk_common.glsl declares 0-5, 7, 8, 10, 17-20, 24-27);
+# PROG_SPEC below adds each module's own. 9, 11, 12, 16, 22, 23, 14 and 15
+# (COMBO_SPLIT0/1: the combo split is gone) and 30 (QUEUE: the chunk queue is
+# the only chunk loop) are retired: they must stay unused (tests/test_abi.py).
+RETIRED_SPEC_IDS = frozenset({9, 11, 12, 14, 15, 16, 22, 23, 30})
 _WALK_SPEC = (('ndim', 0), ('max_cached_ch', 1), ('tile_k', 2), ('wg_size', 3),
               ('smem_floats', 4), ('max_register_ch', 5), ('table_period', 7),
               ('stride', 8), ('identity_mask', 10), ('dim0_cache', 17), ('nact', 20),
-              *_X_COL_SPEC, ('queue', 30))
+              *_X_COL_SPEC)
 
 
 def _int32(w: int) -> int:
@@ -76,7 +77,7 @@ ORDER_MAX_KEYS = 1 << 26
 _SSBO = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
 _UBO = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 
-#: Chunk-queue counters (QUEUE): one per grid row y (gl_WorkGroupID.y).
+#: Chunk-queue counters: one per grid row y (gl_WorkGroupID.y).
 QUEUE_ROWS = 16384
 # Encode-family DSL: 4 SSBO, meta UBO at 4 (unused slots dummy-bound).
 _ENCODE_BINDINGS = (_SSBO, _SSBO, _SSBO, _SSBO, _UBO)
@@ -89,7 +90,7 @@ PROG_MAX_K = 16
 # DSL, one numbering for both modules: the call's tensors (x, the grid, the
 # inputs, the gather's outputs, the scalars), then the pieces and tables
 # (concatenated over dims and variants), the meta UBO and the chunk queue's
-# counters (QUEUE). The scatter declares no outputs; a binding a module does
+# counters. The scatter declares no outputs; a binding a module does
 # not declare is bound to any buffer.
 PROG_X_BINDING, PROG_FIELD_BINDING, PROG_SCALARS_BINDING = 0, 1, 7
 PROG_IN_BINDINGS, PROG_OUT_BINDINGS = (2, 3, 4), (5, 6)
@@ -138,10 +139,9 @@ _PROG_OWN_SPEC = (
     *((f'prog_opvar_{i}', 217 + i) for i in range(32)),
     *((f'prog_vdeg_{i}', 249 + i) for i in range(16)),
     *((f'prog_jetw_{i}', 265 + i) for i in range(16)),
-    ('prog_npre', 281),
+    ('prog_npre', 281), ('prog_writes', 282),
 )
-PROG_SPEC = _WALK_SPEC + (('coalesce_dual', 13), ('combo_split0', 14),
-                          ('combo_split1', 15), ('cluster_add', 6), ('sg_full', 21),
+PROG_SPEC = _WALK_SPEC + (('coalesce_dual', 13), ('cluster_add', 6), ('sg_full', 21),
                           ('runs', 28)) + _PROG_OWN_SPEC
 PROG_SPEC_FIELDS = tuple(f for f, _ in PROG_SPEC)
 PROG_SPEC_IDS = tuple(i for _, i in PROG_SPEC)
@@ -149,7 +149,7 @@ PROG_SPEC_IDS = tuple(i for _, i in PROG_SPEC)
 # scalars, outputs, input loads): its module holds them as constants
 # (gsvk/_spirv.py bake). A pipeline is specialised by the rest, the call's.
 PROG_PROGRAM_FIELDS = ('prog_k', 'prog_nops', 'prog_jet', 'prog_ng', 'prog_nk', 'prog_nout0',
-                       'prog_nout1', 'prog_tap_linear', 'prog_npre',
+                       'prog_nout1', 'prog_tap_linear', 'prog_npre', 'prog_writes',
                        *(f'prog_jetw_{i}' for i in range(16)))
 PROG_CALL_SPEC = tuple((f, i) for f, i in PROG_SPEC if f not in PROG_PROGRAM_FIELDS)
 PROG_CALL_SPEC_FIELDS = tuple(f for f, _ in PROG_CALL_SPEC)

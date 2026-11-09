@@ -222,7 +222,7 @@ The Fit's passes, as rowsolve would issue them:
       the chunk to the channel count);
     - ndim to 32;
     - order-1 dims folded at load;
-    - the forward's `COMBO_SPLIT`, `DIM0_CACHE`, `COALESCE_DUAL` and
+    - the forward's `DIM0_CACHE`, `COALESCE_DUAL` and
       `OVERWRITE`;
     - the chunk queue.
   - **What the fit pair adds:** several tpbs in one walk with piece
@@ -444,7 +444,7 @@ measured equal.**
 - **Give the programmable pair apply's channel loop and dims:** the B
   groups chunked as apply chunks channels (`MAX_CACHED_CH`,
   `MAX_REGISTER_CH`, `CHUNK_SPLIT`, `COALESCE_DUAL`), ndim to 32, and the
-  forward's `COMBO_SPLIT` and `DIM0_CACHE`. This is needed for `Gather` /
+  forward's `DIM0_CACHE`. This is needed for `Gather` /
   `Scatter` to reach B > 1 at all, whatever `apply`'s fate.
 - **Measure:** `Gather` / `Scatter` with one tpb and the identity program
   (K = 1), against `apply`, over `bench_apply`'s sweep:
@@ -475,7 +475,7 @@ gsvk branch `phase2`; rowsolve needs no change.
 - **The dims.** ndim to 32. The host sorts dims by descending order, as
   apply; the order-1 dims fold into a factor per tpb as a sample loads
   (TUNING §9.3 said this needed per-tpb tails: they are there now). The
-  forward's `DIM0_CACHE`, `COMBO_SPLIT` and `COALESCE_DUAL` (the staged
+  forward's `DIM0_CACHE` and `COALESCE_DUAL` (the staged
   store, where the programs run cooperatively over the tile), and the
   adjoint's `CLUSTER_ADD`, `RUNS`, `SG_FULL`, chunk queue and residency
   cap, are apply's, chosen by apply's knob functions.
@@ -501,7 +501,7 @@ gsvk branch `phase2`; rowsolve needs no change.
   `Identity` (the identity programs against apply, then the oracle), MAX_NDIM and
   8-dim cases, and a knob grid of 22 forced configurations that each must
   show their path in the calls' variants (shared-memory tier, coalesced
-  store, combo split, dim-0 cache, chunk queue, grid y, folded dims).
+  store, dim-0 cache, chunk queue, grid y, folded dims).
   The bench is `bench/bench_identity.py`: both on one problem in one
   process, interleaved.
 

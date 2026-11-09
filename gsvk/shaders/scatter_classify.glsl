@@ -1,7 +1,7 @@
 /* Group classification for the grouped scatter: a textual fragment for
- * main(), after prog_samples.glsl. From valid, ix_int and (under
- * SG_FULL) sg_full it declares grp, lead_a, lead_b, inA and inB, and for
- * GRP_RUNS run_start and run_tail. */
+ * main(), after prog_samples.glsl. From valid and ix_int it declares
+ * sg_full, grp, lead_a, lead_b, inA and inB, and for GRP_RUNS run_start
+ * and run_tail. */
 #ifndef NO_SUBGROUP
     /* Classify the group (see scatter_group). Every branch condition is a
      * vote, so `grp` is subgroup-uniform. Addresses depend on a sample only
@@ -16,6 +16,12 @@
      * guard with a caller predicate (UP3 encoded as P3): the helper then
      * returns the vote mask as both min and max, every cell test passes and
      * a two-cell group is scattered as one (TUNING §1.11). */
+    /* The subgroup is full. Taken here, each chunk, rather than once before
+     * the chunk loop: NVIDIA 595 holds a flag live across the loop as a
+     * predicate it spills to local memory (16 bytes, LAUNCH.md §9). Every
+     * lane runs every chunk, so it is the same each time. */
+    bool sg_full = CLUSTER_ADD != 0
+                && subgroupBallotBitCount(subgroupBallot(true)) == gl_SubgroupSize;
     int  grp    = GRP_MIXED;
     uint lead_a = 0u, lead_b = 0u;
     uint inA = 0u, inB = 0u;

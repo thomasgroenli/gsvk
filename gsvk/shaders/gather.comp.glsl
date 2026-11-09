@@ -24,28 +24,18 @@ layout(constant_id = 202) const int PROG_JET = 1;   /* jet entries a group */
 
 /* COALESCE_DUAL: stage each chunk's jets in a padded shared tile and run
  * the programs over it cooperatively, consecutive invocations taking
- * consecutive (row, group) pairs, so a warp stores whole rows.
- * COMBO_SPLIT0 / COMBO_SPLIT1: CS = COMBO_SPLIT0 * COMBO_SPLIT1 consecutive
- * invocations share one sample, splitting dims 0 and 1 of the combo walk;
- * the partial jets meet in the staging tile, summed before the program
- * runs. Both register-only tiers. */
+ * consecutive (row, group) pairs, so a warp stores whole rows. Register-only
+ * tiers. */
 layout(constant_id = 13) const int COALESCE_DUAL = 0;
-layout(constant_id = 14) const int COMBO_SPLIT0 = 1;
-layout(constant_id = 15) const int COMBO_SPLIT1 = 1;
 /* The input columns the program reads (prog_inputs fills P). */
 layout(constant_id = 281) const int PROG_NPRE = 0;
 const int PRE_N = PROG_NPRE > 0 ? PROG_NPRE : 1;
 
-const bool COAL_ST = COALESCE_DUAL + COMBO_SPLIT0 * COMBO_SPLIT1 > 1
-                  && MAX_SMEM_CH == 0;
+const bool COAL_ST = COALESCE_DUAL != 0 && MAX_SMEM_CH == 0;
 /* A staging row: every group's jet, then a flag (1 valid, 2 masked). */
 const int STAGE_FLAG = MAX_CACHED_CH * PROG_JET;
 const int STAGE_ROW  = STAGE_FLAG + 1;
-const int STAGE_SIZE = (COALESCE_DUAL + COMBO_SPLIT0 * COMBO_SPLIT1 > 1
-                        && MAX_SMEM_CH == 0)
-                     ? TILE_K * int(WG_SIZE) * STAGE_ROW : 1;
-const uint SPLIT_CS = uint(COMBO_SPLIT0 * COMBO_SPLIT1);
-const uint LANES_WG = WG_SIZE / uint(COMBO_SPLIT0 * COMBO_SPLIT1);
+const int STAGE_SIZE = COAL_ST ? TILE_K * int(WG_SIZE) * STAGE_ROW : 1;
 shared float stage[STAGE_SIZE];
 #define STAGE(K, C) stage[(uint(K) * WG_SIZE + gl_LocalInvocationID.x) * uint(STAGE_ROW) + uint(C)]
 
@@ -140,25 +130,23 @@ void gather_run(float E[PROG_JET], float P[PRE_N], float Kv[PROG_MAX_K], uint s,
  * faster in 1D (RTX 3090, 32 ch: 0.90x the former apply's accumulate against
  * 1.12x) and slower in 2D (the tile's growth cuts occupancy: 1.12x against
  * 0.91x); before the barrier, 1.17x and 1.00x. */
-const uint COOP_TOTAL = uint(TILE_K) * LANES_WG * uint(MAX_CACHED_CH);
+const uint COOP_TOTAL = uint(TILE_K) * WG_SIZE * uint(MAX_CACHED_CH);
 const uint COOP_PER   = (COOP_TOTAL + WG_SIZE - 1u) / WG_SIZE;
 const int  COOP_FIT   = 32 / PRE_N > 0 ? 32 / PRE_N : 1;
 const int  COOP_BATCH = int(COOP_PER) < COOP_FIT ? int(COOP_PER) : COOP_FIT;
 
-/* Entry e of the tile: its sample row, group and slot-0 tile row, and its
+/* Entry e of the tile: its sample row (the tile's row) and group, and its
  * flag (0 none, 1 valid, 2 masked). */
-float coop_entry(uint e, int ng, out uint row, out uint g, out uint r0) {
+float coop_entry(uint e, int ng, out uint row, out uint g) {
     row = e / uint(MAX_CACHED_CH);
     g = e - row * uint(MAX_CACHED_CH);
-    uint k = row / LANES_WG;
-    r0 = k * WG_SIZE + (row - k * LANES_WG) * SPLIT_CS;
     if (e >= COOP_TOTAL || int(g) >= ng) return 0.0;
-    return stage[r0 * uint(STAGE_ROW) + uint(STAGE_FLAG)];
+    return stage[row * uint(STAGE_ROW) + uint(STAGE_FLAG)];
 }
 
 /* The staged path (COAL_ST): every invocation has written its slots' jets
  * and flags to the tile; consecutive invocations take consecutive (row,
- * group) pairs, sum the row's COMBO_SPLIT partial jets and run the program,
+ * group) pairs and run the program,
  * a batch's input loads first (an output that is also an input: every row
  * is read before any of the batch is written). Workgroup-uniform control
  * flow (barriers). */
@@ -168,15 +156,15 @@ void gather_coop(uint chunk_base, int g_base, int ng, uint B, float Kv[PROG_MAX_
     for (uint b0 = 0u; b0 < COOP_PER; b0 += uint(COOP_BATCH)) {
         float Pb[COOP_BATCH][PRE_N];
         [[unroll]] for (int q = 0; q < COOP_BATCH; q++) {
-            uint row, g, r0;
-            float flag = coop_entry(tid + (b0 + uint(q)) * WG_SIZE, ng, row, g, r0);
+            uint row, g;
+            float flag = coop_entry(tid + (b0 + uint(q)) * WG_SIZE, ng, row, g);
             [[unroll]] for (int i = 0; i < PRE_N; i++) Pb[q][i] = 0.0;
             if (flag == 1.0 && b0 + uint(q) < COOP_PER)
                 gather_load(chunk_base + row, uint(g_base) + g, B, Pb[q]);
         }
         [[unroll]] for (int q = 0; q < COOP_BATCH; q++) {
-            uint row, g, r0;
-            float flag = coop_entry(tid + (b0 + uint(q)) * WG_SIZE, ng, row, g, r0);
+            uint row, g;
+            float flag = coop_entry(tid + (b0 + uint(q)) * WG_SIZE, ng, row, g);
             if (flag == 0.0 || b0 + uint(q) >= COOP_PER) continue;
             uint s = chunk_base + row;
             if (flag == 2.0) {
@@ -184,19 +172,15 @@ void gather_coop(uint chunk_base, int g_base, int ng, uint B, float Kv[PROG_MAX_
                 continue;
             }
             float E[PROG_JET];
-            [[unroll]] for (int j = 0; j < PROG_JET; j++) {
-                uint c = g * uint(PROG_JET) + uint(j);
-                float v = stage[r0 * uint(STAGE_ROW) + c];
-                for (uint sl = 1u; sl < SPLIT_CS; sl++) v += stage[(r0 + sl) * uint(STAGE_ROW) + c];
-                E[j] = v;
-            }
+            [[unroll]] for (int j = 0; j < PROG_JET; j++)
+                E[j] = stage[row * uint(STAGE_ROW) + g * uint(PROG_JET) + uint(j)];
             gather_run(E, Pb[q], Kv, s, uint(g_base) + g, B);
         }
     }
     barrier();
 }
 
-/* Sample slot k's sample: SPLIT_CS consecutive invocations share one. */
-#define SAMPLE_OF(k) (chunk_base + uint(k) * LANES_WG + tid / SPLIT_CS)
+/* Sample slot k's sample. */
+#define SAMPLE_OF(k) (chunk_base + uint(k) * WG_SIZE + tid)
 #define CHUNK_GROUPS MAX_CACHED_CH                 /* MAX_CACHED_CH counts groups */
 #include "walk_main.glsl"

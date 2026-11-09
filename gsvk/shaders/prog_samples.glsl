@@ -1,7 +1,7 @@
 /* Per-sample state for one grid-stride step of the programmable kernels,
  * with a tail factor per op. A textual fragment
  * each module includes at the top of its grid-stride loop body. From
- * `chunk_base`, `tid`, LANES_WG, SPLIT_CS and SAMPLE_OF(k) it declares
+ * `chunk_base`, `tid` and SAMPLE_OF(k) it declares
  * sn_k, valid, in_range, ix_int, ix_frac and crow (the coefficient row,
  * prog_row) for the NACT active dims, and w_tail (per op) / p_tail for the
  * order-1 dims after them. Every value is defined for every k, valid or

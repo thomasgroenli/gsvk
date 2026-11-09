@@ -151,16 +151,18 @@ samples each, the in-flight window is `L = G × chunk`.
 **The chunk queue.** A grid capped below the chunk count used to take
 chunks a grid apart (`w`, `w + G`, …). Workgroups drift, and the resident
 ones end up spread over the samples, so the window is not the `G × chunk`
-consecutive samples that `WS` measures. `QUEUE` (spec id 30) instead
-gives every workgroup each chunk, its first too, from an atomic counter, one
-per grid row. The chunks in flight are then always the latest taken: a
-contiguous window, whatever the grid, with the work shared out
-dynamically.
+consecutive samples that `WS` measures. The chunk queue instead gives every
+workgroup each chunk, its first too, from an atomic counter, one per grid
+row. The chunks in flight are then always the latest taken: a contiguous
+window, whatever the grid, with the work shared out dynamically. It was a
+spec constant (`QUEUE`, id 30) until 2026-11; it is now the only chunk loop
+(TUNING §9.10).
 - A static first chunk split the window once the grid outgrew residency:
   the 65535-workgroup natural grid ran 1.26× slower than 12 per SM with it.
-- The natural grid needs no queue: it runs one chunk per workgroup up to
-  the device's `maxComputeWorkGroupCount[0]` (TUNING §1.4). On short
-  dispatches the queue's atomic and two barriers per chunk cost 3–13%.
+- The natural grid runs one chunk per workgroup up to the device's
+  `maxComputeWorkGroupCount[0]` (TUNING §1.4). On short dispatches the
+  queue's atomic and two barriers per chunk cost 3–13% there (2026-10), and
+  within 5% on the 2026-10-21 sweeps' natural grids (1M samples).
 - Until 2026-10 the natural grid stopped at 65535 workgroups and strode
   past 6.3M samples, with the same drift. Dispatching the natural count
   instead (RTX 3090, against this rule with the 65535 grid): sorted 4-channel

@@ -2,7 +2,7 @@
  * includes twice, for the full chunks (CHUNK_TAIL 0: `ng` == MAX_CACHED_CH
  * groups, every bound a compile-time constant) and the tail chunk
  * (CHUNK_TAIL 1: `ng` groups, loops break there). From main(): chunk_base,
- * tid, st0, st1, the sample state (prog_samples.glsl), the dim-0
+ * tid, the sample state (prog_samples.glsl), the dim-0
  * cache, Kv, B, g_base and ng (walk_main.glsl). */
 {
     /* Each group's jet: the register tier's first MAX_REGISTER_CH groups,

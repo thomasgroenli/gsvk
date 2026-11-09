@@ -107,14 +107,17 @@ def _components(K, what: str) -> int:
     return int(K)
 
 
-def _fixed(K, ops, jet, n_g, n_k, nout0, nout1, tap_linear, npre) -> dict:
+def _fixed(K, ops, jet, n_g, n_k, nout0, nout1, tap_linear, npre, writes) -> dict:
     """The spec constants a program fixes, by field (gsvk/_abi.py
     PROG_PROGRAM_FIELDS); its module holds them as constants. The jet's
-    entries name their tpb by its place among the program's (``ops``)."""
+    entries name their tpb by its place among the program's (``ops``);
+    ``writes``: the components a scatter writes (the gather's module
+    ignores it)."""
     opmap = {j: i for i, j in enumerate(ops)}
     return dict(prog_k=K, prog_nops=len(ops), prog_jet=max(len(jet), 1), prog_ng=n_g,
                 prog_nk=n_k, prog_nout0=nout0, prog_nout1=nout1,
                 prog_tap_linear=int(tap_linear), prog_npre=npre,
+                prog_writes=sum(1 << c for c in writes),
                 **pack_jet([(opmap[j], c) for j, c in jet]))
 
 
@@ -214,7 +217,8 @@ class Gather:
         #: into P (gsvk/_spirv.py prog_inputs) before the walk where it can.
         self._pre = _spirv.input_slots(self._tape.instrs)
         self._fixed = _fixed(K, self._ops, self.jet, 1, len(self.names), self.widths[0],
-                             self.widths[1] if len(self.widths) > 1 else 0, False, len(self._pre))
+                             self.widths[1] if len(self.widths) > 1 else 0, False, len(self._pre),
+                             range(K))
         self._uid = next(_uids)
         self._slots = weakref.WeakKeyDictionary()   # ProgKernel -> its pipeline slot
 
@@ -352,8 +356,10 @@ class Scatter:
         # (tpb, component) are then the kernel's jet table.
         self._tap_linear = tap is None and len(self._ops) == 1
         self.jet = keys if self._tap_linear else []
+        #: The components the tap writes (its values that are not the literal 0).
+        self._writes = frozenset(c for _, c, _ in touts)
         self._fixed = _fixed(self.K, self._ops, self.jet, self._n_g, len(self.names), 1, 0,
-                             self._tap_linear, 0)
+                             self._tap_linear, 0, self._writes)
         self._uid = next(_uids)
         self._slots = weakref.WeakKeyDictionary()
 

@@ -251,12 +251,11 @@ class Randomized(unittest.TestCase):
                 gsvk.spread(tpb, self.dev.tensor(xs), P, self.dev.tensor(ds), accumulate=False)
                 gx, gy = last_prep(self.dev).groups
                 self.assertLessEqual(gx * gy, max(sms, gy))
-                self.assertEqual(last_variant(self.dev)['queue'], 1)
                 self.assertLess(rel_err(P.numpy(), want_sorted if srt else want), TOL)
 
     def test_queue(self):
-        """The chunk queue in both directions: grids capped below the chunks
-        (GSVK_RESIDENCY over a stand-in SM count) take every chunk
+        """The chunk queue in both directions with grids capped below the
+        chunks (GSVK_RESIDENCY over a stand-in SM count): every chunk taken
         from it, one counter per grid row; exact with channel chunks over y
         and NaN rows."""
         for extents, order, nch in (([40], 4, 4), ([9, 7], 3, 40), ([6, 5, 4], 4, 5)):
@@ -274,30 +273,8 @@ class Randomized(unittest.TestCase):
                     else:
                         gsvk.evaluate(tpb, X, self.dev.tensor(primal), out)
                         want = overwritten(want, dual, x)
-                    self.assertEqual(last_variant(self.dev)['queue'], 1)
+                    self.assertLessEqual(last_prep(self.dev).groups[0], sms)   # capped
                     self.assertLess(rel_err(out.numpy(), want), TOL)
-
-    def test_combo_split(self):
-        """Forward with CS = 1..16 invocations per sample (dims 0 and 1 split):
-        partial sums meet in the staging tile. Mixed orders, a channel tail,
-        NaN rows, accumulate and overwrite."""
-        for extents, orders, n_channels in (([9, 7], (4, 4), 5), ([6, 5, 4], (4, 2, 4), 16)):
-            coefs, strides, tables, x, primal, dual = random_problem(
-                self.rng, extents, 4, 777, n_channels)
-            coefs = [c[:, :o] for c, o in zip(coefs, orders)]
-            tables = [np.arange(o, dtype=np.int32)[None] for o in orders]
-            x['frac'][::23, 0] = np.nan
-            tpb = upload_tpb(self.dev, coefs, strides, tables)
-            X, P = self.dev.tensor(x), self.dev.tensor(primal)
-            want = expected(coefs, strides, tables, x, primal, dual, False)
-            for split in ('1', '2', '4', '8', '16'):
-                with self.subTest(ndim=len(extents), split=split), \
-                        knob_env(self.dev, {'GSVK_COMBO_SPLIT': split}):
-                    for accumulate in (True, False):
-                        D = self.dev.tensor(dual)
-                        gsvk.evaluate(tpb, X, P, D, accumulate=accumulate)
-                        self.assertLess(rel_err(D.numpy(), want + dual if accumulate
-                                                else overwritten(want, dual, x)), TOL)
 
     def test_dim0_cache(self):
         """The dim-0 factor cache (spec constant 17) forced off and on, both

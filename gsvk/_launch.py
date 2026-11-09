@@ -372,7 +372,7 @@ class _Prep:
     concat's sources as (tpb, dim, 'pieces' | 'table', byte offset), taken
     from the call's tpbs when it runs."""
     __slots__ = ('uid', 'pipe', 'meta', 'parts', 'concat_key', 'concat_bytes',
-                 'coefs_bytes', 'table_base', 'table_bytes', 'groups', 'queue', 'variant',
+                 'coefs_bytes', 'table_base', 'table_bytes', 'groups', 'variant',
                  'direct')
 
 
@@ -411,9 +411,8 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
             mask_zero) -> _Prep:
     """Everything a call derives from its validated inputs: shader dims
     (descending order, order-1 dims last and folded), variants, the
-    coefficient and table concat, the metas, the channel tiers, combo split,
-    dim-0 cache, staged store, grid, chunk queue and residency, and the
-    specialisation."""
+    coefficient and table concat, the metas, the channel tiers, the dim-0
+    cache, staged store, grid and residency, and the specialisation."""
     dev = k.dev
     ndim, C = field.ndim - 1, field.shape[-1]
     K = prog.K
@@ -530,18 +529,17 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     strides = {b.stride for b in b0}
     out_cols = B * prog.widths[0] if kind == 'gather' else C
     coalesce = knobs.coalesce_dual(out_cols, ndim, adjoint, mcc, reg, cpu)
-    cs0, cs1 = knobs.combo_split(ndim, adjoint, n, orders, tk, wg, mcc, reg, cpu)
-    if kind == 'gather' and (coalesce or cs0 * cs1 > 1):
+    if kind == 'gather' and coalesce:
         # The staging tile holds a row of every group's jet a lane; acc_smem's
         # one float and s_queue_next besides (_check_resources).
         stage = tk * wg * (mcc * J + 1)
         if 4 * (smem_floats + stage + 2) > pk.max_smem_bytes:
-            coalesce, cs0, cs1 = 0, 1, 1
+            coalesce = 0
     nvar0 = len(vdeg[0])
-    dim0 = knobs.dim0_cache(ndim, orders[0], cs0, tk, adjoint, mcc * unit)
+    dim0 = knobs.dim0_cache(ndim, orders[0], tk, adjoint, mcc * unit)
     if dim0 and nvar0 * dim0 * tk > knobs.DIM0_CACHE_MAX:
         dim0 = 0
-    chunk = wg // (cs0 * cs1) * tk
+    chunk = wg * tk
     n_chunks = -(-n // chunk)
     group_x = min(n_chunks, knobs.max_workgroups(k.max_group_x))
     if adjoint:
@@ -554,16 +552,15 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     group_y = min(knobs.chunk_split(units, mcc, group_x, cpu), pk.max_group_y, QUEUE_ROWS)
     if cap:
         group_x = max(1, min(group_x, cap // group_y))
-    queue = int(bool(cap) and group_x < n_chunks)
 
     v = dict(ndim=ndim, max_cached_ch=mcc, max_register_ch=reg, tile_k=tk, wg_size=wg,
              smem_floats=smem_floats,
              table_period=periods.pop() if len(periods) == 1 else 0,
              stride=strides.pop() if len(strides) == 1 else INT32_MAX,
              identity_mask=pack_identity_mask(b0[d].table is None for d in perm),
-             dim0_cache=dim0, nact=nact, queue=queue,
+             dim0_cache=dim0, nact=nact,
              **pack_x_col(perm),
-             coalesce_dual=coalesce, combo_split0=cs0, combo_split1=cs1,
+             coalesce_dual=coalesce,
              cluster_add=cluster_add, runs=0, sg_full=0,
              prog_nin0=(widths + [1, 1, 1])[0], prog_nin1=(widths + [1, 1, 1])[1],
              prog_nin2=(widths + [1, 1, 1])[2], prog_grouped=grouped,
@@ -576,7 +573,6 @@ def prepare(prog, kind, k, pk, tpbs, x, field, widths, grouped, kmap, merge,
     p.variant = v
     p.pipe = prog._slot(pk).get(tuple(v[f] for f in PROG_CALL_SPEC_FIELDS))
     p.groups = (group_x, group_y)
-    p.queue = bool(queue)
     return p
 
 
@@ -592,8 +588,7 @@ def check_resources(pk, v: dict, unit: int, kind: str) -> None:
     smem_slots = v['max_cached_ch'] - v['max_register_ch']
     acc = v['tile_k'] * smem_slots * unit * wg if smem_slots > 0 else 1
     if kind == 'gather':
-        staged = (v['coalesce_dual'] or v['combo_split0'] * v['combo_split1'] > 1) \
-            and smem_slots <= 0
+        staged = v['coalesce_dual'] and smem_slots <= 0
         stage = v['tile_k'] * wg * (v['max_cached_ch'] * unit + 1) if staged else 1
     else:
         stage = 0
@@ -655,13 +650,13 @@ def run(p: _Prep, kind, k, pk, tpbs, x, field, ins, outs, kt, accumulate) -> Non
         if do_ts:
             _vkCmdResetQueryPool(cmd, pk.query_pool, ts_lo, 2)
             _vkCmdWriteTimestamp(cmd, _ST_TOP, pk.query_pool, ts_lo)
-        if p.queue:
-            _barrier(cmd, _ST_COMPUTE, _ST_TRANSFER, _MB_C2TC)
-            _vkCmdFillBuffer(cmd, pk.chunk_queue.buf, 0, 4 * p.groups[1], 0)
+        # The chunk queue's counters, one a grid row, zeroed once the last
+        # call to use them is done.
+        _barrier(cmd, _ST_COMPUTE, _ST_TRANSFER, _MB_C2TC)
+        _vkCmdFillBuffer(cmd, pk.chunk_queue.buf, 0, 4 * p.groups[1], 0)
         if fill:
             _vkCmdFillBuffer(cmd, field.buffer, 0, field.nbytes, 0)
-        if fill or p.queue:
-            _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
+        _barrier(cmd, _ST_TRANSFER, _ST_COMPUTE, _MB_T2C_RW)
         _vkCmdBindPipeline(cmd, _COMPUTE, p.pipe)
         k.push_descriptor(cmd, _COMPUTE, pk.layout.pll, 0, len(_PROG_BINDINGS), slot.writes)
         _vkCmdDispatch(cmd, p.groups[0], p.groups[1], 1)

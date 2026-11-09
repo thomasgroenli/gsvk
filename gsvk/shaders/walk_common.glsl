@@ -11,16 +11,16 @@
  *      demand, the gather declares no subgroup or atomic capability (so
  *      one build serves every device), and editing one direction leaves
  *      the other's SPIR-V unchanged. Spec constant ids are shared: 0-5,
- *      7, 8, 10, 17-20, 24-27 and 30 below; 13-15 in the gather, 6, 21 and
- *      28 in the scatter. 9, 11, 12, 16, 22 and 23 are retired.
+ *      7, 8, 10, 17-20 and 24-27 below; 13 in the gather, 6, 21 and
+ *      28 in the scatter. 9, 11, 12, 14-16, 22, 23 and 30 are retired.
  *   4. NDIM, MAX_CACHED_CH, TILE_K, WG_SIZE, SMEM_FLOATS,
  *      MAX_REGISTER_CH and the rest are specialization constants. The
  *      host caches a VkPipeline per distinct tuple; spec-const folding
  *      fully unrolls the per-dim and per-channel loops and sizes
  *      per-thread register arrays exactly.
- *   5. TILE_K samples per thread inside a grid-stride outer loop (or the
- *      chunk queue, QUEUE). Each WG processes `chunk_size = WG_SIZE *
- *      TILE_K` samples per outer iteration.
+ *   5. TILE_K samples per thread, a chunk of `chunk_size = WG_SIZE *
+ *      TILE_K` samples per outer iteration, each chunk taken from the
+ *      chunk queue.
  *
  * Tuning rationale (defaults, env-var overrides, driver quirks) lives in
  * docs/TUNING.md; the § references below point there. */
@@ -106,9 +106,8 @@ layout(constant_id = 20) const int SPEC_NACT = 0;
 const int NACT = (SPEC_NACT >= 1 && SPEC_NACT <= NDIM) ? SPEC_NACT : NDIM;
 /* DIM0_CACHE (NDIM >= 2): dim 0's factors depend only on the sample and
  * i0, not on the outer combo, so each lane evaluates its DIM0_CACHE =
- * order[0] / COMBO_SPLIT0 of them (weight and primal offset; the combo
- * split is forward-only, so the adjoint caches all order[0]) once per
- * sample into registers, and the inner combo loop, unrolled, reads them
+ * order[0] of them (weight and primal offset) once per sample into
+ * registers, and the inner combo loop, unrolled, reads them
  * instead of re-evaluating dim 0 on every outer iteration (4D, order 4,
  * with the stacked outer dims: 88 factor evaluations per sample instead of
  * 340). 0 = evaluate dim 0 in the loop. At most DIM0_CACHE_MAX. */
@@ -161,15 +160,13 @@ const int ACC_SMEM_SIZE = (MAX_SMEM_CH > 0)
 shared float acc_smem[ACC_SMEM_SIZE];
 #define ACC_SM(K, SI) acc_smem[(K) * MAX_SMEM_CH * int(WG_SIZE) + (SI) * int(WG_SIZE) + int(tid)]
 
-/* QUEUE (both modules): a workgroup takes every chunk, its first too, from a
- * counter instead of a grid-stride step. The chunks in flight are then always
- * the latest taken: a contiguous window of about as many chunks as there are
- * resident workgroups, whatever the grid, and the workgroups share the work
- * out among themselves (docs/ORDER.md §4.2). A static first chunk would split
- * the window once the grid outgrows residency: workgroups launched late would
- * start on chunks far behind the queue. One counter per grid row y, zeroed
- * before each dispatch. 0: the grid-stride loop. */
-layout(constant_id = 30) const int QUEUE = 0;
+/* The chunk queue (both modules): a workgroup takes every chunk, its first
+ * too, from a counter. The chunks in flight are then always the latest
+ * taken: a contiguous window of about as many chunks as there are resident
+ * workgroups, whatever the grid, and the workgroups share the work out among
+ * themselves (docs/ORDER.md §4.2). A grid-stride loop let the workgroups
+ * drift apart and its window spread past L2 (docs/LAUNCH.md L14). One counter
+ * per grid row y, zeroed before each dispatch. */
 layout(set = 0, binding = 11, std430) buffer QueueBuffer { uint queue[]; };
 shared uint s_queue_next;
 
@@ -234,7 +231,7 @@ layout(set = 0, binding = 10, std430) uniform Meta {
  *              and variants; the meta's offsets pick each piece)
  *   9: table  — concatenated int32 per-dim tables (one buffer for all
  *              dims; meta.dim[d].table_offset picks per-dim slice)
- *   10: meta, 11: the chunk queue's counters (QUEUE). */
+ *   10: meta, 11: the chunk queue's counters. */
 layout(set = 0, binding = 0, std430) readonly buffer XBuffer { uvec2 x[]; };
 layout(set = 0, binding = 8, std430) readonly buffer CoefsBuffer  { float coefs[];      };
 layout(set = 0, binding = 9, std430) readonly buffer TableBuffer  { int   table_data[]; };

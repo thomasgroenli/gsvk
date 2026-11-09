@@ -121,6 +121,7 @@
 #if CHUNK_TAIL
                         if (ci >= nch) break;
 #endif
+                        if (!prog_writes(ci)) continue;
                         float v = (PROG_TAP_LINEAR != 0) ? dv[k][ci] * weight[k] : dvw[k][ci];
                         lane_add(primal_base + uint(ci), v, active_k);
                     }
@@ -130,6 +131,7 @@
 #if CHUNK_TAIL
                         if (MAX_REGISTER_CH + si >= nch) break;
 #endif
+                        if (!prog_writes(MAX_REGISTER_CH + si)) continue;
                         lane_add(primal_base + uint(MAX_REGISTER_CH + si),
                                  ACC_SM(k, si) * weight[k], active_k);
                     }

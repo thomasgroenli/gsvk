@@ -78,23 +78,22 @@ class Knobs(unittest.TestCase):
                 self.probe()
 
     def test_dim0_cache_policy(self):
-        f = knobs.dim0_cache       # (ndim, order0, combo_split0, tile_k, adjoint, max_cached_ch)
+        f = knobs.dim0_cache       # (ndim, order0, tile_k, adjoint, max_cached_ch)
         with mock.patch.dict(os.environ):
             os.environ.pop('GSVK_DIM0_CACHE', None)      # defaults, whatever the caller set
             reset_knobs()
             try:
-                self.assertEqual(f(1, 4, 1, 2, False, 4), 0)   # 1D: each factor is evaluated once
-                self.assertEqual(f(3, 4, 1, 1, False, 16), 4)
-                self.assertEqual(f(3, 4, 2, 1, False, 16), 2)  # combo split: this lane's share
-                self.assertEqual(f(3, 4, 1, 1, True, 8), 4)
-                self.assertEqual(f(3, 4, 1, 1, True, 16), 0)   # adjoint, 16-channel chunks
-                self.assertEqual(f(2, 12, 1, 2, False, 4), 0)  # more than DIM0_CACHE_MAX
+                self.assertEqual(f(1, 4, 2, False, 4), 0)   # 1D: each factor is evaluated once
+                self.assertEqual(f(3, 4, 1, False, 16), 4)
+                self.assertEqual(f(3, 4, 1, True, 8), 4)
+                self.assertEqual(f(3, 4, 1, True, 16), 0)   # adjoint, 16-channel chunks
+                self.assertEqual(f(2, 12, 2, False, 4), 0)  # more than DIM0_CACHE_MAX
             finally:
                 reset_knobs()
         with self.knob_env({'GSVK_DIM0_CACHE': '1'}):
-            self.assertEqual(f(3, 4, 1, 1, True, 16), 4)
+            self.assertEqual(f(3, 4, 1, True, 16), 4)
         with self.knob_env({'GSVK_DIM0_CACHE': '0'}):
-            self.assertEqual(f(3, 4, 1, 1, False, 4), 0)
+            self.assertEqual(f(3, 4, 1, False, 4), 0)
 
     def test_tile_k_policy(self):
         f = knobs.tile_k_value     # (ndim, grouped_scatter, n_channels, samples_per_cell, span)
@@ -223,8 +222,7 @@ class Knobs(unittest.TestCase):
         with self.assertRaises(gsvk.InvalidError):
             gsvk._launch.check_resources(pk, dict(max_cached_ch=64, tile_k=2, wg_size=256,
                                                  smem_floats=1, max_register_ch=4,
-                                                 coalesce_dual=0, combo_split0=1,
-                                                 combo_split1=1), 1, 'gather')
+                                                 coalesce_dual=0), 1, 'gather')
         with self.knob_env({'GSVK_MAX_CACHED_CH': '64', 'GSVK_MAX_REGISTER_CH': '4',
                             'GSVK_WG_SIZE': '256'}):
             with self.assertRaises(gsvk.InvalidError):

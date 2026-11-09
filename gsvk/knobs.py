@@ -305,50 +305,6 @@ def chunk_split(n_channels: int, max_cached_ch: int, group_x: int, cpu: bool = F
 
 
 @cache
-def _combo_split_env() -> int | None:
-    v = _int_env('GSVK_COMBO_SPLIT')
-    return None if v is None else _clamp(v, 1, 64)
-
-
-COMBO_SPLIT_TARGET_THREADS = 32768
-COMBO_SPLIT_MAX = 16
-
-
-def combo_split(ndim: int, adjoint: bool, n_samples: int, orders, tile_k: int, wg_size: int,
-                max_cached_ch: int, max_register_ch: int, cpu: bool = False) -> tuple[int, int]:
-    """(COMBO_SPLIT0, COMBO_SPLIT1) spec consts (14, 15): invocations per
-    sample along dims 0 and 1 of the forward combo loop, so calls with too
-    few samples to fill the GPU still launch about COMBO_SPLIT_TARGET_THREADS
-    threads. The total is the power of two nearest below target / ceil(n /
-    TILE_K), at most 16, stepped down until it divides the orders and the
-    workgroup. RTX 3090, 4 ch, vs no split: 1k-4k samples 2D -48..-57%,
-    3D -50..-65%, 4D -61..-78%; 16k -18..-31%; 1D (dim 0 only) -13..-23%;
-    it turns off by 32k-64k threads, where splitting is up to 4x slower.
-    Forward, register-only tiers, GPUs. GSVK_COMBO_SPLIT sets the
-    total (1 disables). §1.9."""
-    if adjoint or max_register_ch < max_cached_ch:
-        return 1, 1
-    want = _combo_split_env()
-    if want is None:
-        if cpu:
-            return 1, 1
-        threads = -(-n_samples // tile_k)
-        want = 1
-        while want < COMBO_SPLIT_MAX and threads * want * 2 <= COMBO_SPLIT_TARGET_THREADS:
-            want *= 2
-    cs = 1 << (max(want, 1).bit_length() - 1)   # power of two <= want
-    while cs > 1:
-        cs0 = 1
-        while cs0 < cs and orders[0] % (2 * cs0) == 0:
-            cs0 *= 2
-        cs1 = cs // cs0
-        if wg_size % cs == 0 and (cs1 == 1 or (ndim >= 2 and orders[1] % cs1 == 0)):
-            return cs0, cs1
-        cs //= 2
-    return 1, 1
-
-
-@cache
 def _coalesce_env() -> int | None:
     v = _int_env('GSVK_COALESCE_DUAL')
     return None if v is None else int(v != 0)
@@ -383,10 +339,10 @@ DIM0_CACHE_MAX = 16     # MUST equal DIM0_CACHE_MAX in walk_common.glsl
 DIM0_CACHE_ADJ_MAX_CH = 8
 
 
-def dim0_cache(ndim: int, order0: int, combo_split0: int, tile_k: int, adjoint: bool,
+def dim0_cache(ndim: int, order0: int, tile_k: int, adjoint: bool,
                max_cached_ch: int) -> int:
     """DIM0_CACHE spec const (17): dim-0 factors each lane evaluates once
-    per sample and keeps in registers (order[0] / COMBO_SPLIT0), or 0 to
+    per sample and keeps in registers (order[0] of them), or 0 to
     evaluate dim 0 in the combo loop. NDIM >= 2 only (1D evaluates each
     once anyway), and at most DIM0_CACHE_MAX entries across the TILE_K
     samples. RTX 3090, 1e6 sorted samples, order 4: forward -16..-37% at
@@ -399,8 +355,7 @@ def dim0_cache(ndim: int, order0: int, combo_split0: int, tile_k: int, adjoint: 
         return 0
     if env is None and adjoint and max_cached_ch > DIM0_CACHE_ADJ_MAX_CH:
         return 0
-    n = order0 // combo_split0
-    return n if n * tile_k <= DIM0_CACHE_MAX else 0
+    return order0 if order0 * tile_k <= DIM0_CACHE_MAX else 0
 
 
 @cache

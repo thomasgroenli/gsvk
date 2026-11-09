@@ -582,8 +582,9 @@ class Knobs(unittest.TestCase):
                 feats.update(f for f, on in (
                     ('smem', v['max_register_ch'] < v['max_cached_ch']),
                     ('coalesce', v['coalesce_dual']),
-                    ('split', v['combo_split0'] * v['combo_split1'] > 1),
-                    ('dim0', v['dim0_cache']), ('queue', p.queue), ('grid_y', p.groups[1] > 1),
+                    ('dim0', v['dim0_cache']),
+                    ('capped', p.groups[0] * v['wg_size'] * v['tile_k'] < p.meta[0]),
+                    ('grid_y', p.groups[1] > 1),
                     ('fold', v['nact'] < v['ndim'])) if on)
         for name, B in (('2d_nonlinear', 1), ('3d_ns', 1), ('2d_tables_nan', 1),
                         ('2d_16ch_jet64', 1), ('2d_dup_table', 1), ('2d_nonlinear', 5),
@@ -663,12 +664,10 @@ class Knobs(unittest.TestCase):
             ({T + 'MAX_CACHED_CH': '3'}, ()),
             ({T + 'CHUNK_SPLIT': '3', T + 'MAX_CACHED_CH': '2'}, ('grid_y',)),
             ({T + 'COALESCE_DUAL': '1'}, ('coalesce',)),
-            ({T + 'COALESCE_DUAL': '0', T + 'COMBO_SPLIT': '1'}, ()),
-            ({T + 'COMBO_SPLIT': '4'}, ('split',)),
-            ({T + 'COMBO_SPLIT': '16', T + 'COALESCE_DUAL': '1'}, ('split', 'coalesce')),
+            ({T + 'COALESCE_DUAL': '0'}, ()),
             ({T + 'DIM0_CACHE': '1'}, ('dim0',)),
             ({T + 'DIM0_CACHE': '0'}, ()),
-            ({T + 'RESIDENCY': '1', T + 'WG_SIZE': '32', T + 'TILE_K': '1'}, ('queue',)),
+            ({T + 'RESIDENCY': '1', T + 'WG_SIZE': '32', T + 'TILE_K': '1'}, ('capped',)),
         ]
         for env, paths in grid:
             with self.subTest(**env):
@@ -679,7 +678,7 @@ class Knobs(unittest.TestCase):
                     self.assertLess(float(line.split()[1]), tol, line)
                 feats = [ln for ln in r.stdout.splitlines() if ln.startswith('FEATURES')][-1]
                 sm, got = int(feats.split()[1]), set(feats.split()[2:])
-                want = {'fold', *paths} - ({'queue'} if sm == 0 else set())
+                want = {'fold', *paths} - ({'capped'} if sm == 0 else set())
                 self.assertEqual(want - got, set(), feats)
 
 

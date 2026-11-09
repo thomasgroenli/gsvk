@@ -40,6 +40,16 @@ layout(constant_id = 202) const int PROG_JET = 1;   /* with PROG_TAP_LINEAR: G's
 layout(set = 0, binding = 4, std430) readonly buffer In2Buffer { float in2[]; };
 
 layout(constant_id = 212) const int PROG_TAP_LINEAR = 0;
+/* PROG_WRITES: bit c is set where the program writes component c (its tap
+ * values that are not the literal 0). A component it never writes takes no
+ * atomics, rather than atomics of zeros. A chunk starts at a group, so its
+ * channel ch is component ch % PROG_K. */
+layout(constant_id = 282) const int PROG_WRITES = -1;
+bool prog_writes(int ch) { return ((PROG_WRITES >> (ch % PROG_K)) & 1) != 0; }
+bool prog_writes_quad(int q) {
+    return prog_writes(4 * q) || prog_writes(4 * q + 1) || prog_writes(4 * q + 2)
+        || prog_writes(4 * q + 3);
+}
 /* Register-tier groups, and groups before the shared-memory tier. */
 const int RGG_TIER = MAX_REGISTER_CH / PROG_K;
 const int RGG = RGG_TIER > 0 ? RGG_TIER : 1;

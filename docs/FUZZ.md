@@ -118,7 +118,6 @@ build. Values within each knob's validity:
 | `GSVK_WG_SIZE` | 32, 48, 64, 96, 128, 160, 256, 512 |
 | `GSVK_MAX_CACHED_CH` / `GSVK_MAX_REGISTER_CH` | (1, 1), (4, 4), (5, 2), (8, 0), (8, 8), (16, 4), (16, 12), (32, 16) |
 | `GSVK_DIM0_CACHE` | 0, 1 |
-| `GSVK_COMBO_SPLIT` | 1, 2, 4, 8 |
 | `GSVK_COALESCE_DUAL` | 0, 1 |
 | `GSVK_CA_MAX_CHANGE` | 0, 1 (CLUSTER_ADD off, on) |
 | `GSVK_GROUP_REDUCE`, `GSVK_FORCE_CAS`, `GSVK_FORCE_NO_SUBGROUP` | the four scatter builds |
