@@ -140,8 +140,8 @@ class Prolongation(unittest.TestCase):
             self.reproduces(c, f, gsvk.prolongation(c, f), f'{name} refine(2)')
 
     def test_subdivision_mask(self):
-        """Uniform periodic cubics: each column is 1/8 [1 4 6 4 1] (vkjet's
-        Oslo transfer)."""
+        """Uniform periodic cubics: each column is 1/8 [1 4 6 4 1] (the
+        Oslo-algorithm transfer)."""
         c = gsvk.bspline(KV(np.arange(9.0)), 4)
         f = gsvk.bspline(KV(np.arange(17.0) / 2), 4)
         P = gsvk.prolongation(c, f).dense()

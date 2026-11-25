@@ -87,8 +87,8 @@ serves every value and every slot assignment.
 - **Over no elements** a sum is 0, a max −inf and a min +inf. A call with
   no elements and no reduction does nothing.
 - **Versions.** Outputs' versions are bumped, and `k`'s with a reduction.
-  A client tracking versions (rowsolve's Fit, say) sees a Map's write, as
-  any gsvk write.
+  A client tracking versions (a least-squares Fit, say) sees a Map's
+  write, as any gsvk write.
 
 ## 3. How a call runs
 
@@ -153,9 +153,8 @@ each tensor read or written once.
 - **Scalars as named slots of one tensor, chosen per call (`at=`)**, not a
   tensor per scalar and not values compiled in. The solver keeps all its
   scalars in one small tensor and rotates slots between iterations (rz and
-  rz_new swap names, not data). That makes vkjet's one-thread scalar
-  kernels unnecessary: a step length is a ratio of slots computed per
-  element.
+  rz_new swap names, not data). That makes one-thread scalar kernels
+  unnecessary: a step length is a ratio of slots computed per element.
 - **Reductions fused into the map's pass and written to a slot.** CG on
   large vectors is memory-bound. With the update, the preconditioner and
   the dot product in one pass, three passes over r become one.

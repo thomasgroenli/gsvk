@@ -222,8 +222,8 @@ v = r.view((n, n_ch))                        # one allocation, another shape
 - **`Kron`** runs one gather per axis, from axis 0 up; `K.tune(src)` times
   the other order too and keeps the faster (it pays on some restrictions).
   The first apply uploads, so it must come before any capture. At 48³×80
-  with 3 channels a level transfers in 0.5–0.8 ms, about vkjet's
-  `axis_csr`.
+  with 3 channels a level transfers in 0.5–0.8 ms, about the time of a
+  CSR axis-matrix implementation.
 
 ### Programmable gather and scatter
 
@@ -256,7 +256,8 @@ want = gsvk.reference.evaluate(tpb, x_enc, primal, dual)
 program, and `gsvk.Derivatives(fn)` for a gather program's derivatives in a
 later scatter that sees only what the gather stored (`D.saved`, the minimal
 state). Least squares with per-residual losses, Gauss–Newton and BPX are
-built on these in rowsolve (`rowsolve.Fit`; its docs/FIT.md and LOSS.md).
+built on these by clients (docs/GATHER.md §3 lists a least-squares client's
+calls).
 
 ### Vector programs
 

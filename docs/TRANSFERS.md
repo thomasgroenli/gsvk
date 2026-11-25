@@ -5,9 +5,10 @@
 `projection`, `Kron`), `KnotVector.refine`, and the README's "Transfers"
 section.
 
-gsvk provides primitives. Multilevel solvers (vkjet's BPX-preconditioned
-Gauss–Newton CG) are clients in their own package (the architecture split of
-2026-10-06). This document defines the primitives such a client needs:
+gsvk provides primitives. Multilevel solvers (BPX-preconditioned
+Gauss–Newton CG, say) are clients in their own package (the architecture
+split of 2026-10-06). This document defines the primitives such a client
+needs:
 - **1D operators along one axis** of a coefficient tensor: `AxisMatrix`.
 - **Transfers** between two spaces: exact prolongation where the coarse space
   lies in the fine one, and L2 projection for any pair.
@@ -17,14 +18,13 @@ Gauss–Newton CG) are clients in their own package (the architecture split of
   `Tensor.view`.
 
 What a client also needs is already a gsvk primitive: a `Scatter` with a
-squaring tap for level diagonals (rowsolve's `Fit.diagonal` is one), `Map`
-for divisions, sums and max reductions, and `dev.capture()` to record a
-whole preconditioner apply.
+squaring tap for level diagonals (a least-squares client's diagonal is
+one), `Map` for divisions, sums and max reductions, and `dev.capture()` to
+record a whole preconditioner apply.
 
 ## 1. What a client builds
 
-A BPX preconditioner, as vkjet applies it every CG iteration
-(`vkjet/bpx.py`):
+A BPX preconditioner, as a client applies it every CG iteration:
 
     z = r / (d_L + f_L) + Σ_{l<L} P_l [ (P_lᵀ r) / (d_l + f_l) ],   f_l = 0.01 max d_l
 
@@ -36,7 +36,7 @@ diagonal of the same rows rebuilt on level `l`'s space, at coefficients 0.
 | Level spaces | the builders on `kv.refine()` chains (§5) |
 | `P_l`, exact or approximate | `gsvk.prolongation`, `gsvk.projection`, `@`, `prune` (§3) |
 | `P_lᵀ r`, `P_l y` on `(*shape, n_ch)` tensors | `Kron.T.apply`, `Kron.apply` (§4) |
-| `d_l` | a squaring-tap `Scatter` (rowsolve's `Fit.diagonal`) on terms built on level `l`'s space |
+| `d_l` | a squaring-tap `Scatter` (a least-squares client's diagonal) on terms built on level `l`'s space |
 | `max d_l`, the division, the sum | `gsvk.Map` (max reduction, elementwise) |
 | One apply per CG iteration | `dev.capture()` |
 
@@ -108,10 +108,10 @@ Measured 2026-10-08, dyadic refinement:
 | Random pieces | 8e-14 | 97 | 98 (raises) |
 | I-spline order 4 | 1.6 | 7.6 | 8.7 (raises) |
 
-On vkjet's uniform periodic cubics it equals vkjet's Oslo matrices to
+On uniform periodic cubics it equals the Oslo-algorithm matrices to
 2.2e-16, and the uniform cubic column is the subdivision mask
-`[1 4 6 4 1]/8`. Unlike vkjet's construction, it covers clamped, ghost and
-non-uniform knots.
+`[1 4 6 4 1]/8`. Unlike a construction for uniform periodic knots, it
+covers clamped, ghost and non-uniform knots.
 
 ### 3.2 `gsvk.projection(src, dst)`: L2
 
@@ -141,9 +141,9 @@ composes one projection into the fine space at the top:
 P_l = gsvk.projection(B_fine, I_fine).prune(0.02) @ gsvk.prolongation(B_l, B_fine)
 ```
 
-Measured 2026-10-08/09: a 2D periodic least-squares fit modelled on vkjet's
-(data rows plus `λ ∫ (f_xx² + f_yy²)`), 64² fine coefficients, levels 32², 16²
-and 8², vkjet's BPX formula and floor, PCG iterations to 1e-8:
+Measured 2026-10-08/09: a 2D periodic least-squares fit (data rows plus
+`λ ∫ (f_xx² + f_yy²)`), 64² fine coefficients, levels 32², 16² and 8², the
+BPX formula and floor of §1, PCG iterations to 1e-8:
 
 | Fine I-spline space | λ 1e-2, 2500 pts | λ 1, 2500 | λ 1e-2, 300 | λ 1, 300 |
 |---|---|---|---|---|
@@ -164,8 +164,8 @@ and 8², vkjet's BPX formula and floor, PCG iterations to 1e-8:
   transfers (230 against 130 iterations): it pays where a stiff operator
   leaves smooth modes that data barely constrain.
 - **Caveat:** a 2D model problem on uniform periodic knots with one I-spline
-  variant (order 4, centered), not vkjet's rows. It says which constructions
-  work, not the iteration counts in production.
+  variant (order 4, centered), not a production row system. It says which
+  constructions work, not the iteration counts in production.
 
 ## 4. `gsvk.Kron`: separable application
 
@@ -206,29 +206,32 @@ numbers of the table below.
 **Pass order matters** (§4.1): prolongation runs fastest from axis 0 up;
 for restriction the better order depends on the shapes (**Open**).
 
-Measured 2026-10-09 on an RTX 3090 at vkjet's production shape: finest
-`(48, 48, 48, 80)`, 3 channels, each coarse level straight to the finest.
-Every result matches a host tensordot to about 1e-7. Clocks are warmed (0.3
-s of calls first, then the median of 5 batches of at least 50 ms); the
-first, cold-clock measurements of 2026-10-08 overstated the gap to vkjet.
+Measured 2026-10-09 on an RTX 3090 at a production shape: finest
+`(48, 48, 48, 80)`, 3 channels, each coarse level straight to the finest,
+against a CSR axis-matrix kernel that computes each output point's position
+from its index. Every result matches a host tensordot to about 1e-7. Clocks
+are warmed (0.3 s of calls first, then the median of 5 batches of at least
+50 ms); the first, cold-clock measurements of 2026-10-08 overstated the gap
+to the CSR kernel.
 
 | ms per coarse level | ratio 2 | ratio 4 | ratio 8 |
 |---|---|---|---|
 | **Prolong**, one apply per axis, from axis 0 up | 0.82 | 0.59 | 0.48 |
-| vkjet `axis_csr`, captured / one dispatch at a time | 0.66 / 1.19 | 0.44 / 1.14 | 0.37 / 0.75 |
+| CSR axis kernel, captured / one dispatch at a time | 0.66 / 1.19 | 0.44 / 1.14 | 0.37 / 0.75 |
 | One tensor-product apply | 3.70 | 8.37 | 8.08 |
 | **Restrict**, one apply per axis, gathering, the better order | 0.60 | 0.46 | 0.62 |
-| vkjet `axis_csr`, captured / one dispatch at a time | 0.59 / 1.32 | 0.51 / 1.26 | 0.53 / 1.33 |
+| CSR axis kernel, captured / one dispatch at a time | 0.59 / 1.32 | 0.51 / 1.26 | 0.53 / 1.33 |
 | Restrict, per-axis adjoint (scatter) | 1.76 | 1.92 | 2.18 |
 | Restrict, tensor-product adjoint | 27 | 146 | 286 |
 
-- **Prolongation runs at 1.25–1.35× vkjet's captured time:** apply reads
-  each output point's encoded position, where `axis_csr` computes it from
-  the index. Restriction matches it. Dispatch by dispatch, as vkjet's CFD
-  phantom runs, gsvk is faster in both directions.
+- **Prolongation runs at 1.25–1.35× the CSR kernel's captured time:** apply
+  reads each output point's encoded position, where the CSR kernel computes
+  it from the index. Restriction matches it. Dispatch by dispatch, gsvk is
+  faster in both directions.
 - **A whole BPX apply** (three coarse levels) would take about 3.6 ms,
-  against 3.1 ms captured and 7.0 ms dispatch by dispatch in vkjet: at most
-  about 2% of a CG iteration there.
+  against 3.1 ms captured and 7.0 ms dispatch by dispatch with the CSR
+  kernel: at most about 2% of a CG iteration of a least-squares solve at
+  this shape.
 - **Memory:** the encoded positions of the finest grid take 141 MB at
   `(48, 48, 48, 80)` (two coordinates per point: the merged outer axes and
   the last), shared by every level's last prolongation pass; the other
@@ -297,7 +300,8 @@ tensor.
 - **`prolongation`:** reproduction to rounding on B-splines (periodic,
   clamped, ghosts, non-uniform, interior multiplicity, every order to 6)
   and DG; `InvalidError` for I-splines, random pieces, a lower degree and
-  non-refining knots; vkjet's Oslo matrices, from their formula.
+  non-refining knots; the Oslo-algorithm matrices of uniform periodic
+  cubics, from their formula.
 - **`projection`:** against a dense Gram solve; equal to `prolongation` on
   nested pairs; dead coefficients stay 0.
 - **`Kron`:** forward and transpose against a host tensordot on mixed shapes,
@@ -336,4 +340,4 @@ Ruled 2026-10-09: the recommendations, as written.
    orders for the device, input shape and channel count (interleaved, the
    fastest of three calls each). *Changed 2026-10-15: the first apply
    measured it, silently waiting on the device; the measurement is
-   explicit now, and rowsolve's BPX calls it at setup.*
+   explicit now, and a client's BPX calls it at setup.*

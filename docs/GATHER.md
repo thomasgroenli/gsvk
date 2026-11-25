@@ -9,7 +9,7 @@ gsvk's programmable kernels. A program is a Python function in the program
 language (§2), compiled into the kernel as straight-line code. A gather
 evaluates tpbs at sample positions and runs the program per sample; a
 scatter runs a program per sample and scatters its values through tpbs.
-Least squares, losses and solvers are built on them in rowsolve.
+Least squares, losses and solvers are built on them by clients.
 
 ## 1. Usage
 
@@ -176,8 +176,8 @@ and through products below a branch of `where`, `min` or `max`, are 0 ×
 anything = 0. The derivative's own arithmetic folds the zeros a derivative
 has for every input.
 
-A least-squares client, from the core alone (rowsolve's Fit;
-tests/test_gather.py `LeastSquares`):
+A least-squares client, from the core alone (tests/test_gather.py
+`LeastSquares`):
 
 | Pass | Calls |
 |---|---|

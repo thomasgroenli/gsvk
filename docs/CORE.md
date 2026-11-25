@@ -48,7 +48,7 @@ in bold leaves gsvk.
 walks the stencil once for several tpbs that share addressing, gathers a
 jet E[j][c], and runs a spliced-in per-sample program. The adjoint runs a
 spliced-in program per sample, then a small per-tap program, and scatters
-through apply's scatter. Neither kernel has modes of its own (FIT §3).
+through apply's scatter. Neither kernel has modes of its own.
 The least-squares part is all host code:
 - **the tapes:** gradient, tangent, Gauss–Newton product, jacobian, scaling;
 - **the losses** and their ψ and W;
@@ -113,11 +113,11 @@ The layer's boundary is enforced, not assumed.
 - **Core tests use raw pieces,** as test_apply does now, so no kernel test
   depends on a builder.
 
-**Moves up** (to rowsolve, decision 1):
+**Moves up** (to a least-squares client package, decision 1):
 
 | Moves | Why |
 |---|---|
-| `Fit`, `Term`, losses (LOSS.md), the loss and update kernels | least-squares policy, rebuilt on `Gather`, `Scatter`, `Map` |
+| `Fit`, `Term`, the losses, the loss and update kernels | least-squares policy, rebuilt on `Gather`, `Scatter`, `Map` |
 | The least-squares graphs: ψ and W seeds, the Gauss–Newton product (`jvp`, then `vjp` seeded with W·y), the diagonal's tap, the saved-state layout | the solver's use of the derivatives, built on gsvk's `vjp` and `jvp` |
 
 What leaves the kernels:
@@ -155,8 +155,8 @@ s(tpbs, x, out, ins=(), k=S, at={}, accumulate=True)
 ```
 
 **Channels: K components, B groups.** A program couples a fixed set of K
-channels, its components: u, v, w, p and the indicator for the phantom's
-Navier–Stokes, K = 5. K is part of the program, ≤ 16, and sizes its
+channels, its components: u, v, w, p and an indicator field for a
+Navier–Stokes term, K = 5. K is part of the program, ≤ 16, and sizes its
 registers. The kernel runs the program independently for each of B groups
 of K channels. The primal's channel axis is B·K long, components innermost,
 and B is a run-time value in the meta UBO, chunked over the grid's y
@@ -167,10 +167,10 @@ reaches a spec constant or the pipeline key.
 |---|---|---|
 | `apply`: the identity program | 1 | n_channels |
 | 1D interpolation along axis 0 of a 100⁴ grid, the other axes as channels | 1 | 10⁶ |
-| The phantom's physics term | 5 | 1 |
+| A 4D Navier–Stokes physics term | 5 | 1 |
 | A data fit of one field over many right-hand sides | 1 | many |
 
-- **Programs** are the program language (FIT §2): traced once, compiled to
+- **Programs** are the program language (docs/GATHER.md §2): traced once, compiled to
   straight-line SPIR-V, and cached by content (as `Map`).
 - **tpbs:** a call's tpbs share their addressing in every dim and may
   differ in their pieces. They are passed per call, as for `apply`; the
@@ -193,7 +193,7 @@ reaches a spec constant or the pipeline key.
   component) entries, tapes of ≤ 512 instructions. Today's fit kernels
   meet the program limits but not apply's: ndim ≤ 8 and B = 1 (§7).
 
-The Fit's passes, as rowsolve would issue them:
+The Fit's passes, as the least-squares client would issue them:
 
 | Fit pass | Core calls |
 |---|---|
@@ -236,8 +236,8 @@ The Fit's passes, as rowsolve would issue them:
 - **`Capture`:** today it knows the Fit (`use_fit`, `lin`, a relinearise
   hook, the diagonal's merge check). It gets two generic hooks instead
   (decision E): `cap.before_replay(fn)`, run under the device lock before
-  each replay, which may queue work (rowsolve's relinearisation), and
-  `cap.after_replay(fn)`, run after its submission (rowsolve's
+  each replay, which may queue work (the client's relinearisation), and
+  `cap.after_replay(fn)`, run after its submission (the client's
   linearisation state follows). The merge check belongs to `Scatter`, which
   decides the merge. Replay semantics otherwise stay as CAPTURE.md has
   them.
@@ -254,9 +254,9 @@ The Fit's passes, as rowsolve would issue them:
     `Scatter`;
   - **`jvp`:** a tangent program for a `Gather` over v;
   - **the per-sample Jacobian:** each sample's nonzero ∂out/∂E.
-  The API is designed in phase 1, step 1. rowsolve builds the
-  least-squares passes from these, and so can any client: an energy
-  minimiser gets its gradient from one `Gather` and one `Scatter`.
+  The API is designed in phase 1, step 1. The least-squares client builds
+  its passes from these, and so can any client: an energy minimiser gets
+  its gradient from one `Gather` and one `Scatter`.
 
 ## 4. Testability
 
@@ -288,10 +288,10 @@ Tracer cases, rewritten against `vjp` and `jvp` (rules against finite
 differences, the NaN gating, the saved state), with a conformance test that
 every op has both rules.
 
-**Tests that move to rowsolve:** test_loss and test_fit's least-squares
-oracle cases (FitOracle), about 835 lines and 30 tests; part of the oracle
-cases return as `Gather` / `Scatter` oracle tests. rowsolve tests its
-passes against dense Jacobians, as test_loss does today.
+**Tests that move to the client package:** test_loss and test_fit's
+least-squares oracle cases (FitOracle), about 835 lines and 30 tests; part
+of the oracle cases return as `Gather` / `Scatter` oracle tests. The client
+tests its passes against dense Jacobians, as test_loss does today.
 
 A core test then names a kernel and a property, and no core test needs a
 solver or a builder.
@@ -318,17 +318,17 @@ solver or a builder.
 
 ## 6. The higher layer
 
-rowsolve receives `Fit`, `Term`, the losses and the Gauss–Newton passes
-(decision 1). It is the only client today, and it already uses every one
-of them; it keeps using gsvk's differentiation and transfers. cardiacrows
-is to move onto rowsolve's API anyway.
+A least-squares client package receives `Fit`, `Term`, the losses and the
+Gauss–Newton passes (decision 1). It is their only user today, and it
+already uses every one of them; it keeps using gsvk's differentiation and
+transfers.
 
-A separate package between gsvk and rowsolve (least-squares terms without
-the solver) would pay only once a second client needs terms without
-rowsolve's solve; it can be split out then.
+A separate package between gsvk and that client (least-squares terms
+without the solver) would pay only once a second client needs terms
+without the solve; it can be split out then.
 
 The layering stays the owner's (2026-10-06): volkano → gsvk (core and
-spline layer) → rowsolve → cardiacrows.
+spline layer) → the least-squares layer → applications.
 
 ## 7. Migration
 
@@ -348,10 +348,10 @@ spline layer) → rowsolve → cardiacrows.
      least-squares graphs out;
    - move the space-upload caches off `Device` into the spline layer, and
      add the import test.
-2. Port `Fit`, `Term` and the losses into rowsolve on those calls and on
-   gsvk's `vjp` and `jvp`, without `step` and `scaling`. `Map` replaces the
-   loss kernel.
-3. Docs: FIT.md's least-squares half and LOSS.md go with `Fit`; FIT.md's
+2. Port `Fit`, `Term` and the losses into the client package on those
+   calls and on gsvk's `vjp` and `jvp`, without `step` and `scaling`. `Map`
+   replaces the loss kernel.
+3. Docs: the fit doc's least-squares half and the loss doc go with `Fit`; its
    kernel half becomes the `Gather` / `Scatter` doc, its program-language
    and derivative sections stay. The transfers stay where they are, in the
    spline layer, with TRANSFERS.md.
@@ -359,13 +359,13 @@ spline layer) → rowsolve → cardiacrows.
    kernels.
 5. **Gate:**
    - every suite passes on devices 0–3;
-   - the CFD phantom and the wrapped phantom keep their scores, to the
-     float atomics' noise;
+   - two end-to-end 4D least-squares fits (one on phase-wrapped data)
+     keep their scores, to the float atomics' noise;
    - their times, and `bench_fit`'s rows, stay within noise of today's.
 
 ### 7.1 Phase 1 as built (2026-10-13)
 
-gsvk branch `phase1`, rowsolve branch `phase1`.
+gsvk branch `phase1`.
 
 - **The core's new surface:** `Gather`, `Scatter` (docs/GATHER.md),
   `Derivatives`, `vjp`, `jvp` (`gsvk/ad.py`, the rules moved there from
@@ -374,9 +374,9 @@ gsvk branch `phase1`, rowsolve branch `phase1`.
   place of internals: `Tensor.alive`, `Tensor.aliases`, `Device.capturing`,
   `Device.current_capture`. Public names 50 → 53 (`Fit`, `Term` out).
 - **The program IR stays internal** (`Graph`, `Tape`, `evaluate` in
-  `gsvk/_trace.py`). §3.2 made it public so rowsolve could build its
+  `gsvk/_trace.py`). §3.2 made it public so the client could build its
   derivative programs; with differentiation kept in gsvk (decision 2),
-  rowsolve needs only `Derivatives` and `vjp`, and a public IR would be
+  the client needs only `Derivatives` and `vjp`, and a public IR would be
   contract without a user. The float64 evaluator is public through
   `reference.gather` / `scatter`.
 - **Kernels:** the interface changes of decision B (in0 / in1 / in2,
@@ -385,15 +385,13 @@ gsvk branch `phase1`, rowsolve branch `phase1`.
   29 → 27. The walks and the scatter are as they were.
 - **Gone from gsvk:** `fit.py` (986 lines), the tracer's least-squares
   graphs (about 530 lines; the rules moved to `ad.py`),
-  `reference.fit_term`, `Capture.first_only` and its Fit internals,
-  `bench_fit.py` (now rowsolve's), FIT.md and LOSS.md (now rowsolve's
-  docs).
+  `reference.fit_term`, `Capture.first_only` and its Fit internals;
+  the fit benchmark and the fit and loss docs moved to the client package.
 - **The spline layer:** its caches moved off `Device`; `upload_axis` takes
   any array-like (`KnotVector.__array__`); `tests/test_layers.py` holds the
   line.
-- **rowsolve:** `rowsolve.Fit` and `rowsolve.fit.Term`, every pass a gsvk
-  call (rowsolve docs/FIT.md); data errors surface at the first pass, where
-  gsvk checks the call. Its tests moved with it, against a float64 oracle
+- **The client package:** its `Fit` and `Term`, every pass a gsvk call;
+  data errors surface at the first pass, where gsvk checks the call. Its tests moved with it, against a float64 oracle
   on gsvk's public API that equals the former `reference.fit_term` to
   3e-16.
 - **Not done in phase 1:** the kernels and `_fitkernel.py` keep their
@@ -405,36 +403,38 @@ gsvk branch `phase1`, rowsolve branch `phase1`.
 
 ### 7.2 Phase 1's gate (2026-10-13): passed
 
-- **Suites:** gsvk 350 tests and rowsolve 58 pass on devices 0–3 (3090,
-  A6000, 3090, llvmpipe).
-- **The passes against `main`:** on the CFD phantom's terms (a 3-level
-  grid, one random primal), the old `gsvk.Fit` and `rowsolve.Fit` give the
+- **Suites:** gsvk's 350 tests and the client's 58 pass on devices 0–3
+  (3090, A6000, 3090, llvmpipe).
+- **The passes against `main`:** on the 4D fit's terms (a 3-level grid,
+  one random primal), the old `gsvk.Fit` and the client's `Fit` give the
   same loss to the last bit, and gradient, diagonal and Gauss–Newton product
   within 3e-7 relative (the float atomics' order).
-- **The phantoms** (rowsolve's `examples/cfd_phantom.py`, 105 steps, RTX
-  3090, device 2 for both):
+- **Two end-to-end fits** (the 4D least-squares problem on direct and on
+  phase-wrapped data, 105 steps, RTX 3090, device 2 for both; scores per
+  component u/v/w at two time frames A and B, over the field and over a
+  shell region):
 
   | | `main` | phase 1 |
   |---|---|---|
-  | CFD: solve | 602 s | **511 s** |
-  | CFD: loss | 273.97 (a second run: 278.15) | 279.93 |
-  | CFD: diastole u/v/w, shell | .942/.874/.996, .641/.486/.977 | .943/.875/.996, .643/.487/.978 |
-  | CFD: systole u/v/w, shell | .921/.917/.989, .881/.853/.969 | .921/.917/.989, .881/.854/.970 |
+  | Direct: solve | 602 s | **511 s** |
+  | Direct: loss | 273.97 (a second run: 278.15) | 279.93 |
+  | Direct: frame A u/v/w, shell | .942/.874/.996, .641/.486/.977 | .943/.875/.996, .643/.487/.978 |
+  | Direct: frame B u/v/w, shell | .921/.917/.989, .881/.853/.969 | .921/.917/.989, .881/.854/.970 |
   | Wrapped: solve | 648 s | **543 s** |
   | Wrapped: loss | 622.263 | 622.183 |
   | Wrapped: scores, branch | as below, 96.926% | the same to 3 digits, 96.927% |
 
-  The CFD loss differs within `main`'s own spread: its two runs end 1.5%
-  apart, the trajectories parting after a few steps from the atomics'
-  rounding. Wrapped scores: diastole .591/.386/.444, shell .365/.096/.140;
-  systole .225/.054/.184, shell .093/−.039/−.038, for both.
-- **The step is 13–16% faster** (4.8 s against 5.5 s on the CFD phantom).
+  The direct fit's loss differs within `main`'s own spread: its two runs
+  end 1.5% apart, the trajectories parting after a few steps from the
+  atomics' rounding. Wrapped scores: frame A .591/.386/.444, shell
+  .365/.096/.140; frame B .225/.054/.184, shell .093/−.039/−.038, for both.
+- **The step is 13–16% faster** (4.8 s against 5.5 s on the direct fit).
   On the 3-level problem the Gauss–Newton product is 8% faster (17.5 →
   16.1 ms on the A6000), gradient and diagonal the same, loss 0.09 →
   0.11 ms. The program tapes are the same length (the forward is 15
   instructions longer, for ρ); the product's cause is not isolated yet.
-- **`bench_fit` rows** (ms per call, 1e6 samples, 3090; rowsolve's bench
-  now): GPU-bound rows within ±10% (ns3 3D: gradient 1.03 → 0.98, hvp 0.91
+- **`bench_fit` rows** (ms per call, 1e6 samples, 3090; the bench moved
+  with the Fit): GPU-bound rows within ±10% (ns3 3D: gradient 1.03 → 0.98, hvp 0.91
   → 0.88, diagonal 0.59 → 0.63). Small rows pay about 20 µs per pass for
   the second submission (data 2D 64²: gradient 0.159 → 0.184, loss 0.032 →
   0.052). Inside a capture, where the solver's CG runs, that cost is gone.
@@ -462,7 +462,7 @@ measured equal.**
 
 ### 7.3 Phase 2 as built (2026-10-13)
 
-gsvk branch `phase2`; rowsolve needs no change.
+gsvk branch `phase2`; the client needs no change.
 
 - **The channel loop.** B groups of K components run through apply's
   loop: chunks of groups over grid y (`CHUNK_SPLIT`) with a tail chunk,
@@ -604,8 +604,8 @@ Nothing was built.
   These runs fell in a window where the card sampled idle before and
   after, and two runs agreed within 1%.
 - **`Map` is a small share of a solver step.** Calls were counted, not
-  timed, over one CFD phantom step (rowsolve's `examples/cfd_phantom.py`:
-  field (48, 54, 54, 86, 5), 24 CG iterations, BPX over 4 levels).
+  timed, over one Gauss–Newton step of the direct 4D fit (field
+  (48, 54, 54, 86, 5), 24 CG iterations, BPX over 4 levels).
   - 215 `Map` calls move 110.6 GB: about 135 ms at the 3090's measured
     790–840 GB/s, about 3% of the 4.8 s step (§7.2). They already run at
     copy bandwidth.
@@ -619,7 +619,7 @@ Nothing was built.
     - their gathers, 0.39 s and 0.36 s;
     - the BPX transfers' 600 1D gathers, 0.20 s.
 - **What the gather would have to take on:**
-  - **`Map`'s tensors.** rowsolve's CG passes read and write up to six
+  - **`Map`'s tensors.** The client's CG passes read and write up to six
     distinct vectors: 5 in and 3 out in the Jacobi update, 2 in and 4
     out at init. They pair element by element in memory order, and any
     output may also be an input. The gather has 3 inputs and 2 outputs,
@@ -669,7 +669,7 @@ patterns that could be general), worked through in its order on branch
    is one rule, "the same table tensor, or None for each", which the call's
    check states and `Space.on` meets by construction (uploads deduplicated
    by content). A type would be a second way to describe a tpb for that one
-   case. Revisit if hand-built chains like rowsolve's grow.
+   case. Revisit if clients' hand-built chains grow.
 5. **Shaders** (TUNING §9.9): one meta UBO, in device-local memory where
    the device has it (the dispatch floor 0.5–0.6 µs lower), with one
    binding numbering for the gather and the scatter; one walk (`main()`,
@@ -706,13 +706,11 @@ Not done, and why:
 - **Capture semantics.** The Fit's relinearisation-at-replay moves behind
   a generic hook. CAPTURE.md's guarantees stay; their test moves with the
   Fit.
-- **Clients outside rowsolve.**
-  - The vkjet-on-gsvk probe in `~/gsvk-audit/vkjet-gsvk` calls `gsvk.Fit`
-    and breaks. It is a probe, not a maintained client.
-  - vkflow and cardiacrows do not import gsvk.
+- **Other clients of `Fit`.** One experimental probe calls `gsvk.Fit` and
+  breaks. It is a probe, not a maintained client.
 - **A public program IR is a contract.** Ops, their float64 semantics,
-  their NaN rules and their derivative rules become API that rowsolve
-  depends on. Rules and ops stay in one package, and the conformance test
+  their NaN rules and their derivative rules become API that the
+  least-squares client depends on. Rules and ops stay in one package, and the conformance test
   ("every op has both rules") is gsvk's.
 - **Two layers in one package can drift together again.** The import test
   is what keeps the spline layer from reaching into the core's internals,
@@ -721,7 +719,7 @@ Not done, and why:
 ## 9. Decisions
 
 **Ruled (owner, 2026-10-13):**
-1. **Home of the least-squares layer:** rowsolve.
+1. **Home of the least-squares layer:** a client package above gsvk.
 2. **Differentiation stays in gsvk,** beside the op set (§3.2): a client
    writing its own solver gets derivatives without reimplementing the
    rules. What moves is the least-squares use of them (§2).
@@ -752,7 +750,7 @@ Not done, and why:
 **Ruled (owner, 2026-10-13), found reading the kernels for phase 1:**
 - **A. The loss's precision.** A `Map` sum may name two scalars,
   `sum=('hi', 'lo')`, and writes the double-float pair. `Map`'s sum wrote
-  hi + lo rounded to float32, and rowsolve's step acceptance takes
+  hi + lo rounded to float32, and a least-squares step acceptance takes
   `loss − new`, which near convergence is below float32's resolution of
   the loss.
 - **B. Phase 1 changes kernel interfaces,** not walks or scatters: the
@@ -764,7 +762,7 @@ Not done, and why:
 - **C. Scalars through a slot map** in the fit meta, as `Map`: one pipeline
   serves every `at=`.
 - **D. `step` and `scaling` are not ported,** nor the update kernel,
-  `FIT_NEEDX` and its in-kernel code. rowsolve uses neither (its
+  `FIT_NEEDX` and its in-kernel code. The client uses neither (its
   Levenberg–Marquardt uses `diagonal`); a |w| tap stays expressible as a
   tap program.
 - **E. Replay hooks:** public `before_replay(fn)` and `after_replay(fn)`;
@@ -772,4 +770,4 @@ Not done, and why:
 - **F. Channel reductions** (map–reduce over a program's channels, for
   coupling beyond K = 16): in no phase; a note for later work.
 - **G. No compatibility shim:** `gsvk.Fit` and `gsvk.Term` leave without
-  aliases; the vkjet-on-gsvk probe breaks (it is a probe).
+  aliases; the experimental probe on `gsvk.Fit` breaks (it is a probe).

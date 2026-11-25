@@ -36,8 +36,8 @@ for _ in range(steps):                     # Gauss-Newton steps
 - **What can be captured:** `Map`, `Gather`, `Scatter`; `encode`,
   `histogram`, `permute` and `SortPlan`; `Tensor.zero` and `copy_from`.
 - **A library's calls inside a block** keep their own state through the
-  replay hooks (§2): `dev.current_capture` is the block's capture.
-  rowsolve's `Fit` relinearises that way.
+  replay hooks (§2): `dev.current_capture` is the block's capture. A
+  least-squares client relinearises that way.
 
 ## 2. Semantics
 
@@ -67,11 +67,11 @@ It redoes their host-side work and runs the recorded commands:
   as re-issuing its calls would: `cg.before_replay(fn)` runs `fn()` before
   each replay is queued, under the device lock (it may issue gsvk calls,
   which run ahead of the replay), and `cg.after_replay(fn)` runs after.
-  Neither runs for the block's own run. rowsolve's `Fit` uses them: if its
-  first captured call took the saved state as current, `before_replay`
-  runs the forwards when the primal or another input moved since, as that
-  call would have; `after_replay` records the linearisation the block's
-  forwards leave.
+  Neither runs for the block's own run. A least-squares client's `Fit` uses
+  them: if its first captured call took the saved state as current,
+  `before_replay` runs the forwards when the primal or another input moved
+  since, as that call would have; `after_replay` records the linearisation
+  the block's forwards leave.
 
 A replay raises only where re-issuing the calls would record something
 else:

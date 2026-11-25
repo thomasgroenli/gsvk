@@ -26,7 +26,7 @@ it redoes their cheap host-side work and runs the recorded commands.
   runs ``fn()`` before each replay is queued (it may issue gsvk calls,
   which the replay then follows), ``cap.after_replay(fn)`` after it. A
   least-squares library relinearises in the first and records its
-  linearisation in the second (rowsolve's Fit).
+  linearisation in the second.
 - Scalars, payloads and every tensor's contents are read when the commands
   run, as always. A replay raises only where re-issuing would record
   something else: a tensor the capture uses was freed, the kernel was

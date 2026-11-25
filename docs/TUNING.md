@@ -1739,12 +1739,12 @@ cache is the deterministic check now (§9.8).
     gains up to 2.9× from fewer workgroups per SM but follows no working-set
     rule yet; block-shuffled input; TILE_K and RUNS from the change rate.
   - **A miss on clustered data** (2026-10-15, RTX 3090, gsvk `prune-apply`).
-    The case is rowsolve's CFD phantom: 2M data rows in 4D, order 4, 5
-    channels. They are clustered in the vessel: 0.23 rows per finest cell
+    The case is a 4D least-squares problem: 2M data rows, order 4, 5
+    channels. They are clustered in a sub-region: 0.23 rows per finest cell
     overall, 1.19 per occupied cell, change rate 0.85.
-    - **Where the step's GPU time goes:** the data term's scatter 40%, the
-      physics term's scatter 35%, the gathers 17%, the BPX transfers 5%,
-      `Map` 3%.
+    - **Where a Gauss–Newton step's GPU time goes:** the data term's
+      scatter 40%, the physics term's scatter 35%, the gathers 17%, the BPX
+      transfers 5%, `Map` 3%.
     - **Method:** each knob forced in its own process; every result
       matched the default's to 3e-7.
     - **Residency.** The rule takes 2 workgroups per SM: their working set
@@ -1772,7 +1772,7 @@ cache is the deterministic check now (§9.8).
     - **No change:** TILE_K 2 0.99×. **Worse:** TILE_K 4 1.19×, WG 128 or
       256 1.16×.
     - **Splitting the rows by channel doesn't help.** Each row reads one
-      channel (velocity rows w, wall rows the indicator). Two
+      channel (each kind of row its own). Two
       single-channel terms give the same residuals but cost 1.15× per
       Gauss–Newton product: the atomics cost per line, not per channel
       (the sparse floor above).
@@ -1844,7 +1844,7 @@ The final tree passed the following gates:
 ## 9. The programmable kernels (`gsvk.Gather`, `gsvk.Scatter`)
 
 `gather` and `scatter` (docs/GATHER.md) began as the fit
-kernels; the least-squares Fit moved to rowsolve (its docs/FIT.md). §9.1–9.6
+kernels; the least-squares Fit moved to a client package. §9.1–9.6
 keep the measurements from the fit's time, §9.7 phase 2's (docs/CORE.md
 §7.3), when the pair took apply's channel loop and dims. §9.1–9.6: RTX 3090 (595.91), 1e6 samples sorted by cell, a periodic uniform
 cubic with value / first / second-derivative variants, 4 channels. The
@@ -1976,7 +1976,7 @@ It is now emitted with the rest of the adjoint program.
   sizes the window that its chunk queue keeps contiguous. The fit kernels
   stride the grid, so with CLUSTER_ADD a capped grid spreads the
   workgroups apart instead. RTX 3090, 4D 48³×80, 5 channels, 6.4M
-  samples, the vkjet phantom's shape:
+  samples:
   - sorted (CLUSTER_ADD on): every fit adjoint takes 123 ms on the natural
     grid, 179 at the rule's 8 workgroups per SM, 154-189 at 1-12 per SM;
   - unsorted (per-lane atomics): the rule's 1 per SM takes 634 ms, the
@@ -2202,9 +2202,9 @@ interleaved repeats:
 
 | scatter | K | before | after |
 |---|---|---|---|
-| one tpb, linear (Doppler-like) | 3 | 1.52–1.60 ms | 0.86 ms |
+| one tpb, linear | 3 | 1.52–1.60 ms | 0.86 ms |
 | | 4 | 1.51–1.56 ms | 0.77–0.80 ms |
-| three tpbs, a tap (Itoh-like) | 3 | 1.31–1.39 ms | 1.18 ms |
+| three tpbs, a tap | 3 | 1.31–1.39 ms | 1.18 ms |
 | | 4 | 1.22–1.26 ms | 0.98–1.02 ms |
 
 **The full-subgroup flag is taken in each chunk** (`scatter_classify.glsl`)
@@ -2236,9 +2236,9 @@ past L2 (ORDER.md §4.2).
 
 §9.9-§9.10 and the combo split's removal, against main before them (8c3140a),
 today's picker both, RTX 3090, interleaved runs, warm:
-- the in vivo rowsolve fit (its scatters write some of K components), the
+- a 2D+t least-squares fit (its scatters write some of K components), the
   step loop of 35 GN steps: 4.5-4.6 s before, 3.8-4.0 s after (a step
   0.11 s before, 0.09 s after), three runs each;
-- the CFD phantom (every component written), 105 GN steps: 462 s before,
-  463-464 s after, 4.3 s a step both, two runs each.
+- a 4D least-squares fit (every component written), 105 GN steps: 462 s
+  before, 463-464 s after, 4.3 s a step both, two runs each.
 Losses and scores within their run-to-run spread.
