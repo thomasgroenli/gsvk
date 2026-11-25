@@ -300,6 +300,24 @@ crossover) is the same matrix on the positions in cell order:
   `accumulate=False`.
 - **`f.dx(d, k)`** is `Spline(space.dx(d, k), coefficients)`.
 
+### 3.5 Spaces as data
+
+A space is described in full by its fields, and they are data:
+- **`Space1D.arrays()`** holds all five fields: `kv` (the knot vector's
+  `base`, its pads and ±∞ ghosts included, float64), `pieces` (float64),
+  `table` (int32), `stride` and `extent` (int64 scalars).
+- **`Space.arrays()`** adds `version` and `ndim`, then each dim's arrays
+  under `'{d}/'`.
+- **`from_arrays`** rebuilds a Space or Space1D through `Space1D`'s own
+  checks, so arrays that break an invariant (§3.1) are refused, as are
+  missing or extra keys and a newer `version`.
+
+Every field is needed. The same knots with other pieces are another space,
+and so are the same knots and pieces with another table, stride or extent.
+That's why all five fields are stored, not a builder's arguments.
+`Space1D` keeps identity semantics: compare two spaces by their arrays.
+Programs have a data form as well (docs/PROGRAM.md).
+
 ## 4. Boundaries: the knot vector
 
 ### 4.1 Encode

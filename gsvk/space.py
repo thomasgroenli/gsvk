@@ -28,6 +28,9 @@ from .validate import MAX_NDIM
 __all__ = ['Space', 'Space1D']
 
 _I32 = np.iinfo(np.int32)
+_DIM_KEYS = ('kv', 'pieces', 'table', 'stride', 'extent')
+#: The version of Space.arrays' layout.
+SPACE_VERSION = 1
 
 
 def _derivative_order(k) -> int:
@@ -271,6 +274,27 @@ class Space1D:
         space = Space1D(self.kv, out)
         return space, _IntegralTransform(K, space)
 
+    def arrays(self) -> dict:
+        """This dim as data (docs/SPACES.md §3.5): its five fields as numpy
+        arrays, the knot vector as its knots (pads and ±∞ ghosts included)."""
+        return {'kv': np.array(self.kv.base, np.float64), 'pieces': np.array(self.pieces),
+                'table': np.array(self.table), 'stride': np.array(self.stride, np.int64),
+                'extent': np.array(self.extent, np.int64)}
+
+    @classmethod
+    def from_arrays(cls, arrays) -> 'Space1D':
+        """The Space1D of :meth:`arrays`' dict, through the constructor's checks."""
+        keys = set(arrays.keys())
+        if keys != set(_DIM_KEYS):
+            raise InvalidError(f'Space1D.from_arrays: keys {sorted(keys)}, expected '
+                               f'{sorted(_DIM_KEYS)}')
+        a = {k: np.asarray(arrays[k]) for k in _DIM_KEYS}
+        for k in ('stride', 'extent'):
+            if a[k].shape != () or not np.issubdtype(a[k].dtype, np.integer):
+                raise InvalidError(f'Space1D.from_arrays: {k} must be an integer scalar')
+        return cls(KnotVector(a['kv'].astype(np.float64)), a['pieces'].astype(np.float64),
+                   a['table'], int(a['stride']), int(a['extent']))
+
     def __repr__(self):
         return (f'Space1D(n={self.n}, order={self.order}, degp1={self.degp1}, '
                 f'coef_period={self.coef_period}, period={self.period}, '
@@ -406,6 +430,32 @@ class Space:
 
     def __repr__(self):
         return f'Space(shape={self.shape}, dims={list(self.dims)})'
+
+    def arrays(self) -> dict:
+        """The space as data (docs/SPACES.md §3.5): ``version`` and ``ndim``,
+        then each dim's :meth:`Space1D.arrays` under ``'{d}/'``."""
+        out = {'version': np.array(SPACE_VERSION, np.int64), 'ndim': np.array(self.ndim, np.int64)}
+        for d, s in enumerate(self.dims):
+            out.update({f'{d}/{k}': v for k, v in s.arrays().items()})
+        return out
+
+    @classmethod
+    def from_arrays(cls, arrays) -> 'Space':
+        """The Space of :meth:`arrays`' dict (or an npz file's)."""
+        what = 'Space.from_arrays'
+        keys = set(arrays.keys())
+        for k in ('version', 'ndim'):
+            if k not in keys:
+                raise InvalidError(f'{what}: no {k!r}')
+        version, ndim = int(np.asarray(arrays['version'])), int(np.asarray(arrays['ndim']))
+        if not 1 <= version <= SPACE_VERSION:
+            raise InvalidError(f'{what}: version {version}; this gsvk reads 1 to {SPACE_VERSION}')
+        want = {'version', 'ndim'} | {f'{d}/{k}' for d in range(ndim) for k in _DIM_KEYS}
+        if keys != want:
+            raise InvalidError(f'{what}: keys {sorted(keys - want)} unexpected, '
+                               f'{sorted(want - keys)} missing')
+        return cls([Space1D.from_arrays({k: arrays[f'{d}/{k}'] for k in _DIM_KEYS})
+                    for d in range(ndim)])
 
     def __rmatmul__(self, x):
         from .spline import SpaceMatrix

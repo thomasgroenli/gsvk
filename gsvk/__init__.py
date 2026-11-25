@@ -27,6 +27,7 @@ from .ad import Derivatives, jvp, vjp
 from .gather import Gather, Scatter
 from .identity import evaluate, spread
 from .map import Map
+from .program import Program
 from .capture import Capture
 from .order import OrderStats, order_stats
 from .sortplan import SortPlan, sort_plan
@@ -40,7 +41,7 @@ __version__ = '0.1.0'
 
 __all__ = [
     'Axis', 'Basis1D', 'Capture', 'Derivatives', 'Device', 'ENCODED', 'Gather', 'Map',
-    'Scatter', 'Tensor', 'evaluate', 'jvp', 'spread', 'vjp',
+    'Program', 'Scatter', 'Tensor', 'evaluate', 'jvp', 'spread', 'vjp',
     'bucket_count', 'device', 'devices', 'encode', 'flush', 'histogram',
     'KnotVector', 'order_stats', 'OrderStats', 'pack_encoded', 'permute', 'release',
     'shutdown', 'SortPlan', 'Space', 'Space1D', 'SpaceMatrix', 'Spline', 'bspline',
